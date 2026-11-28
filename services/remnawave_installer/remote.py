@@ -440,7 +440,7 @@ async def preflight(remote: RemoteServer, spec: InstallSpec) -> dict:
     validate_addons(spec, remote.secrets)
     service_ports = transport_bindings(spec)
     if _uses_tls(spec):
-        service_ports.append((4443 if spec.transport == "cdn_yandex" else 8443, "tcp"))
+        service_ports.append((4443 if spec.transport in {"cdn_yandex", "cdn_yandex_v2"} else 8443, "tcp"))
     management_ports = {(spec.ssh_port, "tcp")}
     if spec.role != "haproxy_entry":
         management_ports.add((spec.node_port, "tcp"))
@@ -510,7 +510,7 @@ def transport_ports(spec: InstallSpec) -> list[int]:
         return spec.client_ports()
     if spec.transport == "cdn_vk":
         return [80, 443]
-    if spec.transport == "cdn_yandex":
+    if spec.transport in {"cdn_yandex", "cdn_yandex_v2"}:
         return [80, 7443]
     ports = spec.client_ports()
     if spec.transport == "vless_tcp_selfsteal" and spec.role == "haproxy_exit":
@@ -953,7 +953,7 @@ async def prepare_remote_changes(
             if spec.role != "haproxy_entry":
                 ports.add((spec.node_port, "tcp"))
             if _uses_tls(spec):
-                ports.add((4443 if spec.transport == "cdn_yandex" else 8443, "tcp"))
+                ports.add((4443 if spec.transport in {"cdn_yandex", "cdn_yandex_v2"} else 8443, "tcp"))
             return ports
 
         new_ports = reserved(new_spec) - reserved(old_spec)
@@ -1425,12 +1425,311 @@ async def _stop_hysteria_tls(remote: RemoteServer, spec: InstallSpec) -> None:
     await remote.run(f"python3 -c {shlex.quote(script)} {ROOT} {owner_id(spec)}", step="certificate")
 
 
+def yandex_v2_origin_fingerprint(spec: InstallSpec) -> str:
+    """Связывает origin с доменом, адресом и владельцем."""
+    value = [spec.domain, spec.address, owner_id(spec)]
+    return hashlib.sha256(json.dumps(value, separators=(",", ":")).encode()).hexdigest()
+
+
+def yandex_v2_origin_ready(spec: InstallSpec, artifacts: dict) -> bool:
+    """Проверяет сохранённую готовность только собственного origin."""
+    state = artifacts.get("yandex_v2_origin")
+    return (
+        isinstance(state, dict)
+        and state.get("domain") == spec.domain
+        and state.get("address") == spec.address
+        and state.get("owner_id") == owner_id(spec)
+        and state.get("fingerprint") == yandex_v2_origin_fingerprint(spec)
+        and all(state.get(key) is True for key in ("http_ready", "certificate_ready", "tls_ready"))
+    )
+
+
+def _yandex_cname_script() -> str:
+    """Собирает ограниченную проверку CNAME на авторитетных DNS."""
+    return """import json,re,subprocess,sys
+domain,target=sys.argv[1:3]
+nameservers=json.loads(sys.argv[3])
+confirmed=False
+for nameserver in nameservers:
+ try:
+  result=subprocess.run(['dig','+tcp','+norecurse','+time=2','+tries=1','@'+nameserver,domain,'CNAME','+comments','+answer','+noauthority','+noadditional'],capture_output=True,text=True,encoding='ascii',errors='replace',timeout=4)
+ except (OSError,subprocess.TimeoutExpired):
+  continue
+ if result.returncode or len(result.stdout)>262144: continue
+ text=result.stdout
+ if re.search(r'^;; ->>HEADER<<-.*\\bstatus:\\s*NOERROR(?:,|\\s)',text,re.M) is None: continue
+ flags=re.search(r'^;; flags:\\s*([^;]*);',text,re.M)
+ if flags is None or not {'qr','aa'}.issubset(flags.group(1).split()): continue
+ own=[]
+ for line in text.splitlines():
+  if not line.strip() or line.lstrip().startswith(';'): continue
+  fields=line.split()
+  if len(fields)==5 and fields[1].isdecimal() and fields[2].upper()=='IN' and fields[0].lower().rstrip('.')==domain:
+   own.append(fields)
+ if len(own)==1 and own[0][3].upper()=='CNAME' and own[0][4].lower().rstrip('.')==target:
+  confirmed=True
+  break
+print(json.dumps({'confirmed':confirmed}))
+"""
+
+
+async def confirm_yandex_cname(remote: RemoteServer, spec: InstallSpec, artifacts: dict) -> bool:
+    """Сверяет CNAME напрямую без доверия устаревшим DNS-кешам."""
+    from .types import _domain
+
+    state = artifacts.get("cloud")
+    if (
+        spec.transport != "cdn_yandex_v2"
+        or not isinstance(spec.domain, str)
+        or spec.domain != spec.cdn_domain
+        or not isinstance(state, dict)
+    ):
+        return False
+    nameservers = state.get("cname_nameservers")
+    target = state.get("cname_target")
+    if (
+        not isinstance(nameservers, list)
+        or not 1 <= len(nameservers) <= 8
+        or not isinstance(target, str)
+        or any(not isinstance(nameserver, str) for nameserver in nameservers)
+    ):
+        return False
+    try:
+        domain = _domain(spec.cdn_domain)
+        target = _domain(target)
+        nameservers = list(dict.fromkeys(_domain(nameserver) for nameserver in nameservers))
+    except ValueError:
+        return False
+    if target == domain:
+        return False
+    command = shlex.join(["python3", "-c", _yandex_cname_script(), domain, target, json.dumps(nameservers)])
+    try:
+        raw = await remote.run(command, step="cloud", timeout=40, secret=True)
+        if not isinstance(raw, str) or len(raw) > 2048:
+            return False
+        result = json.loads(raw)
+        return isinstance(result, dict) and result.get("confirmed") is True
+    except (InstallError, TypeError, ValueError):
+        return False
+
+
+def _yandex_v2_health(spec: InstallSpec) -> tuple[str, str]:
+    """Возвращает отдельную проверку собственного origin."""
+    return "/solobot-cdn-health-" + owner_id(spec)[:16], "solobot cdn origin ok\n"
+
+
+def _yandex_v2_nginx_config(spec: InstallSpec, artifacts: dict, *, tls: bool) -> str:
+    """Собирает origin с локальной проверкой ACME и резервом CM."""
+    path = artifacts.get("xhttp_path")
+    if not isinstance(path, str) or not re.fullmatch(r"/(?:[A-Za-z0-9_-]+/){3}", path):
+        raise InstallError("nginx", "Некорректный путь XHTTP", retryable=False)
+    certificate_id = (artifacts.get("cloud") or {}).get("certificate_id")
+    if certificate_id is not None and (
+        not isinstance(certificate_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,100}", certificate_id)
+    ):
+        raise InstallError("nginx", "Некорректный сертификат Certificate Manager", retryable=False)
+    health_path, health_body = _yandex_v2_health(spec)
+    fallback = (
+        "rewrite ^/\\.well-known/acme-challenge/([A-Za-z0-9_-]+)$ "
+        f"https://validation.certificate-manager.api.cloud.yandex.net/{certificate_id}/$1 permanent;"
+        if certificate_id
+        else "return 404;"
+    )
+    common = (
+        "root /usr/share/nginx/html; index index.html; server_tokens off;\n"
+        "client_header_buffer_size 64k; large_client_header_buffers 8 128k;\n"
+        "add_header Cache-Control 'no-store,no-cache,must-revalidate' always;\n"
+        "add_header CDN-Cache-Control no-store always;\n"
+        "location ~ ^/\\.well-known/acme-challenge/[A-Za-z0-9_-]+$ { try_files $uri @cmchallenge; }\n"
+        f"location @cmchallenge {{ {fallback} }}\n"
+        f"location = {health_path} {{ default_type text/plain; return 200 {json.dumps(health_body)}; }}\n"
+        "location / { try_files $uri $uri/ =404; }\n"
+    )
+    config = f"server {{ listen 80; listen [::]:80; server_name {spec.domain};\n{common}}}\n"
+    if tls:
+        certificate = f"/etc/letsencrypt/live/{spec.domain}"
+        config += (
+            f"server {{ listen 7443 ssl; listen [::]:7443 ssl; http2 on; server_name {spec.domain};\n"
+            f"ssl_certificate {certificate}/fullchain.pem; ssl_certificate_key {certificate}/privkey.pem;\n"
+            "ssl_protocols TLSv1.2 TLSv1.3;\n"
+            + common
+            + f"location ^~ {path} {{ proxy_pass http://127.0.0.1:4443; proxy_http_version 1.1; "
+            'proxy_set_header Connection ""; proxy_set_header Host $host; '
+            "proxy_buffering off; proxy_request_buffering off; proxy_cache off; "
+            "proxy_read_timeout 3600s; proxy_send_timeout 3600s; client_max_body_size 0; }\n}\n"
+        )
+    return config
+
+
+async def _confirm_yandex_v2_origin(remote: RemoteServer, spec: InstallSpec, artifacts: dict) -> None:
+    """Проверяет TLS и локальный XHTTP без обращения к DNS домена."""
+    health_path, health_body = _yandex_v2_health(spec)
+    connect = shlex.quote(f"{spec.domain}:7443:127.0.0.1:7443")
+    curl = f"curl --silent --show-error --max-time 20 --noproxy '*' --connect-to {connect} "
+    result = await remote.run(
+        curl + "--fail " + shlex.quote(f"https://{spec.domain}:7443{health_path}"), step="origin", timeout=30
+    )
+    if result != health_body:
+        raise InstallError("origin", "Origin не подтвердил HTTPS и собственную проверочную страницу")
+    await remote.run(
+        "for i in $(seq 1 60); do ss -tlnH 'sport = :4443' | grep -q 127.0.0.1 && exit 0; sleep 5; done; exit 1",
+        step="origin",
+        timeout=310,
+    )
+    status = await remote.run(
+        curl + "-o /dev/null -w '%{http_code}' " + shlex.quote(f"https://{spec.domain}:7443{artifacts['xhttp_path']}"),
+        step="origin",
+        timeout=30,
+    )
+    if status.strip() != "400":
+        raise InstallError("origin", "Origin не подтвердил цепочку nginx → Xray (ожидался HTTP 400)")
+    artifacts["yandex_v2_origin"] = {
+        "domain": spec.domain,
+        "address": spec.address,
+        "owner_id": owner_id(spec),
+        "fingerprint": yandex_v2_origin_fingerprint(spec),
+        "http_ready": True,
+        "certificate_ready": True,
+        "tls_ready": True,
+        "health_path": health_path,
+        "health_body": health_body,
+    }
+
+
+async def sync_yandex_http_origin(remote: RemoteServer, spec: InstallSpec, artifacts: dict) -> None:
+    """Синхронизирует только собственные HTTP-проверки сертификата CM."""
+    if spec.transport != "cdn_yandex_v2":
+        raise InstallError("origin", "HTTP-проверка CM предназначена только для CDN Яндекс 2", retryable=False)
+    state = artifacts.get("cloud") or {}
+    certificate_id = state.get("certificate_id")
+    challenges = state.get("http_challenges")
+    if not isinstance(certificate_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,100}", certificate_id):
+        raise InstallError("origin", "Не сохранён сертификат Certificate Manager", retryable=False)
+    if not isinstance(challenges, list) or len(challenges) > 20:
+        raise InstallError("origin", "Некорректные HTTP-проверки Certificate Manager", retryable=False)
+    pending = {}
+    for challenge in challenges:
+        path = challenge.get("path") if isinstance(challenge, dict) else None
+        content = challenge.get("content") if isinstance(challenge, dict) else None
+        if (
+            not isinstance(path, str)
+            or not re.fullmatch(r"/\.well-known/acme-challenge/[A-Za-z0-9_-]{1,256}", path)
+            or not isinstance(content, str)
+            or not content
+            or len(content) > 16384
+            or any(character in content for character in "\x00\r\n")
+            or path in pending
+        ):
+            raise InstallError("origin", "Некорректные HTTP-проверки Certificate Manager", retryable=False)
+        pending[path] = content
+    if not yandex_v2_origin_ready(spec, artifacts):
+        raise InstallError("origin", "Не подтверждён собственный HTTPS origin для проверки CM", retryable=False)
+    await remote.run(f'test "$(cat {ROOT}/.owner)" = {owner_id(spec)}', step="origin")
+    await _check_container_owner(remote, spec, "cdn-nginx")
+    for path, content in pending.items():
+        await remote.write(ROOT + "/nginx/html" + path, content, mode=0o644)
+    await remote.write(
+        ROOT + "/nginx/conf/default.conf", _yandex_v2_nginx_config(spec, artifacts, tls=True), mode=0o644
+    )
+    await remote.run("docker exec cdn-nginx nginx -t && docker exec cdn-nginx nginx -s reload", step="origin")
+    await _confirm_yandex_v2_origin(remote, spec, artifacts)
+
+
+async def _deploy_yandex_v2_tls(remote: RemoteServer, spec: InstallSpec, artifacts: dict, log) -> None:
+    """Развёртывает один домен с непрерывным продлением через CDN."""
+    await ensure_http_tools(remote)
+    await remote.run(
+        f"command -v dig >/dev/null || ( {APT} update && {APT} install -y dnsutils )",
+        step="dependencies",
+        timeout=900,
+    )
+    await _replace_container(remote, spec, "cdn-nginx")
+    cert_dir = ROOT + "/certbot"
+    webroot = ROOT + "/nginx/html"
+    await remote.run(f"mkdir -p {cert_dir}/certs {cert_dir}/var-lib", step="certificate")
+    await remote.write(webroot + "/index.html", _site_html(spec.site_template), mode=0o644)
+    compose = {
+        "services": {
+            "cdn-nginx": {
+                "container_name": "cdn-nginx",
+                "image": "nginx:1.28",
+                "network_mode": "host",
+                "restart": "always",
+                "labels": {"io.solobot.remnawave.owner": owner_id(spec)},
+                "volumes": [
+                    "./conf:/etc/nginx/conf.d:ro",
+                    "./html:/usr/share/nginx/html:ro",
+                    cert_dir + "/certs:/etc/letsencrypt:ro",
+                ],
+            }
+        }
+    }
+    await remote.write(ROOT + "/nginx/compose.json", json.dumps(compose))
+    certbot = (
+        "docker run --rm --network host "
+        f"-v {cert_dir}/certs:/etc/letsencrypt -v {cert_dir}/var-lib:/var/lib/letsencrypt "
+        f"-v {webroot}:/var/www/acme certbot/certbot:v3.2.0 "
+    )
+    existing = await remote.run(
+        f"test -s {shlex.quote(cert_dir + '/certs/live/' + spec.domain + '/fullchain.pem')} && echo YES || true",
+        step="certificate",
+    )
+    start = (
+        f"cd {ROOT}/nginx && docker compose -f compose.json run --rm --no-deps cdn-nginx nginx -t && "
+        "docker compose -f compose.json up -d --force-recreate"
+    )
+    if existing.strip() != "YES":
+        await log("Запуск HTTP origin и выпуск сертификата через webroot")
+        await remote.write(
+            ROOT + "/nginx/conf/default.conf", _yandex_v2_nginx_config(spec, artifacts, tls=False), mode=0o644
+        )
+        await remote.run(start, step="nginx", timeout=600)
+        await remote.run(
+            certbot + "certonly --webroot -w /var/www/acme --non-interactive --agree-tos "
+            f"--email {shlex.quote(spec.email)} --cert-name {shlex.quote(spec.domain)} -d {shlex.quote(spec.domain)}",
+            step="certificate",
+            timeout=300,
+        )
+    await remote.write(
+        ROOT + "/nginx/conf/default.conf", _yandex_v2_nginx_config(spec, artifacts, tls=True), mode=0o644
+    )
+    await remote.run(start, step="nginx", timeout=600)
+    renewal = (
+        f"set -eu\nflock -w 120 {_LOCK} bash -c "
+        + shlex.quote(
+            certbot + f"renew --webroot -w /var/www/acme --cert-name {shlex.quote(spec.domain)} --quiet && "
+            "docker exec cdn-nginx nginx -t && docker exec cdn-nginx nginx -s reload"
+        )
+        + "\n"
+    )
+    await remote.write(ROOT + "/certbot/renew.sh", renewal, mode=0o700)
+    await remote.write(
+        "/etc/systemd/system/solobot-remnawave-cert.service",
+        "[Unit]\nDescription=Renew node TLS certificate\nAfter=docker.service\n"
+        f"[Service]\nType=oneshot\nExecStart=/bin/bash {ROOT}/certbot/renew.sh\n",
+        mode=0o644,
+    )
+    await remote.write(
+        "/etc/systemd/system/solobot-remnawave-cert.timer",
+        "[Unit]\nDescription=Node certificate renewal\n[Timer]\nOnCalendar=*-*-* 03,15:00:00\n"
+        "RandomizedDelaySec=600\nPersistent=true\n[Install]\nWantedBy=timers.target\n",
+        mode=0o644,
+    )
+    await remote.run(
+        "systemctl daemon-reload && systemctl enable --now solobot-remnawave-cert.timer", step="certificate"
+    )
+    await _confirm_yandex_v2_origin(remote, spec, artifacts)
+
+
 async def _deploy_tls(remote: RemoteServer, spec: InstallSpec, artifacts: dict, log) -> None:
     """Выпускает сертификат и запускает собственный nginx-контейнер."""
     if not _uses_tls(spec):
         raise InstallError(
             "certificate", "Для этой роли и транспорта не используется собственный TLS-прокси", retryable=False
         )
+    if spec.transport == "cdn_yandex_v2":
+        await _deploy_yandex_v2_tls(remote, spec, artifacts, log)
+        return
     await ensure_http_tools(remote)
     domain = spec.domain
     cert_dir = ROOT + "/certbot"
@@ -1572,6 +1871,8 @@ def _site_html(template: str) -> str:
 
 def _nginx_config(spec: InstallSpec, artifacts: dict) -> str:
     """Создаёт изолированный TLS-прокси без изменения системного nginx."""
+    if spec.transport == "cdn_yandex_v2":
+        return _yandex_v2_nginx_config(spec, artifacts, tls=True)
     certificate = f"/etc/letsencrypt/live/{spec.domain}"
     tls = (
         f"ssl_certificate {certificate}/fullchain.pem;\nssl_certificate_key {certificate}/privkey.pem;\n"

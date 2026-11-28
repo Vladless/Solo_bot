@@ -198,7 +198,10 @@ def _button(builder, text: str, action: str, job: str = "", value: str = "") -> 
 
 def _params(job: dict) -> dict:
     """Дополняет безопасные параметры значениями по умолчанию."""
-    return {**InstallSpec().to_dict(), **(job.get("pending_params") or job.get("params") or {})}
+    params = {**InstallSpec().to_dict(), **(job.get("pending_params") or job.get("params") or {})}
+    if params["transport"] == "cdn_yandex_v2":
+        params["cdn_domain"] = params["domain"]
+    return params
 
 
 def _display(value) -> str:
@@ -634,7 +637,7 @@ def _deletion_secret_codes(job: dict) -> tuple[str, ...]:
     providers.update(provider for provider in job.get("cloud_providers") or [] if provider in ("vk", "yandex"))
     if params["transport"] == "cdn_vk":
         providers.add("vk")
-    if params["transport"] == "cdn_yandex":
+    if params["transport"] in {"cdn_yandex", "cdn_yandex_v2"}:
         providers.add("yandex")
     if job.get("has_cloud_resources") and not providers:
         providers.update({"vk", "yandex"})
@@ -733,6 +736,8 @@ def _field_button(builder, lines: list[str], params: dict, job_id: str, code: st
         title = "Домен Hysteria2"
     elif code == "dm" and params["transport"] == "vless_tcp_selfsteal":
         title = "Собственный домен Selfsteal"
+    elif code == "dm" and params["transport"] == "cdn_yandex_v2":
+        title = "Общий домен сайта и CDN"
     if code == "ca":
         title = _cascade_address_title(params)
     elif code == "cp":
@@ -1151,7 +1156,8 @@ async def _step(event, state: FSMContext, job: dict, step: str = "1") -> None:
             for code in ("dm", "em"):
                 _field_button(builder, lines, params, job_id, code)
         if params["transport"].startswith("cdn_"):
-            _field_button(builder, lines, params, job_id, "cd")
+            if params["transport"] != "cdn_yandex_v2":
+                _field_button(builder, lines, params, job_id, "cd")
             if params["transport"] == "cdn_vk":
                 _field_button(builder, lines, params, job_id, "vp")
                 _vk_auth_choices(builder, params, job_id)
@@ -1165,9 +1171,17 @@ async def _step(event, state: FSMContext, job: dict, step: str = "1") -> None:
             for code in codes:
                 lines.append(SECRET_FIELDS[code][1] + ": " + _secret_status(job, SECRET_FIELDS[code][0]))
                 _button(builder, SECRET_FIELDS[code][1], "s", job_id, code)
-            lines.append(
-                "Укажите два домена: origin с A/AAAA на IP сервера и домен CDN. После создания CDN бот покажет нужную запись CNAME и дождётся DNS."
-            )
+            if params["transport"] == "cdn_yandex_v2":
+                lines.extend([
+                    "Один домен для сайта и CDN. Сначала направьте его A-запись на IPv4 сервера; порты 80/TCP и 7443/TCP должны быть доступны.",
+                    "Бот выпустит сертификаты через HTTP. Затем замените A-запись на CNAME, который покажет установка; отдельная запись _acme-challenge не нужна.",
+                    "Хост появится после проверки сертификата CDN и настоящей передачи данных через XHTTP. Старые DNS-кэши обходятся служебным адресом CDN с вашим SNI.",
+                    "Если домашний роутер использует VPN, добавьте для домена этого подключения DIRECT на TCP/443. Общие IP CDN исключать не нужно.",
+                ])
+            else:
+                lines.append(
+                    "Укажите два домена: origin с A/AAAA на IP сервера и домен CDN. После создания CDN бот покажет нужную запись CNAME и дождётся DNS."
+                )
         elif params["transport"] == "hysteria2":
             lines.append(
                 "Hysteria2 работает через UDP. Укажите домен с A/AAAA на IP сервера и email для сертификата. Порт 80/TCP нужен для выпуска и продления сертификата."
@@ -1289,7 +1303,7 @@ async def _advanced(event, state: FSMContext, job: dict, section: str) -> None:
             if key == "profile" and params["role"] == "haproxy_entry":
                 continue
             _button(builder, STEP_NAMES[key], "step", job_id, key)
-        if params["transport"] == "cdn_yandex":
+        if params["transport"] in {"cdn_yandex", "cdn_yandex_v2"}:
             _field_button(builder, lines, params, job_id, "fd")
         elif params["transport"] == "cdn_vk":
             _field_button(builder, lines, params, job_id, "vp")
@@ -1425,14 +1439,17 @@ def _summary(job: dict) -> str:
         lines.append(f"{_client_port_title(params)}: {_copyable(params['client_port'])}")
     if params["role"] != "haproxy_entry" and params["transport"] in CERTIFICATE_TRANSPORTS:
         lines.extend([
-            f"Домен / origin: {_copyable(params['domain'])}",
+            f"{'Общий домен сайта и CDN' if params['transport'] == 'cdn_yandex_v2' else 'Домен / origin'}: {_copyable(params['domain'])}",
             f"Email сертификата: {_copyable(params['email'])}",
         ])
     if params["transport"].startswith("cdn_"):
-        lines.extend([
-            f"Домен CDN: {_copyable(params['cdn_domain'])}",
-            "Ресурсы CDN оплачиваются у провайдера и сохраняются при отмене установки.",
-        ])
+        if params["transport"] != "cdn_yandex_v2":
+            lines.append(f"Домен CDN: {_copyable(params['cdn_domain'])}")
+        else:
+            lines.append(
+                "DNS: сначала A-запись на IPv4 сервера, затем CNAME по инструкции бота. Сертификаты подтверждаются через HTTP."
+            )
+        lines.append("Ресурсы CDN оплачиваются у провайдера и сохраняются при отмене установки.")
         if params["transport"] == "cdn_vk":
             lines.append(f"ID проекта VK Cloud: {_copyable(params['cloud'].get('project_id'))}")
             lines.append(
@@ -1972,6 +1989,13 @@ async def _prompt(event, state: FSMContext, job: dict, code: str, *, secret: boo
         )
         if params["role"] == "haproxy_exit":
             hint += " Это домен выходного сервера. IP входа клиентов и IP связи каскада задаются отдельно."
+    elif code == "dm" and params["transport"] == "cdn_yandex_v2":
+        title = "Общий домен сайта и CDN"
+        hint = (
+            "Укажите один собственный домен без протокола и пути. Сначала добавьте A-запись на IPv4 этого сервера. "
+            "После выпуска HTTP-сертификатов бот покажет CNAME Яндекс CDN: замените им исходную запись. "
+            "Origin останется IP-адресом сервера, поэтому петли через CDN не будет."
+        )
     await state.set_state(RemnaInstallState.secret if secret else RemnaInstallState.value)
     await state.update_data(job_id=job["id"], field=code, step=data.get("step", "1"))
     builder = InlineKeyboardBuilder()
@@ -2118,7 +2142,7 @@ async def _missing_input(event, state: FSMContext, job: dict, step: str) -> bool
                     code = candidate
                     break
         if not code and params["transport"].startswith("cdn_"):
-            if not params["cdn_domain"]:
+            if not params["cdn_domain"] and params["transport"] != "cdn_yandex_v2":
                 code = "cd"
             elif params["transport"] == "cdn_vk":
                 code, secret = _vk_missing_auth(job)
@@ -2547,7 +2571,7 @@ async def installer_action(callback: CallbackQuery, callback_data: InstallCallba
                 _vk_auth_fields(params)
                 if params["transport"] == "cdn_vk"
                 else ("ya",)
-                if params["transport"] == "cdn_yandex"
+                if params["transport"] in {"cdn_yandex", "cdn_yandex_v2"}
                 else ()
             )
             for code in (
@@ -2626,7 +2650,7 @@ async def installer_action(callback: CallbackQuery, callback_data: InstallCallba
                     else ROLES
                 )
                 for role in roles:
-                    if action == "roles" and params["transport"] == "hysteria2" and role != "normal":
+                    if action == "roles" and params["transport"] in {"hysteria2", "cdn_yandex_v2"} and role != "normal":
                         continue
                     title = (
                         "Нода 1 — вход VLESS"
@@ -2673,7 +2697,13 @@ async def installer_action(callback: CallbackQuery, callback_data: InstallCallba
                 raise ValueError(
                     "Каскад HAProxy поддерживает Reality Selfsteal и VLESS TCP Reality; сначала смените роль"
                 )
-            job = await _save(job, owner, {"transport": transports[int(value)]}, state)
+            transport = transports[int(value)]
+            values = {"transport": transport}
+            if transport == "cdn_yandex_v2":
+                values["cdn_domain"] = params["domain"]
+            elif params["transport"] == "cdn_yandex_v2":
+                values["cdn_domain"] = ""
+            job = await _save(job, owner, values, state)
             return await _step(callback, state, job, "2")
         if action == "role":
             if value not in ROLES:
@@ -3576,6 +3606,8 @@ async def installer_input(message: Message, state: FSMContext, session=None):
             if code in {"fd", "vp"}
             else {FIELDS[code][0]: value}
         )
+        if _params(job)["transport"] == "cdn_yandex_v2" and code in {"dm", "cd"}:
+            values = {"domain": value, "cdn_domain": value}
         job = await _save(job, message.from_user.id, values, state)
         if code == "vp" and data.get("vk_auth_setup"):
             return await _vk_auth_setup(message, state, job)

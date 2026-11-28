@@ -1,6 +1,7 @@
 import asyncio
 import copy
 import hashlib
+import ipaddress
 import json
 import re
 import uuid
@@ -225,6 +226,30 @@ def _approved_domains(spec: InstallSpec, artifacts: dict, states: list[dict]) ->
     return {value for value in values if isinstance(value, str) and value}
 
 
+def _origin_sources(state: dict, domains: set[str]) -> set[str]:
+    """Ограничивает IP-источники точным снимком второго варианта."""
+    if state.get("variant") != "cdn_yandex_v2":
+        if any(key in state for key in ("origin_source", "origin_source_intents")):
+            return set()
+        suffix = ":7443" if state["provider"] == "yandex" else ""
+        return {domain + suffix for domain in domains}
+    intents = state.get("origin_source_intents", [])
+    if state["provider"] != "yandex" or not isinstance(intents, list):
+        return set()
+    sources = [state.get("origin_source"), *intents]
+    for source in sources:
+        match = re.fullmatch(r"(?:([0-9.]+)|\[([0-9A-Fa-f:.]+)\]):7443", source) if isinstance(source, str) else None
+        if match is None:
+            return set()
+        try:
+            address = ipaddress.ip_address(match.group(1) or match.group(2))
+        except ValueError:
+            return set()
+        if address.version != (4 if match.group(1) else 6):
+            return set()
+    return set(sources)
+
+
 def _owns(kind: str, item: dict, state: dict, domains: set[str], names: set[str]) -> bool:
     """Проверяет отметки установщика и управляемые связи объекта."""
     provider, scope = _scope(state)
@@ -240,7 +265,7 @@ def _owns(kind: str, item: dict, state: dict, domains: set[str], names: set[str]
             and isinstance(origins[0], dict)
             and origins[0].get("enabled") is True
             and origins[0].get("backup") is False
-            and origins[0].get("source") in {domain + (":7443" if provider == "yandex" else "") for domain in domains}
+            and origins[0].get("source") in _origin_sources(state, domains)
         )
     if kind == "certificate":
         labels = item.get("labels")

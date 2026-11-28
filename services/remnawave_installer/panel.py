@@ -63,6 +63,26 @@ def _host_identity_matches(host: Any, expected: dict) -> bool:
     )
 
 
+def _cdn_transport_matches(host: dict, expected: dict) -> bool:
+    """Сверяет фактические клиентские параметры проверенного CDN."""
+    fields = (
+        "address",
+        "port",
+        "inbound",
+        "nodes",
+        "sni",
+        "host",
+        "alpn",
+        "fingerprint",
+        "securityLayer",
+        "path",
+        "xhttpExtraParams",
+        "overrideSniFromAddress",
+        "keepSniBlank",
+    )
+    return all(host.get(key) == expected[key] for key in fields if key in expected)
+
+
 def _listens_on(inbound: dict, address: str) -> bool:
     """Проверяет доступность нужного IP в настройках инбаунда."""
     try:
@@ -721,6 +741,11 @@ class InstallerPanel:
         cdn = spec.transport.startswith("cdn_")
         if cdn and not artifacts.get("cloud", {}).get("ready"):
             raise InstallError("panel_host", "CDN ещё не готов к публикации")
+        if spec.transport == "cdn_yandex_v2":
+            from .cdn_probe import verification_current
+
+            if not verification_current(spec, artifacts):
+                raise InstallError("panel_host", "Сначала подтвердите клиентское подключение через Яндекс CDN 2")
         body = self._host_body(spec, artifacts)
         address = body["address"]
         created = False
@@ -730,7 +755,13 @@ class InstallerPanel:
             hosts = await self._call("GET", "/hosts")
             if not isinstance(hosts, list) or any(not isinstance(item, dict) for item in hosts):
                 raise InstallError("panel_host", "Панель вернула некорректный список хостов")
-            collisions = [host for host in hosts if host.get("address") == address and host.get("port") == body["port"]]
+            collisions = [
+                host
+                for host in hosts
+                if host.get("address") == address
+                and host.get("port") == body["port"]
+                and (spec.transport != "cdn_yandex_v2" or host.get("sni") == body["sni"])
+            ]
             owned = [host for host in collisions if _host_identity_matches(host, body)]
             if len(owned) == 1:
                 host = owned[0]
@@ -752,6 +783,10 @@ class InstallerPanel:
             and any(host.get(key) != value for key, value in body.items())
         ):
             raise InstallError("panel_host", "Сохранённый хост не соответствует задаче", retryable=False)
+        if spec.transport == "cdn_yandex_v2" and not _cdn_transport_matches(host, body):
+            raise InstallError(
+                "panel_host", "Параметры хоста CDN изменены: клиентское подключение не подтверждено", retryable=False
+            )
         artifacts["host_snapshot"] = copy.deepcopy(host)
         if artifacts.get("host_recovery"):
             artifacts["host_recovery"] = {"status": "bound", "expected": body}
@@ -777,10 +812,27 @@ class InstallerPanel:
                     "panel_host", "Не подтверждена выходная нода HAProxy на выбранной панели", retryable=False
                 )
         cdn = spec.transport.startswith("cdn_")
+        endpoint = spec.cdn_domain
+        if spec.transport == "cdn_yandex_v2":
+            from .types import _domain
+
+            cloud = artifacts.get("cloud") or {}
+            snapshot = artifacts.get("host_snapshot") or {}
+            saved_endpoint = (
+                cloud.get("cname_target")
+                if cloud.get("domain") == spec.cdn_domain
+                else snapshot.get("address")
+                if snapshot.get("sni") == spec.cdn_domain
+                else ""
+            )
+            try:
+                endpoint = _domain(saved_endpoint or "")
+            except ValueError:
+                raise InstallError("panel_host", "Не сохранён служебный адрес Яндекс CDN 2") from None
         address = (
             spec.address
             if spec.role == "haproxy_entry"
-            else spec.cdn_domain
+            else endpoint
             if cdn
             else spec.domain
             if spec.transport == "vless_tcp_selfsteal"
@@ -801,13 +853,16 @@ class InstallerPanel:
         elif cdn:
             body.update(
                 path=artifacts.get("xhttp_path"),
-                sni=address,
-                host=address,
+                sni=spec.cdn_domain,
+                host=spec.cdn_domain,
                 alpn="h2" if spec.transport == "cdn_vk" else "h2,http/1.1",
                 fingerprint="firefox",
                 securityLayer="TLS",
                 xhttpExtraParams=artifacts.get("xhttp_extra", {}),
             )
+            if spec.transport == "cdn_yandex_v2":
+                body["nodes"] = [_uuid(artifacts.get("node_uuid"), "нода CDN")]
+                body.update(overrideSniFromAddress=False, keepSniBlank=False)
         elif spec.transport == "hysteria2":
             body.update(sni=spec.domain, alpn="h3", securityLayer="TLS")
         return body
@@ -823,6 +878,10 @@ class InstallerPanel:
             return {"host_uuid": artifacts["host_uuid"]} if artifacts.get("host_uuid") else {}
         await self._ready()
         previous = self._host_body(previous_spec, artifacts)
+        if previous_spec.transport == "cdn_yandex_v2":
+            saved = artifacts.get("host_snapshot") or {}
+            if saved.get("uuid") == artifacts.get("host_uuid") and saved.get("inbound") == previous["inbound"]:
+                previous = {**previous, **{key: copy.deepcopy(saved[key]) for key in previous if key in saved}}
         desired = self._host_body(spec, artifacts)
         if not artifacts.get("host_uuid") and (artifacts.get("host_recovery") or {}).get("status") in {
             "missing",
@@ -845,8 +904,10 @@ class InstallerPanel:
                 item
                 for item in hosts
                 if any(
-                    item.get("address") == body["address"] and item.get("port") == body["port"]
-                    for body in (previous, desired)
+                    item.get("address") == body["address"]
+                    and item.get("port") == body["port"]
+                    and (candidate.transport != "cdn_yandex_v2" or item.get("sni") == body.get("sni"))
+                    for body, candidate in ((previous, previous_spec), (desired, spec))
                 )
             ]
             owned = [
@@ -871,10 +932,19 @@ class InstallerPanel:
             or not any(_host_identity_matches(host, body) for body in (previous, desired, *approved))
         ):
             raise InstallError("panel_host", "Обновление чужого или изменённого хоста запрещено", retryable=False)
+        if previous_spec.transport == "cdn_yandex_v2" and not any(
+            _cdn_transport_matches(host, body) for body in (previous, desired)
+        ):
+            raise InstallError("panel_host", "Клиентские параметры хоста CDN изменены вне установщика", retryable=False)
         if spec.publish_host and spec.transport.startswith("cdn_"):
             cloud = artifacts.get("cloud") or {}
             if not cloud.get("ready") or cloud.get("domain") != spec.cdn_domain:
                 raise InstallError("panel_host", "Новый CDN ещё не готов к публикации")
+            if spec.transport == "cdn_yandex_v2":
+                from .cdn_probe import verification_current
+
+                if not verification_current(spec, artifacts):
+                    raise InstallError("panel_host", "Клиентская проверка Яндекс CDN 2 ещё не подтверждена")
         reset_transport = previous_spec.transport != spec.transport and (
             previous_spec.transport.startswith("cdn_") or previous_spec.transport == "hysteria2"
         )
@@ -902,6 +972,8 @@ class InstallerPanel:
             host = await self._call("PATCH", "/hosts", {"uuid": host_uuid, **desired})
         if not isinstance(host, dict) or any(host.get(key) != value for key, value in desired.items()):
             raise InstallError("panel_host", "Изменение хоста не подтверждено панелью")
+        if spec.transport == "cdn_yandex_v2" and not _cdn_transport_matches(host, self._host_body(spec, artifacts)):
+            raise InstallError("panel_host", "Панель не подтвердила проверенные клиентские параметры CDN")
         artifacts["host_snapshot"] = copy.deepcopy(host)
         if artifacts.get("host_recovery"):
             artifacts["host_recovery"] = {"status": "bound", "expected": self._host_body(spec, artifacts)}

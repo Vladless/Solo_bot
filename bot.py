@@ -1,7 +1,7 @@
 from importlib import import_module
 
 
-version = "6.0.2-2711260833"
+version = "6.0.2-2811262352"
 
 from aiogram import Bot, Dispatcher
 from aiogram.client.default import DefaultBotProperties

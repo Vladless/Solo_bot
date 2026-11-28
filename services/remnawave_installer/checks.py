@@ -210,8 +210,13 @@ async def check_node_runtime(remote, spec: InstallSpec, artifacts: dict) -> dict
     return safe
 
 
-async def check_origin_dns(spec: InstallSpec) -> None:
+async def check_origin_dns(spec: InstallSpec, artifacts: dict | None = None) -> None:
     """Проверяет адрес origin до создания ресурсов панели и облака."""
+    if spec.transport == "cdn_yandex_v2":
+        from .remote import yandex_v2_origin_ready
+
+        if yandex_v2_origin_ready(spec, artifacts or {}):
+            return
     if not needs_certificate(spec):
         return
     family = "AAAA" if ipaddress.ip_address(spec.address).version == 6 else "A"

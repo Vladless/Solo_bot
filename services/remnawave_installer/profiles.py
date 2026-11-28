@@ -69,6 +69,8 @@ def generate_keys(spec: InstallSpec) -> dict:
             ])
             + "/"
         )
+        if spec.transport == "cdn_yandex_v2":
+            path = path.rstrip("/") + secrets.token_hex(8) + "/"
         return {"xhttp_path": path, "xhttp_extra": _cdn_extra(spec.transport, path)}
     if spec.transport in {"vless_encryption", "hysteria2"}:
         return {}

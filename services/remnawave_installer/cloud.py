@@ -1,6 +1,7 @@
 import asyncio
 import copy
 import hashlib
+import ipaddress
 import json
 import re
 import time
@@ -8,7 +9,7 @@ import uuid
 
 from collections.abc import Awaitable, Callable
 from datetime import datetime, timezone
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
 import httpx
 import jwt
@@ -25,6 +26,51 @@ YANDEX_RESOURCES = "https://resource-manager.api.cloud.yandex.net/resource-manag
 YANDEX_OPERATIONS = "https://operation.api.cloud.yandex.net/operations"
 DOH = ("https://dns.google/resolve", "https://cloudflare-dns.com/dns-query")
 Checkpoint = Callable[[dict], Awaitable[None]]
+OriginSync = Callable[[InstallSpec, dict], Awaitable[None]]
+CnameCheck = Callable[[InstallSpec, dict], Awaitable[bool]]
+YANDEX_TRANSPORTS = frozenset({"cdn_yandex", "cdn_yandex_v2"})
+CDN_TRANSPORTS = frozenset({"cdn_vk", *YANDEX_TRANSPORTS})
+
+
+def _yandex_v2_source(spec: InstallSpec) -> str:
+    """Фиксирует IP источника без обращения к клиентскому DNS."""
+    address = ipaddress.ip_address(spec.address)
+    if address.version != 4:
+        raise InstallError("cloud", "CDN Яндекс 2 поддерживает только IPv4 источника", retryable=False)
+    return f"{address}:7443"
+
+
+def _yandex_v2_options(spec: InstallSpec) -> dict:
+    """Задаёт отдельные параметры одноимённого источника и CDN."""
+    return {
+        "hostOptions": {"host": {"enabled": True, "value": spec.domain}},
+        "customServerName": {"enabled": True, "value": spec.domain},
+        "edgeCacheSettings": {"enabled": False},
+        "browserCacheSettings": {"enabled": True, "value": "0"},
+        "allowedHttpMethods": {"enabled": True, "value": ["GET", "HEAD", "OPTIONS"]},
+        "redirectOptions": {"redirectHttpToHttps": {"enabled": True, "value": False}},
+    }
+
+
+def _yandex_v2_settings_match(resource: dict, spec: InstallSpec) -> bool:
+    """Сверяет подтверждённые облаком параметры второго варианта."""
+    options = resource.get("options") or {}
+    browser = options.get("browserCacheSettings") or {}
+    methods = options.get("allowedHttpMethods") or {}
+    redirect = (options.get("redirectOptions") or {}).get("redirectHttpToHttps") or {}
+    return bool(
+        options.get("hostOptions") == {"host": {"enabled": True, "value": spec.domain}}
+        and options.get("customServerName") == {"enabled": True, "value": spec.domain}
+        and (options.get("edgeCacheSettings") or {}).get("enabled") is False
+        and (
+            browser.get("enabled") is False or browser.get("enabled") is True and str(browser.get("value", "0")) == "0"
+        )
+        and methods.get("enabled") is True
+        and set(methods.get("value") or []) == {"GET", "HEAD", "OPTIONS"}
+        and not (redirect.get("enabled") is True and redirect.get("value") is True)
+        and resource.get("originProtocol") == "HTTPS"
+        and (resource.get("tls") or {}).get("profile") == "PROFILE_SECURE"
+    )
 
 
 def _http_client() -> httpx.AsyncClient:
@@ -81,6 +127,42 @@ async def _cname_visible(client: httpx.AsyncClient, record: dict) -> bool:
     return any(await asyncio.gather(*(ask(endpoint) for endpoint in DOH)))
 
 
+async def _closest_yandex_nameservers(client: httpx.AsyncClient, name: str) -> list[str]:
+    """Ищет ближайшую DNS-зону ограниченным числом запросов."""
+    labels = _domain(name).split(".")
+
+    async def ask(endpoint: str, candidate: str) -> list[str]:
+        try:
+            response = await client.get(
+                endpoint,
+                params={"name": candidate, "type": "NS"},
+                headers={"Accept": "application/dns-json"},
+                timeout=10,
+            )
+            payload = response.json() if response.status_code == 200 else {}
+            if payload.get("Status") != 0:
+                return []
+            result = []
+            for item in payload.get("Answer", []):
+                if (
+                    isinstance(item, dict)
+                    and item.get("type") == 2
+                    and _dns_name(str(item.get("name") or "")) == candidate
+                ):
+                    result.append(_domain(str(item.get("data") or "")))
+            return result
+        except (httpx.HTTPError, ValueError, TypeError, AttributeError):
+            return []
+
+    for offset in range(min(4, len(labels) - 1)):
+        candidate = ".".join(labels[offset:])
+        results = await asyncio.gather(*(ask(endpoint, candidate) for endpoint in DOH))
+        servers = sorted({server for result in results for server in result})
+        if servers:
+            return servers[:4]
+    return []
+
+
 async def _probe_cdn(client: httpx.AsyncClient, spec: InstallSpec, path: str) -> int:
     """Проверяет HTTPS-цепочку CDN до транспорта."""
     try:
@@ -95,6 +177,21 @@ async def _probe_cdn(client: httpx.AsyncClient, spec: InstallSpec, path: str) ->
         return 0
 
 
+async def _probe_yandex_v2(client: httpx.AsyncClient, spec: InstallSpec, endpoint: str, health: dict) -> dict:
+    """Проверяет точное тело origin через CDN с правильным SNI."""
+    try:
+        response = await client.get(
+            f"https://{endpoint}{health['health_path']}",
+            headers={"Host": spec.domain},
+            extensions={"sni_hostname": spec.domain},
+            follow_redirects=False,
+            timeout=15,
+        )
+        return {"http_status": response.status_code, "body_matches": response.content == health["health_body"].encode()}
+    except httpx.HTTPError:
+        return {"http_status": 0, "body_matches": False}
+
+
 class _Cloud:
     def __init__(
         self,
@@ -103,6 +200,9 @@ class _Cloud:
         secrets: dict,
         artifacts: dict,
         checkpoint: Checkpoint | None,
+        *,
+        origin_sync: OriginSync | None = None,
+        cname_check: CnameCheck | None = None,
     ) -> None:
         self.client = client
         self.spec = spec
@@ -110,6 +210,8 @@ class _Cloud:
         self.artifacts = artifacts
         self.state = artifacts.setdefault("cloud", {})
         self.checkpoint = checkpoint
+        self.origin_sync = origin_sync
+        self.cname_check = cname_check
         self.iam_token = ""
         self.vk_token = ""
         self.vk_token_expires_at = 0.0
@@ -282,6 +384,16 @@ class _Cloud:
         self.state["dns_records"] = records
         missing = [record for record in records if not await _cname_visible(self.client, record)]
         await self.save()
+        if (
+            missing
+            and self.spec.transport == "cdn_yandex_v2"
+            and self.cname_check is not None
+            and records == [{"type": "CNAME", "name": self.spec.cdn_domain, "value": self.state.get("cname_target")}]
+        ):
+            self.state["cname_nameservers"] = await _closest_yandex_nameservers(self.client, self.spec.cdn_domain)
+            await self.save()
+            if self.state["cname_nameservers"] and await self.cname_check(self.spec, self.artifacts):
+                return
         if missing:
             raise InstallWaitingError(
                 "Пропишите CNAME-записи у регистратора и нажмите «Проверить»", records=records, retry_after=60
@@ -293,9 +405,22 @@ class _Cloud:
         if not isinstance(path, str) or not re.fullmatch(r"/(?:[A-Za-z0-9_-]+/)+", path):
             raise InstallError("cloud", "В снимке отсутствует корректный путь XHTTP", retryable=False)
         self.state.setdefault("delivery_started_at", time.time())
-        status = await _probe_cdn(self.client, self.spec, path)
+        if self.spec.transport == "cdn_yandex_v2":
+            health = self.artifacts.get("yandex_v2_origin") or {}
+            if (
+                not re.fullmatch(r"/solobot-cdn-health-[a-f0-9]{16}", str(health.get("health_path", "")))
+                or health.get("health_body") != "solobot cdn origin ok\n"
+            ):
+                raise InstallError("cloud", "Origin не сохранил параметры проверки CDN Яндекс 2", retryable=False)
+            probe = await _probe_yandex_v2(self.client, self.spec, _domain(self.state.get("cname_target", "")), health)
+            status = probe["http_status"]
+            self.state["delivery_body_matches"] = probe["body_matches"]
+            self.state["ready"] = status == 200 and probe["body_matches"]
+            self.state["ready_delivery"] = self.state["ready"]
+        else:
+            status = await _probe_cdn(self.client, self.spec, path)
+            self.state["ready"] = status in ({400} if self.spec.transport == "cdn_vk" else {200, 400})
         self.state["last_http_status"] = status
-        self.state["ready"] = status in ({400} if self.spec.transport == "cdn_vk" else {200, 400})
         await self.save()
         if self.state["ready"]:
             self.state["dns_records"] = []
@@ -367,6 +492,224 @@ class _Cloud:
         self.state[kind + "_id"] = _identifier(resource.get("id"))
         await self.save()
         return resource
+
+    async def yandex_v2_folder(self) -> str:
+        """Выбирает каталог ключа перед общим поиском каталогов."""
+        folder_id = self.state.get("folder_id") or self.spec.cloud.get("folder_id")
+        if not folder_id:
+            key = self.secrets["yandex_key"]
+            key = json.loads(key) if isinstance(key, str) else key
+            account_id = _identifier(key["service_account_id"])
+            try:
+                account = await self.request(
+                    "GET", f"https://iam.api.cloud.yandex.net/iam/v1/serviceAccounts/{account_id}", auth="yandex"
+                )
+                folder_id = account.get("folderId")
+            except InstallError as error:
+                if error.step != "cloud_auth":
+                    raise
+        if not folder_id:
+            clouds = await self.list_yandex(f"{YANDEX_RESOURCES}/clouds", "clouds", {})
+            if not clouds:
+                raise InstallError("cloud", "Сервисному аккаунту недоступны облака; укажите каталог")
+            folders = await self.list_yandex(
+                f"{YANDEX_RESOURCES}/folders", "folders", {"cloudId": _identifier(clouds[0].get("id"))}
+            )
+            if not folders:
+                raise InstallError("cloud", "Сервисному аккаунту недоступны каталоги")
+            folder_id = folders[0].get("id")
+        self.state["folder_id"] = _identifier(folder_id)
+        await self.save()
+        return self.state["folder_id"]
+
+    async def sync_yandex_v2_origin(self) -> None:
+        """Передаёт сохранённую HTTP-проверку управляемому origin."""
+        if self.origin_sync is None:
+            raise InstallError("cloud", "Для CDN Яндекс 2 требуется синхронизация HTTP origin", retryable=False)
+        await self.save()
+        await self.origin_sync(self.spec, self.artifacts)
+        await self.save()
+
+    def yandex_v2_challenges(self, certificate: dict) -> list[dict]:
+        """Проверяет безопасные пути HTTP-проверок своего домена."""
+        challenges = []
+        for item in certificate.get("challenges", []):
+            if not isinstance(item, dict) or not isinstance(item.get("httpChallenge"), dict):
+                continue
+            value = item["httpChallenge"]
+            parsed = urlsplit(str(value.get("url") or ""))
+            content = value.get("content")
+            try:
+                valid_port = parsed.port in {None, 80}
+            except ValueError:
+                valid_port = False
+            if (
+                parsed.scheme != "http"
+                or parsed.hostname != self.spec.domain
+                or not valid_port
+                or parsed.username is not None
+                or parsed.password is not None
+                or parsed.query
+                or parsed.fragment
+                or not re.fullmatch(r"/\.well-known/acme-challenge/[A-Za-z0-9_-]{1,256}", parsed.path)
+                or not isinstance(content, str)
+                or not 0 < len(content) <= 16384
+                or "\x00" in content
+            ):
+                raise InstallError("cloud", "Яндекс вернул некорректную HTTP-проверку сертификата", retryable=False)
+            challenges.append({"path": parsed.path, "content": content})
+        return challenges
+
+    def owns_yandex_v2_resource(self, resource: dict) -> bool:
+        """Проверяет собственный ресурс до изменения его настроек."""
+        return bool(
+            str(resource.get("id")) == self.state["resource_id"]
+            and resource.get("folderId") == self.state["folder_id"]
+            and resource.get("cname") == self.spec.cdn_domain
+            and str(resource.get("originGroupId")) == self.state["origin_group_id"]
+            and resource.get("secondaryHostnames", []) == []
+            and (resource.get("labels") or {}).get("solo-installer") == self.state["nonce"]
+            and ((resource.get("sslCertificate") or {}).get("data") or {}).get("cm", {}).get("id")
+            == self.state["certificate_id"]
+        )
+
+    async def configure_yandex_v2(self) -> dict:
+        """Настраивает отдельный CDN с HTTP-проверкой и IP источником."""
+        source = _yandex_v2_source(self.spec)
+        await self.refresh_iam()
+        folder_id = await self.yandex_v2_folder()
+        name = "solo-" + self.state["nonce"]
+        group_name = self.state.get("origin_group_name", name)
+        if self.state.get("origin_source") not in {None, source}:
+            raise InstallError(
+                "cloud", "IP сохранённого origin изменился; примените изменение установки", retryable=False
+            )
+        self.state.setdefault("origin_source", source)
+        self.state.setdefault("origin_source_intents", [source])
+        await self.save()
+        if self.state.get("origin_group_id"):
+            group = await self.request(
+                "GET",
+                f"{YANDEX_CDN}/originGroups/{_identifier(self.state['origin_group_id'])}",
+                params={"folderId": folder_id},
+                auth="yandex",
+            )
+        else:
+            group = await self.yandex_create(
+                "origin_group",
+                f"{YANDEX_CDN}/originGroups",
+                {
+                    "folderId": folder_id,
+                    "name": group_name,
+                    "useNext": True,
+                    "origins": [{"source": source, "enabled": True, "backup": False}],
+                    "providerType": "ourcdn",
+                },
+            )
+        if (
+            group.get("folderId") != folder_id
+            or group.get("name") != group_name
+            or str(group.get("id")) != self.state["origin_group_id"]
+            or group.get("useNext") is not True
+            or [item.get("source") for item in group.get("origins", [])] != [source]
+            or group["origins"][0].get("enabled") is not True
+            or group["origins"][0].get("backup") is not False
+        ):
+            raise InstallError("cloud", "Сохранённая группа IP origin изменена вне установщика", retryable=False)
+        if not self.state.get("certificate_id"):
+            await self.yandex_create(
+                "certificate",
+                f"{YANDEX_CERTIFICATES}/certificates/requestNew",
+                {
+                    "folderId": folder_id,
+                    "name": name,
+                    "domains": [self.spec.cdn_domain],
+                    "challengeType": "HTTP",
+                    "labels": {"solo-installer": self.state["nonce"]},
+                },
+            )
+        certificate = await self.request(
+            "GET",
+            f"{YANDEX_CERTIFICATES}/certificates/{_identifier(self.state['certificate_id'])}",
+            params={"view": "FULL"},
+            auth="yandex",
+        )
+        if (
+            certificate.get("folderId") != folder_id
+            or certificate.get("name") != name
+            or certificate.get("domains") != [self.spec.cdn_domain]
+            or (certificate.get("labels") or {}).get("solo-installer") != self.state["nonce"]
+        ):
+            raise InstallError("cloud", "Сохранённый HTTP-сертификат не соответствует установке", retryable=False)
+        if certificate.get("status") in {"INVALID", "REVOKED", "FAILED", "RENEWAL_FAILED"}:
+            raise InstallError("cloud", "Яндекс отклонил HTTP-проверку сертификата")
+        self.state["http_challenges"] = self.yandex_v2_challenges(certificate)
+        await self.sync_yandex_v2_origin()
+        if certificate.get("status") != "ISSUED":
+            started = self.state.setdefault("certificate_wait_started_at", time.time())
+            await self.save()
+            if time.time() - started > 10800:
+                raise InstallError("cloud", "HTTP-сертификат Яндекса не выпущен за три часа")
+            raise InstallWaitingError(
+                "Ожидается выпуск HTTP-сертификата Яндекса; проверка размещена на origin", retry_after=30
+            )
+        self.state.pop("certificate_wait_started_at", None)
+        if self.state.get("resource_id"):
+            resource = await self.request(
+                "GET", f"{YANDEX_CDN}/resources/{_identifier(self.state['resource_id'])}", auth="yandex"
+            )
+        else:
+            resource = await self.yandex_create(
+                "resource",
+                f"{YANDEX_CDN}/resources",
+                {
+                    "folderId": folder_id,
+                    "cname": self.spec.cdn_domain,
+                    "origin": {"originGroupId": self.state["origin_group_id"]},
+                    "secondaryHostnames": {"values": []},
+                    "originProtocol": "HTTPS",
+                    "active": True,
+                    "providerType": "ourcdn",
+                    "labels": {"solo-installer": self.state["nonce"]},
+                    "options": _yandex_v2_options(self.spec),
+                    "tls": {"profile": "PROFILE_SECURE"},
+                    "sslCertificate": {"type": "CM", "data": {"cm": {"id": self.state["certificate_id"]}}},
+                },
+            )
+        if not self.owns_yandex_v2_resource(resource):
+            raise InstallError("cloud", "Сохранённый CDN Яндекс 2 изменён вне установщика", retryable=False)
+        if not _yandex_v2_settings_match(resource, self.spec):
+            self.state["ready"] = False
+            self.state["ready_delivery"] = False
+            self.state.setdefault("settings_wait_started_at", time.time())
+            options = _yandex_v2_options(self.spec)
+            await self.yandex_create(
+                "edit_resource_" + _change_target(self.spec, self.artifacts)[:16],
+                f"{YANDEX_CDN}/resources/{_identifier(self.state['resource_id'])}",
+                {
+                    "options": options,
+                    "tls": {"profile": "PROFILE_SECURE"},
+                    "updateMask": ",".join([*("options." + key for key in options), "tls.profile"]),
+                },
+                method="PATCH",
+            )
+            resource = await self.request(
+                "GET", f"{YANDEX_CDN}/resources/{_identifier(self.state['resource_id'])}", auth="yandex"
+            )
+            if not self.owns_yandex_v2_resource(resource):
+                raise InstallError("cloud", "Связи CDN Яндекс 2 изменились во время настройки", retryable=False)
+            if not _yandex_v2_settings_match(resource, self.spec):
+                await self.save()
+                if time.time() - self.state["settings_wait_started_at"] >= 900:
+                    raise InstallError("cloud", "Яндекс не подтвердил параметры CDN Яндекс 2 за пятнадцать минут")
+                raise InstallWaitingError("Яндекс применяет параметры CDN Яндекс 2", retry_after=30)
+        self.state.pop("settings_wait_started_at", None)
+        try:
+            self.state["cname_target"] = _domain(resource.get("providerCname", ""))
+        except (ValueError, AttributeError):
+            raise InstallWaitingError("Яндекс готовит CNAME ресурса CDN", retry_after=30) from None
+        await self.wait_dns([{"type": "CNAME", "name": self.spec.cdn_domain, "value": self.state["cname_target"]}])
+        return await self.wait_delivery()
 
     async def configure_yandex(self) -> dict:
         """Создаёт CDN и сертификат Яндекса с двумя DNS-паузами."""
@@ -630,12 +973,33 @@ class _Cloud:
 
 
 async def configure_cdn(
-    spec: InstallSpec, secrets: dict, artifacts: dict, checkpoint: Checkpoint | None = None
+    spec: InstallSpec,
+    secrets: dict,
+    artifacts: dict,
+    checkpoint: Checkpoint | None = None,
+    *,
+    origin_sync: OriginSync | None = None,
+    cname_check: CnameCheck | None = None,
 ) -> dict:
     """Настраивает выбранный CDN без повторного создания ресурсов."""
-    if spec.transport not in {"cdn_vk", "cdn_yandex"}:
+    if spec.transport not in CDN_TRANSPORTS:
         raise InstallError("cloud", "CDN выбран для неподдерживаемого транспорта", retryable=False)
     state = artifacts.setdefault("cloud", {})
+    if spec.transport == "cdn_yandex_v2":
+        if origin_sync is None or spec.domain != spec.cdn_domain:
+            raise InstallError("cloud", "CDN Яндекс 2 требует один домен и синхронизацию HTTP origin", retryable=False)
+        if state.get("variant") not in {None, "cdn_yandex_v2"} or (
+            state.get("variant") is None
+            and any(
+                state.get(key) for key in ("resource_id", "origin_group_id", "certificate_id", "operations", "requests")
+            )
+        ):
+            raise InstallError(
+                "cloud", "Ресурсы прежнего варианта CDN нельзя использовать как CDN Яндекс 2", retryable=False
+            )
+        state["variant"] = state["transport"] = "cdn_yandex_v2"
+    elif state.get("variant") == "cdn_yandex_v2":
+        raise InstallError("cloud", "Ресурсы CDN Яндекс 2 принадлежат другому варианту установки", retryable=False)
     provider = "vk" if spec.transport == "cdn_vk" else "yandex"
     if state.get("provider") not in {None, provider}:
         raise InstallError("cloud", "Провайдер сохранённой установки изменился", retryable=False)
@@ -646,21 +1010,25 @@ async def configure_cdn(
     state.setdefault("origin_domain", spec.domain)
     state.setdefault("nonce", uuid.uuid4().hex[:24])
     async with _http_client() as client:
-        cloud = _Cloud(client, spec, secrets, artifacts, checkpoint)
+        cloud = _Cloud(client, spec, secrets, artifacts, checkpoint, origin_sync=origin_sync, cname_check=cname_check)
         await cloud.save()
+        if spec.transport == "cdn_yandex_v2":
+            return await cloud.configure_yandex_v2()
         return await cloud.configure_vk() if provider == "vk" else await cloud.configure_yandex()
 
 
 def cloud_change_plan(previous_spec: InstallSpec, spec: InstallSpec) -> dict:
     """Определяет точечную замену неизменяемых ресурсов CDN."""
-    previous_cdn = previous_spec.transport in {"cdn_vk", "cdn_yandex"}
-    current_cdn = spec.transport in {"cdn_vk", "cdn_yandex"}
+    previous_cdn = previous_spec.transport in CDN_TRANSPORTS
+    current_cdn = spec.transport in CDN_TRANSPORTS
     reasons = []
     if current_cdn and previous_spec.transport != spec.transport:
         reasons.append("провайдер CDN")
     if current_cdn and previous_spec.cdn_domain != spec.cdn_domain:
         reasons.append("основной CNAME")
-    if spec.transport == "cdn_yandex" and previous_spec.cloud.get("folder_id", "") != spec.cloud.get("folder_id", ""):
+    if spec.transport in YANDEX_TRANSPORTS and previous_spec.cloud.get("folder_id", "") != spec.cloud.get(
+        "folder_id", ""
+    ):
         reasons.append("каталог облака")
     if spec.transport == "cdn_vk" and previous_spec.cloud.get("project_id", "") != spec.cloud.get("project_id", ""):
         reasons.append("проект VK Cloud")
@@ -678,6 +1046,8 @@ def _change_target(spec: InstallSpec, artifacts: dict) -> str:
     """Связывает изменение облака с точным набором параметров."""
     cloud = {key: value for key, value in spec.cloud.items() if key != "auth_mode"}
     value = [spec.transport, spec.domain, spec.cdn_domain, cloud, artifacts.get("xhttp_path")]
+    if spec.transport == "cdn_yandex_v2":
+        value.append(spec.address)
     return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
 
 
@@ -707,8 +1077,14 @@ def _retain_cloud(artifacts: dict, state: dict) -> None:
             key: copy.deepcopy(state[key])
             for key in (
                 "provider",
+                "variant",
+                "transport",
                 "domain",
                 "origin_domain",
+                "origin_source",
+                "origin_source_intents",
+                "origin_group_name",
+                "origin_intents",
                 "resource_id",
                 "origin_group_id",
                 "certificate_id",
@@ -763,6 +1139,9 @@ async def _settle_yandex_updates(cloud: _Cloud, target: str) -> None:
 async def _update_existing_cdn(cloud: _Cloud, previous_spec: InstallSpec, target: str) -> None:
     """Обновляет подтверждённые источники и параметры своего CDN."""
     state, spec = cloud.state, cloud.spec
+    if spec.transport == "cdn_yandex_v2":
+        await _update_existing_yandex_v2(cloud, target)
+        return
     provider = "vk" if spec.transport == "cdn_vk" else "yandex"
     if state.get("provider") != provider or state.get("domain") != spec.cdn_domain:
         raise InstallError("cloud", "Сохранённый CDN не соответствует изменяемой установке", retryable=False)
@@ -917,6 +1296,76 @@ async def _update_existing_cdn(cloud: _Cloud, previous_spec: InstallSpec, target
     await cloud.save()
 
 
+async def _update_existing_yandex_v2(cloud: _Cloud, target: str) -> None:
+    """Меняет только сохранённый IP собственных источников второго варианта."""
+    state, spec = cloud.state, cloud.spec
+    if (
+        state.get("provider") != "yandex"
+        or state.get("variant") != "cdn_yandex_v2"
+        or state.get("domain") != spec.cdn_domain
+    ):
+        raise InstallError("cloud", "Не подтверждён вариант изменяемого CDN Яндекс 2", retryable=False)
+    await _settle_yandex_updates(cloud, target)
+    folder_id = _identifier(state.get("folder_id"))
+    group_id = _identifier(state.get("origin_group_id"))
+    resource_id = _identifier(state.get("resource_id"))
+    group = await cloud.request(
+        "GET", f"{YANDEX_CDN}/originGroups/{group_id}", params={"folderId": folder_id}, auth="yandex"
+    )
+    resource = await cloud.request("GET", f"{YANDEX_CDN}/resources/{resource_id}", auth="yandex")
+    name = state.get("origin_group_name", "solo-" + str(state.get("nonce", "")))
+    sources = {state.get("origin_source"), *(state.get("origin_source_intents") or [])}
+    origins = group.get("origins")
+    if (
+        not re.fullmatch(r"solo-[a-f0-9]{24}", name)
+        or group.get("name") != name
+        or group.get("folderId") != folder_id
+        or str(group.get("id")) != group_id
+        or group.get("useNext") is not True
+        or not isinstance(origins, list)
+        or len(origins) != 1
+        or not isinstance(origins[0], dict)
+        or not state.get("origin_source")
+        or origins[0].get("source") not in sources
+        or origins[0].get("enabled") is not True
+        or origins[0].get("backup") is not False
+        or not cloud.owns_yandex_v2_resource(resource)
+    ):
+        raise InstallError("cloud", "IP origin или связи CDN Яндекс 2 изменены вне установщика", retryable=False)
+    source = _yandex_v2_source(spec)
+    if state.get("edit_target") != target:
+        state.pop("delivery_started_at", None)
+        state.pop("settings_wait_started_at", None)
+        state["control_update_started_at"] = time.time()
+    state.update(ready=False, ready_delivery=False, edit_target=target)
+    await cloud.save()
+    operation = "edit_group_" + target[:16]
+    if origins[0]["source"] != source or operation in state.get("requests", {}):
+        state["origin_source_intents"] = sorted({origins[0]["source"], source})
+        await cloud.save()
+        await cloud.yandex_create(
+            operation,
+            f"{YANDEX_CDN}/originGroups",
+            {
+                "folderId": folder_id,
+                "originGroupId": group_id,
+                "groupName": name,
+                "useNext": group.get("useNext", True),
+                "origins": [{"source": source, "enabled": True, "backup": False}],
+            },
+            method="PATCH",
+        )
+        group = await cloud.request(
+            "GET", f"{YANDEX_CDN}/originGroups/{group_id}", params={"folderId": folder_id}, auth="yandex"
+        )
+        if [item.get("source") for item in group.get("origins", [])] != [source]:
+            if time.time() - state["control_update_started_at"] >= 900:
+                raise InstallError("cloud", "Яндекс не подтвердил новый IP origin за пятнадцать минут")
+            raise InstallWaitingError("Яндекс применяет новый IP origin", retry_after=30)
+    state.update(origin_source=source, origin_source_intents=[source], origin_domain=spec.domain)
+    await cloud.save()
+
+
 async def update_cdn(
     previous_spec: InstallSpec,
     spec: InstallSpec,
@@ -925,9 +1374,11 @@ async def update_cdn(
     checkpoint: Checkpoint | None = None,
     *,
     allow_recreate: bool = False,
+    origin_sync: OriginSync | None = None,
+    cname_check: CnameCheck | None = None,
 ) -> dict:
     """Применяет точечное изменение CDN, сохраняя прежний ресурс."""
-    if spec.transport not in {"cdn_vk", "cdn_yandex"}:
+    if spec.transport not in CDN_TRANSPORTS:
         _retain_cloud(artifacts, artifacts.get("cloud") or {})
         _retain_cloud(artifacts, (artifacts.get("cloud_pending") or {}).get("state") or {})
         artifacts.pop("cloud", None)
@@ -937,6 +1388,18 @@ async def update_cdn(
         return {"ready": True, "disabled": True}
     target = _change_target(spec, artifacts)
     current = artifacts.get("cloud") or {}
+    if spec.transport == "cdn_yandex_v2" and origin_sync is None:
+        raise InstallError("cloud", "Для CDN Яндекс 2 требуется синхронизация HTTP origin", retryable=False)
+    if (
+        previous_spec.transport in YANDEX_TRANSPORTS
+        and spec.transport in YANDEX_TRANSPORTS
+        and previous_spec.transport != spec.transport
+        and previous_spec.cdn_domain == spec.cdn_domain
+        and current.get("resource_id")
+    ):
+        raise InstallError(
+            "cloud", "Для смены варианта Яндекс CDN выберите новый домен; прежний ресурс сохранён", retryable=False
+        )
     pending = artifacts.get("cloud_pending")
     if pending and pending.get("target") != target:
         if not allow_recreate:
@@ -980,10 +1443,14 @@ async def update_cdn(
 
         async def save_pending(value: dict) -> None:
             pending["state"] = value["cloud"]
+            if spec.transport == "cdn_yandex_v2" and "yandex_v2_origin" in value:
+                artifacts["yandex_v2_origin"] = copy.deepcopy(value["yandex_v2_origin"])
             if checkpoint:
                 await checkpoint(artifacts)
 
-        result = await configure_cdn(spec, secrets, shadow, save_pending)
+        result = await configure_cdn(
+            spec, secrets, shadow, save_pending, origin_sync=origin_sync, cname_check=cname_check
+        )
         if result.get("ready") is not True:
             raise InstallError("cloud", "Новый ресурс CDN ещё не готов")
         _retain_cloud(artifacts, current)
@@ -994,8 +1461,12 @@ async def update_cdn(
             await checkpoint(artifacts)
         return result
     if not current.get("resource_id"):
-        return await configure_cdn(spec, secrets, artifacts, checkpoint)
+        return await configure_cdn(
+            spec, secrets, artifacts, checkpoint, origin_sync=origin_sync, cname_check=cname_check
+        )
     async with _http_client() as client:
-        cloud = _Cloud(client, spec, secrets, artifacts, checkpoint)
+        cloud = _Cloud(client, spec, secrets, artifacts, checkpoint, origin_sync=origin_sync, cname_check=cname_check)
         await _update_existing_cdn(cloud, previous_spec, target)
+        if spec.transport == "cdn_yandex_v2":
+            return await cloud.configure_yandex_v2()
         return await cloud.configure_vk() if spec.transport == "cdn_vk" else await cloud.configure_yandex()

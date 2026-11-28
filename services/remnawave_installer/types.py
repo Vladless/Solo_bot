@@ -23,8 +23,9 @@ TRANSPORTS = {
     "cdn_vk": "CDN VK",
     "cdn_yandex": "CDN Яндекс",
     "hysteria2": "Hysteria2",
+    "cdn_yandex_v2": "CDN Яндекс 2 · HTTP",
 }
-CERTIFICATE_TRANSPORTS = frozenset({"vless_tcp_selfsteal", "cdn_vk", "cdn_yandex", "hysteria2"})
+CERTIFICATE_TRANSPORTS = frozenset({"vless_tcp_selfsteal", "cdn_vk", "cdn_yandex", "cdn_yandex_v2", "hysteria2"})
 ROLES = {
     "normal": "Обычная",
     "entry": "Вход каскада VLESS",
@@ -151,6 +152,8 @@ class InstallSpec:
             raise ValueError("Неизвестный транспорт или роль ноды")
         if spec.transport == "hysteria2" and spec.role != "normal":
             raise ValueError("Hysteria2 доступна только для обычной ноды")
+        if spec.transport == "cdn_yandex_v2" and spec.role != "normal":
+            raise ValueError("CDN Яндекс 2 доступен только для обычной ноды")
         if spec.cascade_address:
             if spec.role not in ENTRY_ROLES | EXIT_ROLES:
                 raise ValueError("IP связи между нодами доступен только для каскада")
@@ -285,6 +288,8 @@ class InstallSpec:
                 spec.address = address
                 spec.name = _default_node_name(address)
         if not complete:
+            if spec.transport == "cdn_yandex_v2" and not spec.cdn_domain:
+                spec.cdn_domain = spec.domain
             return spec
         if not spec.panel_ref or len(spec.panel_ref) > 255:
             raise ValueError("В конфиге бота не настроен адрес панели Remnawave")
@@ -300,6 +305,8 @@ class InstallSpec:
             spec.address = str(ipaddress.ip_address(spec.address.strip()))
         except (ValueError, AttributeError) as error:
             raise ValueError("Укажите IP-адрес сервера") from error
+        if spec.transport == "cdn_yandex_v2" and ipaddress.ip_address(spec.address).version != 4:
+            raise ValueError("Для CDN Яндекс 2 нужен IPv4 сервера: Яндекс CDN не поддерживает IPv6 origin")
         if not re.fullmatch(r"[a-z_][a-z0-9_-]{0,31}", spec.ssh_username):
             raise ValueError("Некорректный SSH-логин")
         profile_basis = re.sub(r"[^A-Za-z0-9 _-]", "", spec.name).strip(" _-") or _default_node_name(spec.address)
@@ -316,8 +323,11 @@ class InstallSpec:
             if not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", spec.email) or len(spec.email) > 254:
                 raise ValueError("Для сертификата укажите email")
         if spec.transport.startswith("cdn_"):
-            spec.cdn_domain = _domain(spec.cdn_domain)
-            if spec.domain == spec.cdn_domain:
+            cdn_domain = spec.cdn_domain or spec.domain if spec.transport == "cdn_yandex_v2" else spec.cdn_domain
+            spec.cdn_domain = _domain(cdn_domain)
+            if spec.transport == "cdn_yandex_v2" and spec.domain != spec.cdn_domain:
+                raise ValueError("Для CDN Яндекс 2 укажите один общий домен сайта и CDN")
+            if spec.transport != "cdn_yandex_v2" and spec.domain == spec.cdn_domain:
                 raise ValueError("Origin и CDN должны иметь разные домены")
         if spec.role in ENTRY_ROLES and not spec.exit_install_id:
             raise ValueError("Выберите установленную выходную ноду каскада")

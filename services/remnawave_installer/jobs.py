@@ -1107,7 +1107,7 @@ def _require_credentials(spec: InstallSpec, secrets: dict) -> None:
                     raise ValueError("Введите " + label)
         elif not isinstance(secrets.get("vk_token"), str) or not secrets["vk_token"].strip():
             raise ValueError("Введите токен VK Cloud")
-    if spec.transport == "cdn_yandex":
+    if spec.transport in {"cdn_yandex", "cdn_yandex_v2"}:
         try:
             key = json.loads(secrets.get("yandex_key", ""))
             if not all(key.get(name) for name in ("id", "service_account_id", "private_key")):
@@ -1122,8 +1122,15 @@ def _require_credentials(spec: InstallSpec, secrets: dict) -> None:
 
 def _require_change_credentials(spec: InstallSpec, secrets: dict, operations: list[str]) -> bool:
     """Требует доступы только к затрагиваемым системам."""
-    remote = bool(set(operations) & {"connection", "prepare", "remote"}) or (
-        spec.role in ENTRY_ROLES and "verify" in operations or spec.transport == "hysteria2" and "verify" in operations
+    remote = (
+        bool(set(operations) & {"connection", "prepare", "remote"})
+        or (
+            spec.role in ENTRY_ROLES
+            and "verify" in operations
+            or spec.transport == "hysteria2"
+            and "verify" in operations
+        )
+        or (spec.transport == "cdn_yandex_v2" and bool(set(operations) & {"cloud", "verify"}))
     )
     cloud = "cloud" in operations and spec.transport.startswith("cdn_")
     if remote and not (secrets.get("ssh_password") or secrets.get("ssh_private_key")):
@@ -2331,8 +2338,15 @@ async def _execute_changes(snapshot: dict, checkpoint, log) -> dict:
     changed = set(edit["changed"])
     operations = edit["operations"]
     panel_needed = bool(set(operations) & {"cascade", "profile", "node", "cloud", "verify", "squad", "host"})
-    remote_needed = bool(set(operations) & {"connection", "prepare", "remote"}) or (
-        new.role in ENTRY_ROLES and "verify" in operations or new.transport == "hysteria2" and "verify" in operations
+    remote_needed = (
+        bool(set(operations) & {"connection", "prepare", "remote"})
+        or (
+            new.role in ENTRY_ROLES
+            and "verify" in operations
+            or new.transport == "hysteria2"
+            and "verify" in operations
+        )
+        or (new.transport == "cdn_yandex_v2" and bool(set(operations) & {"cloud", "verify"}))
     )
     async with AsyncExitStack() as stack:
         panel = await stack.enter_async_context(InstallerPanel(old, checkpoint=checkpoint)) if panel_needed else None
@@ -2358,7 +2372,10 @@ async def _execute_changes(snapshot: dict, checkpoint, log) -> dict:
                     "domain",
                     "transport",
                 }:
-                    await check_origin_dns(new)
+                    if new.transport == "cdn_yandex_v2":
+                        await check_origin_dns(new, artifacts)
+                    else:
+                        await check_origin_dns(new)
                 await prepare_remote_changes(remote, previous, new, artifacts, changed, checkpoint=checkpoint)
             elif step == "cascade":
                 await _prepare_cascade_routes(
@@ -2380,9 +2397,25 @@ async def _execute_changes(snapshot: dict, checkpoint, log) -> dict:
             elif step == "node":
                 await panel.update_node(previous, new, artifacts)
             elif step == "cloud":
-                await update_cdn(
-                    previous, new, secrets, artifacts, checkpoint, allow_recreate=edit["requires_replacement"]
-                )
+                if new.transport == "cdn_yandex_v2":
+                    from .cdn_probe import verify_cdn_chain
+                    from .remote import confirm_yandex_cname, sync_yandex_http_origin
+
+                    await update_cdn(
+                        previous,
+                        new,
+                        secrets,
+                        artifacts,
+                        checkpoint,
+                        allow_recreate=edit["requires_replacement"],
+                        origin_sync=lambda target, state: sync_yandex_http_origin(remote, target, state),
+                        cname_check=lambda target, state: confirm_yandex_cname(remote, target, state),
+                    )
+                    await verify_cdn_chain(remote, new, artifacts, panel, checkpoint, log)
+                else:
+                    await update_cdn(
+                        previous, new, secrets, artifacts, checkpoint, allow_recreate=edit["requires_replacement"]
+                    )
             elif step == "verify":
                 if new.role in ENTRY_ROLES:
                     await _check_cascade_routes(remote, new, artifacts, snapshot=snapshot, panel=panel)
@@ -2403,6 +2436,10 @@ async def _execute_changes(snapshot: dict, checkpoint, log) -> dict:
                     from .checks import check_hysteria
 
                     await check_hysteria(remote, new)
+                if new.transport == "cdn_yandex_v2":
+                    from .cdn_probe import verify_cdn_chain
+
+                    await verify_cdn_chain(remote, new, artifacts, panel, checkpoint, log)
                 if new.role in ENTRY_ROLES:
                     await _verify_cascade_chain(snapshot, new, artifacts, panel, checkpoint, log)
             elif step == "squad":
@@ -2677,7 +2714,10 @@ async def _execute(snapshot: dict, checkpoint, log) -> dict | None:
         await panel.ensure_version()
         async with RemoteServer(spec, secrets) as remote:
             await preflight(remote, spec)
-            await check_origin_dns(spec)
+            if spec.transport == "cdn_yandex_v2":
+                await check_origin_dns(spec, artifacts)
+            else:
+                await check_origin_dns(spec)
             await prepare_exit_ip(remote, spec, artifacts, checkpoint=checkpoint)
             if spec.role in ENTRY_ROLES:
                 await _prepare_cascade_routes(snapshot, spec, artifacts, checkpoint, panel, log=log, remote=remote)
@@ -2707,6 +2747,7 @@ async def _execute(snapshot: dict, checkpoint, log) -> dict | None:
                 await checkpoint(artifacts)
             verified_now = False
             chain_verified_now = False
+            cdn_verified_now = False
             for stage in _STAGES:
                 if spec.role == "haproxy_entry" and stage in {"keys", "panel_profile", "panel_node", "cdn"}:
                     continue
@@ -2750,13 +2791,38 @@ async def _execute(snapshot: dict, checkpoint, log) -> dict | None:
                     if spec.role != "haproxy_entry":
                         await panel.update_profile(spec, artifacts, build_profile(spec, artifacts))
                 elif stage == "cdn" and spec.transport.startswith("cdn_"):
-                    await configure_cdn(spec, secrets, artifacts, checkpoint)
+                    if spec.transport == "cdn_yandex_v2":
+                        from .cdn_probe import verify_cdn_chain
+                        from .remote import confirm_yandex_cname, sync_yandex_http_origin
+
+                        await configure_cdn(
+                            spec,
+                            secrets,
+                            artifacts,
+                            checkpoint,
+                            origin_sync=lambda target, state: sync_yandex_http_origin(remote, target, state),
+                            cname_check=lambda target, state: confirm_yandex_cname(remote, target, state),
+                        )
+                        await verify_cdn_chain(remote, spec, artifacts, panel, checkpoint, log)
+                        cdn_verified_now = True
+                    else:
+                        await configure_cdn(spec, secrets, artifacts, checkpoint)
                 elif stage == "panel_squad":
+                    if spec.transport == "cdn_yandex_v2" and not cdn_verified_now:
+                        from .cdn_probe import verify_cdn_chain
+
+                        await verify_cdn_chain(remote, spec, artifacts, panel, checkpoint, log)
+                        cdn_verified_now = True
                     await panel.add_to_squad(spec, artifacts)
                 elif stage == "chain_verify":
                     await _verify_cascade_chain(snapshot, spec, artifacts, panel, checkpoint, log)
                     chain_verified_now = True
                 elif stage == "panel_host" and spec.publish_host:
+                    if spec.transport == "cdn_yandex_v2" and not cdn_verified_now:
+                        from .cdn_probe import verify_cdn_chain
+
+                        await verify_cdn_chain(remote, spec, artifacts, panel, checkpoint, log)
+                        cdn_verified_now = True
                     if not verified_now and not await panel.check_online(spec, artifacts):
                         raise InstallError("verify", "Нода отключилась во время ожидания DNS; хост ещё не опубликован")
                     if spec.role in ENTRY_ROLES and not verified_now:
@@ -2791,6 +2857,11 @@ async def _execute(snapshot: dict, checkpoint, log) -> dict | None:
                         from .checks import check_hysteria
 
                         await check_hysteria(remote, spec)
+                    if spec.transport == "cdn_yandex_v2" and "cdn" in artifacts["done"]:
+                        from .cdn_probe import verify_cdn_chain
+
+                        await verify_cdn_chain(remote, spec, artifacts, panel, checkpoint, log)
+                        cdn_verified_now = True
                     verified_now = True
                 artifacts["done"].append(stage)
                 await checkpoint(artifacts)
