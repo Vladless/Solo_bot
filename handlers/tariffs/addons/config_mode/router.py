@@ -629,6 +629,7 @@ async def handle_addons_confirm(callback: CallbackQuery, state: FSMContext, sess
                     session=billing_session,
                     hwid_device_limit=hwid_device_limit_to_set,
                     reset_traffic=False,
+                    addons_only=True,
                     target_subgroup=target_subgroup,
                     old_subgroup=old_subgroup,
                     plan=int(tariff_id),

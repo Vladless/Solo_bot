@@ -646,6 +646,7 @@ async def _apply_addons(session, user_id, data):
         session=session,
         hwid_device_limit=int(data["target_device_limit"]),
         reset_traffic=False,
+        addons_only=True,
         target_subgroup=tariff.get("subgroup_title"),
         old_subgroup=tariff.get("subgroup_title"),
         plan=int(data["tariff_id"]),

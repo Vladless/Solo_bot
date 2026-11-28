@@ -281,9 +281,13 @@ async def renew_key_in_cluster(
     old_subgroup: str | None = None,
     plan=None,
     expiry_only: bool = False,
+    *,
+    addons_only: bool = False,
 ):
-    """Продлевает ключ в кластере с учётом подгрупп и Remnawave/3x-ui."""
+    """Продлевает ключ или меняет опции действующей подписки."""
     try:
+        if expiry_only and addons_only:
+            raise ValidationError("Нельзя одновременно изменять срок и опции подписки")
         kd = await get_key_details(session, email)
         if not kd or kd.get("client_id") != client_id:
             logger.error(f"Не найден ключ по email={email} и client_id={client_id}")
@@ -302,6 +306,22 @@ async def renew_key_in_cluster(
         tariff = await get_tariff_by_id(session, plan) if plan is not None else old_tariff
         if expiry_only:
             scope = await resolve_key_server_scope(session, kd, servers_map=servers_map)
+        elif addons_only:
+            from services.keys import normalize_expiry_ms
+
+            expiry_ms = normalize_expiry_ms(kd.get("expiry_time"))
+            if (
+                not old_tariff
+                or not old_tariff.get("configurable")
+                or (plan is not None and str(plan) != str(kd.get("tariff_id")))
+                or kd.get("is_frozen")
+                or expiry_ms <= int(datetime.now().timestamp() * 1000)
+            ):
+                raise ValidationError("Подписка недоступна для изменения конфигурации")
+            scope = await resolve_key_server_scope(session, kd, servers_map=servers_map)
+            scope.preserve_placement = True
+            new_expiry_time = expiry_ms
+            reset_traffic = False
         elif tariff is not None or plan is not None:
             scope = await resolve_key_renewal_scope(session, kd, tariff, servers_map=servers_map)
         else:
