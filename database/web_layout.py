@@ -35,6 +35,19 @@ KNOWN_PAGE_SLUGS: tuple[str, ...] = (
 CORE_SUPPORT_BLOCK_TYPES = ("defaultSupport",)
 
 
+async def active_pack_frame_sources(session: AsyncSession) -> list[str]:
+    """Находит разрешения набора из опубликованной глобальной темы сайта."""
+    from services.web_packs import pack_frame_sources
+
+    pack_id = await session.scalar(
+        select(WebPageVariant.theme_tokens["chromePack"].as_string())
+        .where(WebPageVariant.page_slug == "landing", WebPageVariant.is_active.is_(True))
+        .order_by(WebPageVariant.created_at, WebPageVariant.variant_key)
+        .limit(1)
+    )
+    return pack_frame_sources(pack_id.strip()) if isinstance(pack_id, str) else []
+
+
 def support_block_types() -> list[str]:
     """Типы блоков поддержки: ядро плюс те, что объявили роль support установленные наборы."""
     from services.web_packs import list_installed_packs

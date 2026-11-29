@@ -94,6 +94,19 @@ def installed_pack_version(pack_id: str) -> str:
     return str(manifest.get("version") or "").strip()
 
 
+def pack_frame_sources(pack_id: str) -> list[str]:
+    """Читает адреса встраиваемых форм из манифеста выбранного набора."""
+    if not is_safe_pack_id(pack_id):
+        return []
+    manifest = read_manifest(PACKS_DIR / pack_id / MANIFEST_NAME)
+    if manifest is None or manifest.get("id") != pack_id:
+        return []
+    sources = manifest.get("frameSources")
+    if not isinstance(sources, list):
+        return []
+    return [source for source in sources if isinstance(source, str)]
+
+
 def load_pack_seed(pack_id: str) -> dict | None:
     """Дизайн набора из установленного пака: страницы, темы и flow приезжают вместе с блоками."""
     if not is_safe_pack_id(pack_id):

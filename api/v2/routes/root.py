@@ -137,11 +137,15 @@ async def telegram_widget_bot():
 
 @router.get("/api/site/init-state", include_in_schema=True)
 async def site_init_state(session: AsyncSession = Depends(get_session)):
-    """Возвращает признак завершённой первоначальной настройки сайта."""
+    """Возвращает готовность сайта и источники iframe опубликованного набора."""
     from database.site_state import is_site_initialized
+    from database.web_layout import active_pack_frame_sources
 
     initialized = await is_site_initialized(session)
-    return {"initialized": bool(initialized)}
+    return {
+        "initialized": bool(initialized),
+        "frame_sources": await active_pack_frame_sources(session) if initialized else [],
+    }
 
 
 @router.get("/api/site/revision", include_in_schema=True)
