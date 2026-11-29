@@ -11,6 +11,7 @@ from database.payments import add_payment, count_balance_activity, get_balance_a
 from database.users import get_locked_balance
 from filters.admin import IsAdminFilter
 from middlewares.session import operation_session
+from services.formatting import cashback_history_purpose
 from utils.csv_export import export_user_all_payments_csv
 
 from ..panel.headers import card, menu_text, quote, section
@@ -31,8 +32,16 @@ def format_user_payment(
     payment_system: str,
     status: str,
     payment_id: str | None = None,
+    cashback_meta: dict | None = None,
 ) -> str:
     """Возвращает секцию платежа для истории баланса."""
+    if payment_system == "cashback":
+        return section(
+            f"💰 {amount:g} ₽",
+            cashback_history_purpose(cashback_meta),
+            f"Статус: {status}",
+            f"Дата: {created_at.strftime('%d.%m.%y %H:%M')}",
+        )
     rows = [
         f"Способ: {payment_system or 'неизвестно'}",
         f"Статус: {status}",
@@ -74,7 +83,7 @@ async def _render_balance_page(
     history = card(*[
         format_gift_purchase(row.amount, row.created_at)
         if row.kind == "gift"
-        else format_user_payment(row.amount, row.created_at, row.system, row.status, row.ref)
+        else format_user_payment(row.amount, row.created_at, row.system, row.status, row.ref, row.cashback_meta)
         for row in records
     ])
 

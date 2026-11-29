@@ -2,6 +2,8 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
+from .cashback import CheckoutCashbackPreview
+
 
 class PaymentLinkCreateRequest(BaseModel):
     tg_id: int | None = Field(None, description="Telegram ID пользователя (если не задан identity_id)")
@@ -21,6 +23,7 @@ class PaymentLinkCreateRequest(BaseModel):
 
 
 class PaymentAmountQuote(BaseModel):
+    cashback: CheckoutCashbackPreview | None = None
     provider_id: str
     currency: str
     net_amount: str
@@ -38,9 +41,15 @@ class PaymentLinkCreateResponse(BaseModel):
     amount_quote: PaymentAmountQuote | None = None
 
 
+class GiftCashbackReceipt(BaseModel):
+    gift_id: str
+    amount_rub: int
+
+
 class PaymentLinkStatusResponse(BaseModel):
     success: bool
     payment_id: str
     status: str | None = None
     completed: bool = False
     paid: bool = False
+    gift_cashback: GiftCashbackReceipt | None = None

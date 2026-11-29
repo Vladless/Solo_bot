@@ -6,7 +6,7 @@ from datetime import datetime, timedelta
 from sqlalchemy import delete, func, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from core.client_origin import client_campaign, client_origin
+from core.client_origin import client_campaign, client_campaigns, client_origin
 from core.executor import run_cpu, run_io
 from database import identity_sessions as _idsess
 from database.access.identity_cache import invalidate_identity_cache
@@ -36,6 +36,7 @@ from database.models import (
     TemporaryData,
     Ticket,
     TicketMessage,
+    TrackingSource,
     User,
     WebErrorReport,
     WebNotification,
@@ -407,14 +408,20 @@ async def change_identity_password(
     return None
 
 
-async def _attribute_client_campaign(session: AsyncSession, user_id: int | None) -> None:
+async def _attribute_client_campaign(session: AsyncSession, user_id: int | None, *, on_signup: bool = False) -> None:
     """Закрепляет рекламный источник посетителя сайта за клиентом."""
     campaign = client_campaign()
     if not campaign or user_id is None:
         return
     from database.tracking_sources import attribute_source_if_known
 
-    await attribute_source_if_known(session, UserId(user_id), campaign)
+    candidates = client_campaigns()
+    if len(candidates) > 1:
+        known = set(await session.scalars(select(TrackingSource.code).where(TrackingSource.code.in_(candidates))))
+        campaign = next((code for code in candidates if code in known), None)
+        if campaign is None:
+            return
+    await attribute_source_if_known(session, UserId(user_id), campaign, on_signup=on_signup)
 
 
 async def ensure_billing_user_for_identity(session: AsyncSession, identity: Identity) -> int:
@@ -423,8 +430,12 @@ async def ensure_billing_user_for_identity(session: AsyncSession, identity: Iden
         raise ValueError("Identity disappeared during registration")
     if identity.tg_id is not None:
         tid = TelegramId(identity.tg_id)
+        created = False
         if not await check_user_exists(session, tid):
-            await add_user(session, tid)
+            inserted = await add_user(session, tid)
+            if inserted is not None and client_campaign():
+                previous = await session.scalar(select(User.id).where(User.identity_id == identity.id).limit(1))
+                created = previous is None
         ur = await session.execute(
             select(User).where(User.tg_id == tid).with_for_update().execution_options(populate_existing=True)
         )
@@ -434,7 +445,8 @@ async def ensure_billing_user_for_identity(session: AsyncSession, identity: Iden
         if u.identity_id != identity.id:
             await session.execute(update(User).where(User.id == u.id).values(identity_id=identity.id))
         await _consolidate_billing_users(session, identity, u.id)
-        await _attribute_client_campaign(session, u.id)
+        if not u.source_code:
+            await _attribute_client_campaign(session, u.id, on_signup=created)
         return UserId(u.id)
     res = await session.execute(
         select(User).where(User.identity_id == identity.id).order_by(User.id).execution_options(populate_existing=True)
@@ -442,7 +454,8 @@ async def ensure_billing_user_for_identity(session: AsyncSession, identity: Iden
     row = res.scalars().first()
     if row is not None:
         await _consolidate_billing_users(session, identity, row.id)
-        await _attribute_client_campaign(session, row.id)
+        if not row.source_code:
+            await _attribute_client_campaign(session, row.id)
         return UserId(row.id)
     if await session.scalar(select(Identity.id).where(Identity.id == identity.id).with_for_update()) is None:
         raise ValueError("Identity disappeared during registration")
@@ -457,12 +470,13 @@ async def ensure_billing_user_for_identity(session: AsyncSession, identity: Iden
     )
     if row is not None:
         await _consolidate_billing_users(session, identity, row.id)
-        await _attribute_client_campaign(session, row.id)
+        if not row.source_code:
+            await _attribute_client_campaign(session, row.id)
         return UserId(row.id)
     new_u = User(identity_id=identity.id, tg_id=None)
     session.add(new_u)
     await session.flush()
-    await _attribute_client_campaign(session, new_u.id)
+    await _attribute_client_campaign(session, new_u.id, on_signup=True)
     try:
         from services.admin_notify import notify_new_client
 
@@ -589,6 +603,9 @@ async def _transfer_user_data(
         for field in ("username", "first_name", "last_name", "language_code", "source_code")
         if not getattr(target, field) and getattr(source, field)
     }
+    if "source_code" in values:
+        values["source_assigned_at"] = source.source_assigned_at
+        values["source_on_signup"] = source.source_on_signup
     for field in ("created_at", "legal_accepted_at"):
         src_value, dst_value = getattr(source, field), getattr(target, field)
         if src_value is not None and (dst_value is None or src_value < dst_value):
@@ -922,6 +939,8 @@ async def merge_billing_user_into_telegram(
             trial=int(billing.trial or 0),
             preferred_currency=billing.preferred_currency or "RUB",
             source_code=billing.source_code,
+            source_assigned_at=billing.source_assigned_at,
+            source_on_signup=billing.source_on_signup,
         )
         session.add(new_u)
         await session.flush()

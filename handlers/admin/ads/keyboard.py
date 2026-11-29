@@ -65,6 +65,7 @@ def build_ads_list_kb(ads: list, current_page: int, total_pages: int) -> InlineK
 
 def build_ads_stats_kb(code: str) -> InlineKeyboardMarkup:
     builder = InlineKeyboardBuilder()
+    builder.button(text="UTM-параметры", callback_data=AdminAdsCallback(action="parameters", code=code).pack())
     builder.button(
         text="🔄 Обновить",
         callback_data=AdminAdsCallback(action="view", code=code).pack(),

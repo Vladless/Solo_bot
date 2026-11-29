@@ -1,6 +1,6 @@
 from datetime import datetime
 
-from pydantic import BaseModel, field_validator
+from pydantic import BaseModel, Field, field_validator
 
 from database.access.resolution import public_tg_id
 
@@ -120,6 +120,7 @@ class BlockedUserResponse(BaseModel):
 class MonthlyStats(BaseModel):
     month: str
     registrations: int
+    signups: int
     trials: int
     new_purchases_count: int
     new_purchases_amount: float
@@ -127,20 +128,37 @@ class MonthlyStats(BaseModel):
     repeat_purchases_amount: float
 
 
+class TrackingPurchaseCategory(BaseModel):
+    category: str
+    count: int
+    amount: float
+
+
 class TrackingSourceResponse(BaseModel):
     id: int
     name: str
     code: str
     type: str
-    created_by: int
+    created_by: int | None = None
+    utm_source: str | None = None
+    utm_medium: str | None = None
+    utm_campaign: str | None = None
+    utm_content: str | None = None
+    utm_term: str | None = None
     created_at: datetime
 
+    bot_starts: int = 0
+    web_visits: int = 0
+    web_visitors: int = 0
     registrations: int = 0
+    signups: int = 0
     trials: int = 0
     payments: int = 0
+    payment_count: int = 0
     total_amount: float = 0.0
 
-    monthly: list[MonthlyStats] = []
+    monthly: list[MonthlyStats] = Field(default_factory=list)
+    purchases_by_category: list[TrackingPurchaseCategory] = Field(default_factory=list)
 
     class Config:
         from_attributes = True

@@ -8,6 +8,7 @@ from aiogram.utils.keyboard import InlineKeyboardBuilder
 
 from database import get_balance, get_tariff_by_id
 from database.access.resolution import TelegramId
+from handlers.payments.cashback_display import with_cashback
 from handlers.payments.fast_payment_flow import try_fast_payment_flow
 from handlers.utils import edit_or_send_message, safe_answer_callback
 from logger import logger
@@ -93,10 +94,12 @@ async def _offer_coupon_before_charge(
     builder.row(InlineKeyboardButton(text=BACK, callback_data="back_to_tariff_group_list"))
     await edit_or_send_message(
         target_message=callback_query.message,
-        text=(
+        text=with_cashback(
             f"К оплате: {price_text}\nНа балансе: {balance_text}\n\n"
             + (f"{coupon_note}\n\n" if coupon_note else "")
-            + "Если есть купон — примените его перед оплатой."
+            + "Если есть купон — примените его перед оплатой.",
+            "tariff_purchase",
+            price_rub,
         ),
         reply_markup=builder.as_markup(),
     )
@@ -167,7 +170,12 @@ async def proceed_purchase_with_values(
         builder.row(InlineKeyboardButton(text=MAIN_MENU, callback_data="profile"))
         await edit_or_send_message(
             target_message=callback_query.message,
-            text=INSUFFICIENT_FUNDS_MSG.format(required_amount=required_amount_text),
+            text=with_cashback(
+                INSUFFICIENT_FUNDS_MSG.format(required_amount=required_amount_text),
+                "tariff_purchase",
+                price_rub,
+                topup_rub=required_amount,
+            ),
             reply_markup=builder.as_markup(),
         )
         return

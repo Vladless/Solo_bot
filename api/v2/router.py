@@ -27,6 +27,7 @@ from api.v2.routes import (
     settings,
     tariffs,
     tickets,
+    tracking_sources,
     users,
     web,
     yookassa_autopay,
@@ -84,6 +85,7 @@ router.include_router(payhot_autopay.router, prefix="/api")
 router.include_router(yookassa_refunds.router, prefix="/api")
 router.include_router(identities.router, prefix="/api/identities", tags=["Identities"])
 router.include_router(misc.router, prefix="/api")
+router.include_router(tracking_sources.router, prefix="/api/tracking-sources", tags=["TrackingSources"])
 router.include_router(modules.router, prefix="/api")
 router.include_router(management.router, prefix="/api/management", tags=["Management"])
 router.include_router(moderator_permissions.router, prefix="/api/management", tags=["Management"])

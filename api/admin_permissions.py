@@ -178,6 +178,8 @@ async def require_admin_crud_permissions(
         await require_admin_action(session, principal, *required)
     elif name in ("ManualBan", "BlockedUser"):
         await require_admin_action(session, principal, PERM_USER_BAN)
+    elif name == "TrackingSource":
+        await require_admin_action(session, principal, PERM_ADS)
 
 
 async def require_legacy_resource_permission(session, admin: Admin, request) -> None:

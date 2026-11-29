@@ -87,6 +87,8 @@ async def add_user(
             language_code=language_code,
             is_bot=is_bot,
             source_code=source_code,
+            source_assigned_at=datetime.utcnow() if source_code else None,
+            source_on_signup=True if source_code else None,
         )
         .on_conflict_do_nothing(index_elements=["tg_id"])
         .returning(User.id)
@@ -540,10 +542,14 @@ async def upsert_source_if_empty(
         return False
     stmt = (
         insert(User)
-        .values(tg_id=tg_id, source_code=source_code)
+        .values(tg_id=tg_id, source_code=source_code, source_assigned_at=datetime.utcnow(), source_on_signup=True)
         .on_conflict_do_update(
             index_elements=["tg_id"],
-            set_={"source_code": insert(User).excluded.source_code},
+            set_={
+                "source_code": insert(User).excluded.source_code,
+                "source_assigned_at": insert(User).excluded.source_assigned_at,
+                "source_on_signup": False,
+            },
             where=(User.source_code.is_(None)),
         )
         .returning(User.tg_id)
@@ -575,14 +581,16 @@ async def get_billing_user_id_for_identity(
     return UserId(user_id) if user_id is not None else None
 
 
-async def set_source_if_empty(session: AsyncSession, user_id: int, source_code: str) -> bool:
+async def set_source_if_empty(
+    session: AsyncSession, user_id: int, source_code: str, *, on_signup: bool = False
+) -> bool:
     """Заполняет пустой источник клиента по users.id."""
     if not source_code:
         return False
     res = await session.execute(
         update(User)
         .where(User.id == int(user_id), User.source_code.is_(None))
-        .values(source_code=source_code)
+        .values(source_code=source_code, source_assigned_at=datetime.utcnow(), source_on_signup=on_signup)
         .returning(User.id)
     )
     return res.scalar_one_or_none() is not None

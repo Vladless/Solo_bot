@@ -3,6 +3,7 @@ from math import ceil
 from database.servers import get_servers
 from database.users import get_balance, get_trial
 from services.cluster_access import is_server_configured, resolve_tariff_servers
+from services.payments import record_paid_purchase
 from settings.config import SUPERNODE, TRIAL_TIME_DISABLE
 from settings.texts import INSUFFICIENT_FUNDS_MSG, TRIAL_ALREADY_USED_MSG, TRIAL_UNAVAILABLE_MSG
 
@@ -363,6 +364,8 @@ async def finalize_key_creation(
                 selected_price_rub=int(price_to_charge) if price_to_charge is not None else None,
             )
             session.add(new_key)
+            if price_to_charge and not skip_balance_charge:
+                await record_paid_purchase(session, billing_user_id, int(price_to_charge), "tariff_purchase", client_id)
             if is_trial:
                 trial_status = await get_trial(session, billing_user_id)
                 if trial_status in [0, -1]:

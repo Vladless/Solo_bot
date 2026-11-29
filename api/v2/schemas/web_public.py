@@ -2,6 +2,8 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
+from .cashback import CheckoutCashbackPreview
+
 
 class AccountSummaryResponse(BaseModel):
     identity_id: str
@@ -102,6 +104,7 @@ class AccountKeyRenewRequest(BaseModel):
 
 
 class AccountKeyRenewResponse(AccountKeyActionResponse):
+    cashback: CheckoutCashbackPreview | None = None
     client_id: str
     tariff_id: int
     charged_rub: int = 0
@@ -127,6 +130,7 @@ class AccountKeyRenewResponse(AccountKeyActionResponse):
     is_switch: bool = False
     credit_to_balance_rub: int = 0
     refund_to_balance_rub: int = 0
+    cashback_withheld_rub: int = Field(0, ge=0)
     credit_days: int = 0
     credit_value_rub: int = 0
     keeps_period: bool = False
@@ -193,6 +197,7 @@ class AccountKeyAddonsPreviewRequest(BaseModel):
 
 
 class AccountKeyAddonsPreviewResponse(BaseModel):
+    cashback: CheckoutCashbackPreview | None = None
     client_id: str
     tariff_id: int
     addons_mode: str = ""
@@ -291,6 +296,7 @@ class TariffPurchaseRequest(BaseModel):
 
 
 class TariffPurchaseResponse(BaseModel):
+    cashback: CheckoutCashbackPreview | None = None
     ok: bool = True
     message: str = ""
     key_email: str | None = None
@@ -330,6 +336,7 @@ class GiftCreateRequest(BaseModel):
 
 
 class GiftCreatePreviewResponse(BaseModel):
+    cashback: CheckoutCashbackPreview | None = None
     ok: bool = True
     price_rub: int = 0
     balance_rub: float = 0.0
@@ -346,6 +353,7 @@ class GiftCreateResponse(BaseModel):
     tariff_name: str = ""
     duration_days: int = 0
     price_charged: int = 0
+    cashback_rub: int = Field(0, ge=0)
     balance_rub: float = 0.0
     payment_required: bool = False
     required_amount_rub: int = 0
@@ -363,6 +371,7 @@ class MyGiftItem(BaseModel):
     tariff_name: str = ""
     duration_days: int = 0
     price_rub: int = 0
+    cashback_rub: int = 0
     created_at: str | None = None
     expiry_time: str | None = None
     is_used: bool = False

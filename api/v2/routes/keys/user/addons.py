@@ -1,10 +1,12 @@
 from api.shared.billing_actor import resolve_billing_user_id
 from api.shared.http import resolve_default_web_payment_provider, resolve_public_base_url
+from api.v2.schemas.cashback import CheckoutCashbackPreview
 from core.client_origin import client_origin
 from database.access.resolution import UserId
 from database.coupons import check_coupon_usage
 from database.keys import lock_owned_key_for_operation, resolve_key_operation_owner
 from database.users import get_locked_balance
+from services.payments import record_paid_purchase
 from services.payments.checkout_intent import checkout_key_snapshot
 from services.tariffs.tariff_display import resolve_key_traffic_limit_gb
 
@@ -190,7 +192,11 @@ async def user_key_addons_preview(
         base_price_rub=int(max(0, extra_price_rub)),
         coupon_code=coupon_code,
     )
+    balance = float(await get_balance(session, billing_user_id))
     return AccountKeyAddonsPreviewResponse(
+        cashback=CheckoutCashbackPreview.for_checkout(
+            "key_addons", final_extra_price_rub, ceil(final_extra_price_rub - balance)
+        ),
         client_id=str(getattr(db_key, "client_id", "") or ""),
         tariff_id=int(tariff_id),
         addons_mode=str(pack_mode or ""),
@@ -227,7 +233,7 @@ async def user_key_addons_preview(
         discount_rub=int(discount_rub),
         final_price_rub=int(max(0, final_extra_price_rub)),
         applied_coupon_code=applied_coupon_code,
-        balance_rub=float(await get_balance(session, billing_user_id)),
+        balance_rub=balance,
     )
 
 
@@ -664,6 +670,7 @@ async def user_key_apply_addons(
             raise HTTPException(status_code=402, detail="Недостаточно средств на балансе")
     await save_key_config_with_mode(**config_update, user_id=billing_user_id)
     if int(final_extra_price_rub) > 0:
+        await record_paid_purchase(session, billing_user_id, int(final_extra_price_rub), "key_addons", client_id)
         try:
             from database.subscription_events import record_subscription_event
 

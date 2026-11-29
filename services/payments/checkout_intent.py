@@ -30,6 +30,7 @@ from services.errors import InsufficientFundsError, ValidationError
 from services.gifts import create_gift
 from services.keys import compute_renewal_quote, create_vpn_key_headless, execute_renewal, normalize_expiry_ms
 from services.operations import renew_key_in_cluster
+from services.payments import record_paid_purchase
 from services.renewal_access import resolve_key_renewal_scope
 from services.tariffs import calculate_config_price
 from services.tariffs.cooldown import get_tariff_cooldown_remaining
@@ -81,7 +82,11 @@ def checkout_key_snapshot(key) -> dict:
         "current_traffic_limit",
         "is_frozen",
     )
-    return {field: getattr(key, field, None) for field in fields}
+    snapshot = {field: getattr(key, field, None) for field in fields}
+    revision = getattr(key, "cashback_basis_revision", None)
+    if isinstance(revision, str):
+        snapshot["cashback_basis_revision"] = revision
+    return snapshot
 
 
 def validate_trial_purchase_flow(tariff: dict, flow: str) -> None:
@@ -328,6 +333,7 @@ async def freeze_checkout_intent(
             client_id=key.client_id,
             server_id=key.server_id,
             cost=int(quote.net_cost_rub),
+            cashback_withheld_rub=int(getattr(quote, "cashback_withheld_rub", 0)),
             selected_price_rub=int(quote.new_full_price_rub),
             new_expiry_time=int(quote.new_expiry_ms),
             total_gb=int(quote.total_gb),
@@ -337,6 +343,7 @@ async def freeze_checkout_intent(
             selected_traffic_gb=quote.selected_traffic_limit,
             coupon_id=quote.coupon_id,
             renewal_is_switch=quote.is_switch,
+            cashback_operation=quote.cashback_operation,
             renewal_duration_days=legacy_duration if legacy_duration is not None else quote.duration_days,
         )
     elif flow == "key_addons":
@@ -389,6 +396,8 @@ async def freeze_checkout_intent(
                 await select_cluster(session, tariff_id=tariff_id, is_trial=flow == "trial_purchase")
             ).cluster_name
     if legacy_cost is not None and legacy_cost >= 0:
+        if flow == "key_renewal" and legacy_cost != data["cost"]:
+            data["cashback_withheld_rub"] = 0
         data["cost"] = legacy_cost
         data["selected_price_rub"] = legacy_cost
     for field, value in legacy_terms.items():
@@ -402,7 +411,7 @@ async def freeze_checkout_intent(
         if terms:
             data["autopay_amount"] = terms["amount"]
             data["autopay_period_days"] = terms["period_days"]
-    cost = max(0, int(data.get("cost") or 0))
+    cost = int(data.get("cost") or 0)
     shortfall = max(0, ceil(cost - float(await get_balance(session, user_id))))
     if not trusted_legacy and float(amount) < shortfall:
         raise InsufficientFundsError("Сумма платежа недостаточна для выбранной операции")
@@ -556,6 +565,9 @@ async def apply_checkout_intent(
         key = await get_key_by_server(session, user_id, str(data.get("client_id") or ""))
         if not key:
             raise ValidationError("Подписка не найдена у владельца платежа")
+        new_expiry = int(data["new_expiry_time"])
+        if data.get("renewal_is_switch") is not True:
+            new_expiry = max(new_expiry, normalize_expiry_ms(key.expiry_time))
         result = await execute_renewal(
             session=session,
             billing_user_id=user_id,
@@ -563,9 +575,10 @@ async def apply_checkout_intent(
             key_email=key.email,
             key_server_id=key.server_id,
             tariff_id=int(data["tariff_id"]),
-            new_expiry_time=max(int(data["new_expiry_time"]), normalize_expiry_ms(key.expiry_time)),
+            new_expiry_time=new_expiry,
             total_gb=int(data.get("total_gb") or 0),
             cost=cost,
+            cashback_withheld_rub=int(data.get("cashback_withheld_rub") or 0),
             selected_device_limit=_optional_int(data.get("selected_device_limit")),
             selected_traffic_limit=_optional_int(data.get("selected_traffic_limit")),
             selected_price_rub=int(data.get("selected_price_rub") or cost),
@@ -597,6 +610,7 @@ async def apply_checkout_intent(
                 "tariff_name": gift.tariff_name,
                 "duration_text": gift.duration_text,
                 "expiry_time": gift.expiry_time.isoformat(),
+                "cashback_rub": gift.cashback_rub,
             }
     elif state == "waiting_for_payment":
         result = await create_vpn_key_headless(
@@ -674,4 +688,5 @@ async def _apply_addons(session, user_id, data):
         has_traffic_choice=bool(data["has_traffic_choice"]) and data.get("include_traffic") is not False,
         config_mode="pack" if data.get("pack_mode") else "addon",
     )
+    await record_paid_purchase(session, user_id, int(data["cost"]), "key_addons", key.client_id)
     return key.client_id

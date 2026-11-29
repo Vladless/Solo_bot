@@ -3,7 +3,7 @@ from typing import Any
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
-from core.settings.money_config import get_currency_mode
+from core.settings.money_config import CASHBACK_RATE_FIELDS, get_currency_mode
 from settings.buttons import BACK
 
 from ..panel.keyboard import AdminPanelCallback, build_admin_back_btn
@@ -318,7 +318,12 @@ def build_settings_money_kb(money_state: dict[str, object]) -> InlineKeyboardMar
                 value_text = "по ЦБ РФ"
             else:
                 value_text = str(value)
-        elif key == "CASHBACK":
+        elif key == "CASHBACK_MODE":
+            value_text = "за покупки" if value == "purchases" else "за пополнения"
+        elif key in CASHBACK_RATE_FIELDS.values():
+            purchases = money_state.get("CASHBACK_MODE") == "purchases"
+            if purchases == (key == "CASHBACK"):
+                continue
             try:
                 numeric_value = float(value) if value not in (None, False) else 0.0
             except (TypeError, ValueError):

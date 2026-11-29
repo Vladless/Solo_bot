@@ -1,6 +1,40 @@
 from __future__ import annotations
 
+from math import isfinite
+
+from settings import texts
 from settings.config import USERNAME_BOT
+
+
+def cashback_history_purpose(metadata: dict | None) -> str:
+    """Описывает начисление по ставке и сумме, записанным при оплате."""
+    names = getattr(
+        texts,
+        "CASHBACK_HISTORY_OPERATIONS",
+        {
+            "balance_topup": "пополнение баланса",
+            "tariff_purchase": "покупку тарифа",
+            "key_renewal": "продление",
+            "gift_create": "покупку подарка",
+            "key_addons": "докупку опций",
+        },
+    )
+    meta = metadata if isinstance(metadata, dict) else {}
+    operation = meta.get("operation")
+    name = names.get(operation) if isinstance(operation, str) else None
+    if not name:
+        return "Кэшбек"
+    title = f"Кэшбек за {name}"
+    try:
+        rate = float(meta["percent"])
+        base = float(meta["base_rub"])
+    except (KeyError, ValueError, TypeError, OverflowError):
+        return title
+    if not (isfinite(rate) and isfinite(base) and rate > 0 and base > 0):
+        return title
+    percent = str(rate).removesuffix(".0").replace(".", ",")
+    amount = str(base).removesuffix(".0").replace(".", ",")
+    return f"{title} · {percent}% от {amount} ₽"
 
 
 def get_plural_form(num: int, form1: str, form2: str, form3: str) -> str:

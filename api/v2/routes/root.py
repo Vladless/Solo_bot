@@ -12,7 +12,7 @@ from api.depends import get_session
 from core.bootstrap import BUTTONS_CONFIG, MODES_CONFIG, MONEY_CONFIG, PAYMENTS_CONFIG
 from core.defaults import DEFAULT_WEB_CONFIG
 from core.settings.bonus_config import is_daily_bonus_enabled
-from core.settings.money_config import get_currency_mode
+from core.settings.money_config import CASHBACK_RATE_FIELDS, cashback_rate, get_currency_mode
 from core.settings.payhot_autopay_config import available_payment_methods, is_payhot_autopay_enabled
 from core.settings.web_config import (
     WEB_CONFIG,
@@ -170,11 +170,7 @@ async def site_config(session: AsyncSession = Depends(get_session)):
     web_link_provider_ids = [name for name in providers_map if name in web_link_set and pay_flags.get(name)]
     telegram_only_provider_ids = [name for name in providers_map if name in tg_only_set and pay_flags.get(name)]
     currency_mode, currency_one_screen = get_currency_mode()
-    try:
-        cb_raw = MONEY_CONFIG.get("CASHBACK", 0)
-        cashback_percent = float(cb_raw) if cb_raw not in (None, False) else 0.0
-    except (TypeError, ValueError):
-        cashback_percent = 0.0
+    cashback_rates = {operation: cashback_rate(operation) for operation in CASHBACK_RATE_FIELDS}
 
     webapp_short = str(TELEGRAM_WEBAPP_SHORT_NAME or "").strip() or None
     webapp_return_base = _telegram_web_app_return_base()
@@ -295,8 +291,10 @@ async def site_config(session: AsyncSession = Depends(get_session)):
         "money": {
             "currency_mode": currency_mode,
             "currency_one_screen": currency_one_screen,
-            "cashback_enabled": cashback_percent > 0,
-            "cashback_percent": cashback_percent,
+            "cashback_enabled": any(cashback_rates.values()),
+            "cashback_percent": cashback_rates["balance_topup"],
+            "cashback_mode": MONEY_CONFIG.get("CASHBACK_MODE", "payments"),
+            "cashback_rates": cashback_rates,
         },
         "connect": {
             "ios": str(CONNECT_IOS or "").strip() or None,

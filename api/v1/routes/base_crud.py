@@ -1,3 +1,4 @@
+from datetime import datetime
 from typing import Any
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Path, Query
@@ -12,9 +13,11 @@ from sqlalchemy.orm.attributes import InstrumentedAttribute
 
 from api.admin_permissions import require_admin_crud_permissions
 from api.depends import get_session, verify_admin_token
+from core.redis_cache import cache_key
 from database.access.identity_cache import invalidate_identity_cache
 from database.access.resolution import TelegramId, resolve_user_optional
-from database.models import Admin
+from database.cache_purge import defer_purge
+from database.models import Admin, TrackingSource, User
 from database.tariffs import delete_tariff, invalidate_tariff_cache
 from services.formatting import get_site_gift_link, get_telegram_gift_link
 
@@ -56,6 +59,23 @@ def normalize_outgoing_object(obj: object) -> None:
 def to_schema(schema_response: type, obj: object):
     normalize_outgoing_object(obj)
     return schema_response.model_validate(obj, from_attributes=True)
+
+
+async def stamp_user_source(session: AsyncSession, obj, data: dict, *, creating: bool = False) -> None:
+    """Фиксирует время назначения метки через административный API."""
+    if not isinstance(obj, User) or "source_code" not in data:
+        return
+    code = data["source_code"]
+    if not creating and obj.source_code == code:
+        return
+    if code is not None:
+        known = await session.scalar(
+            select(TrackingSource.id).where(TrackingSource.code == code).with_for_update(read=True, key_share=True)
+        )
+        if known is None:
+            raise HTTPException(422, "Неизвестный источник клиента")
+    obj.source_assigned_at = datetime.utcnow() if code is not None else None
+    obj.source_on_signup = creating if code is not None else None
 
 
 def generate_crud_router(
@@ -172,6 +192,7 @@ def generate_crud_router(
             if "days" in data and data["days"] == 0:
                 data["days"] = None
             obj = model(**data)
+            await stamp_user_source(session, obj, data, creating=True)
             session.add(obj)
             await session.flush()
             if model.__name__ == "User":
@@ -207,7 +228,9 @@ def generate_crud_router(
                 raise HTTPException(status_code=404, detail=f"{model.__name__} not found")
 
             validated = schema_update.model_validate(payload)
-            for k, v in validated.model_dump(exclude_unset=True).items():
+            values = validated.model_dump(exclude_unset=True)
+            await stamp_user_source(session, obj, values)
+            for k, v in values.items():
                 setattr(obj, k, v)
 
             await session.flush()
@@ -244,6 +267,8 @@ def generate_crud_router(
 
             if model.__name__ == "ManualBan":
                 await invalidate_identity_cache(session, user_ids=(obj.user_id,))
+            if model.__name__ == "TrackingSource":
+                defer_purge(session, cache_key("utm_exists", obj.code))
             if model.__name__ == "Tariff":
                 await delete_tariff(session, obj.id)
             else:

@@ -30,7 +30,7 @@ from core.settings.kassai_autopay_config import (
 )
 from core.settings.management_config import MANAGEMENT_CONFIG, update_management_config
 from core.settings.modes_config import MODES_CONFIG, update_modes_config
-from core.settings.money_config import MONEY_CONFIG, update_money_config
+from core.settings.money_config import CASHBACK_RATE_FIELDS, CASHBACK_WINDOW_FIELDS, MONEY_CONFIG, update_money_config
 from core.settings.notifications_config import NOTIFICATIONS_CONFIG, update_notifications_config
 from core.settings.overpay_autopay_config import (
     OVERPAY_AUTOPAY_CONFIG,
@@ -135,9 +135,15 @@ async def get_configs(identity=Depends(verify_identity_admin), session: AsyncSes
     }
 
 
+_CASHBACK_WINDOW_LABELS = {
+    key: f"{boundary} · {MONEY_FIELDS[CASHBACK_RATE_FIELDS[operation]].removesuffix(' (%)')}"
+    for operation, bounds in CASHBACK_WINDOW_FIELDS.items()
+    for key, boundary in zip(bounds, ("Начало", "Окончание"), strict=True)
+}
+
 _SCHEMA_SECTIONS: list[tuple[str, str, dict, dict]] = [
     ("payments", "Кассы", PAYMENTS_CONFIG, PAYMENT_PROVIDER_TITLES),
-    ("money", "Деньги", MONEY_CONFIG, MONEY_FIELDS),
+    ("money", "Деньги", MONEY_CONFIG, {**MONEY_FIELDS, **_CASHBACK_WINDOW_LABELS}),
     ("buttons", "Кнопки", BUTTONS_CONFIG, BUTTON_TITLES),
     (
         "notifications",
@@ -174,6 +180,10 @@ _FIELD_OPTIONS: dict[str, list[dict[str, str]]] = {
         {"value": "devices", "label": "Только устройства"},
         {"value": "all", "label": "Трафик и устройства"},
     ],
+    "CASHBACK_MODE": [
+        {"value": "payments", "label": "За пополнение баланса"},
+        {"value": "purchases", "label": "За выбранные виды покупок"},
+    ],
     "CURRENCY_MODE": [
         {"value": "RUB", "label": "Только рубли"},
         {"value": "USD", "label": "Только доллары"},
@@ -192,6 +202,7 @@ _FIELD_OPTIONS: dict[str, list[dict[str, str]]] = {
 _FIELD_NUMBER_LIMITS: dict[str, dict[str, int | float]] = {
     **{key: {"min": minimum, "max": maximum} for key, (minimum, maximum) in AUTOPAY_SETTING_LIMITS.items()},
     "TARIFF_SWITCH_COOLDOWN_DAYS": {"min": 0, "step": 1},
+    **{key: {"min": 0, "max": 100} for key in CASHBACK_RATE_FIELDS.values()},
 }
 
 
@@ -218,6 +229,10 @@ def _schema_fields(config: dict, titles: dict, scope: str | None = None) -> list
             value = ", ".join(str(amount) for amount in value)
         if scope == "yookassa" and key in {"PAGE_TEST_USERS", "PAGE_METHODS"} and isinstance(value, list | tuple):
             value = ", ".join(str(item) for item in value)
+        if key == "CASHBACK" and isinstance(value, bool):
+            value = int(value)
+        if key.startswith("CASHBACK_") and key.endswith(("_START_AT", "_END_AT")):
+            value = value or ""
         field_type = "enum" if options else _field_type(value)
         if key.startswith("EMAIL_") and key.endswith(("_BODY", "_TEMPLATE")):
             field_type = "text"
@@ -422,7 +437,10 @@ async def update_config_scope(
         await update_modes_config(session, cleaned)
         return {"modes": dict(MODES_CONFIG)}
     if normalized == "money":
-        await update_money_config(session, {**MONEY_CONFIG, **data})
+        try:
+            await update_money_config(session, data)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         return {"money": dict(MONEY_CONFIG)}
     if normalized == "providers_order":
         cleaned: dict[str, int] = {}

@@ -1,4 +1,4 @@
-from fastapi import APIRouter, Depends, HTTPException, Path
+from fastapi import APIRouter, Depends, HTTPException, Path, Query
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -12,7 +12,7 @@ from api.v1.schemas import (
     TemporaryDataResponse,
     TrackingSourceResponse,
 )
-from database import get_tracking_source_stats
+from database import get_all_tracking_sources, get_tracking_source_stats
 from database.access.resolution import TelegramId, resolve_user_optional
 from database.models import (
     Admin,
@@ -129,12 +129,24 @@ router.include_router(
         schema_create=None,
         schema_update=None,
         identifier_field="id",
-        enabled_methods=["get_all", "delete"],
+        enabled_methods=["delete"],
     ),
     prefix="/tracking-sources",
     tags=["TrackingSources"],
     dependencies=[Depends(verify_admin_token)],
 )
+
+
+@router.get(
+    "/tracking-sources/", response_model=list[TrackingSourceResponse], dependencies=[Depends(verify_admin_token)]
+)
+async def list_tracking_sources(
+    limit: int | None = Query(None, ge=1, le=1000),
+    offset: int = Query(0, ge=0),
+    session: AsyncSession = Depends(get_session),
+):
+    """Возвращает рекламные источники с итоговыми показателями."""
+    return await get_all_tracking_sources(session, limit=limit, offset=offset)
 
 
 @router.get(
@@ -144,23 +156,8 @@ async def get_tracking_source_with_stats(
     code: str,
     session: AsyncSession = Depends(get_session),
 ):
-    result = await session.execute(select(TrackingSource).where(TrackingSource.code == code))
-    source = result.scalar_one_or_none()
-    if not source:
-        raise HTTPException(status_code=404, detail="Tracking source not found")
-
+    """Возвращает подробную статистику рекламного источника."""
     stats = await get_tracking_source_stats(session, code)
-
-    return TrackingSourceResponse(
-        id=source.id,
-        name=source.name,
-        code=source.code,
-        type=source.type,
-        created_by=source.created_by,
-        created_at=source.created_at,
-        registrations=(stats["registrations"] if stats else 0),
-        trials=(stats["trials"] if stats else 0),
-        payments=(stats["payments"] if stats else 0),
-        total_amount=(float(stats["total_amount"]) if stats else 0.0),
-        monthly=(stats["monthly"] if stats and "monthly" in stats else []),
-    )
+    if stats is None:
+        raise HTTPException(status_code=404, detail="Tracking source not found")
+    return stats

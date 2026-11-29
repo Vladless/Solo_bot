@@ -10,6 +10,7 @@ from sqlalchemy import (
     ForeignKey,
     Identity as SAIdentity,
     Integer,
+    Numeric,
     String,
     Text,
 )
@@ -44,7 +45,10 @@ class User(DictLikeMixin, Base):
             onupdate="CASCADE",
         ),
         nullable=True,
+        index=True,
     )
+    source_assigned_at = Column(DateTime, nullable=True)
+    source_on_signup = Column(Boolean, nullable=True)
     legal_accepted_at = Column(DateTime, nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow, index=True)
     updated_at = Column(DateTime, default=datetime.utcnow)
@@ -93,5 +97,20 @@ class TrackingSource(DictLikeMixin, Base):
     name = Column(String)
     code = Column(String, unique=True)
     type = Column(String)
+    utm_source = Column(String(64))
+    utm_medium = Column(String(64))
+    utm_campaign = Column(String(64))
+    utm_content = Column(String(64))
+    utm_term = Column(String(64))
+    bot_starts = Column(BigInteger, nullable=False, server_default="0")
     created_by = Column(BigInteger)
     created_at = Column(DateTime, default=datetime.utcnow)
+
+
+class TrackingSourcePurchaseTotal(Base):
+    __tablename__ = "tracking_source_purchase_totals"
+
+    source_code = Column(String, ForeignKey("tracking_sources.code", ondelete="CASCADE"), primary_key=True)
+    category = Column(String(32), primary_key=True)
+    purchase_count = Column(BigInteger, nullable=False)
+    amount_rub = Column(Numeric(18, 2), nullable=False)

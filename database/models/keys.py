@@ -1,3 +1,6 @@
+import hashlib
+import json
+
 from datetime import datetime
 
 from sqlalchemy import (
@@ -14,6 +17,7 @@ from sqlalchemy import (
     UniqueConstraint,
     text,
 )
+from sqlalchemy.dialects.postgresql import JSONB
 
 from ._base import Base, DictLikeMixin
 
@@ -46,6 +50,15 @@ class Key(DictLikeMixin, Base):
     current_device_limit = Column(Integer, nullable=True)
     current_traffic_limit = Column(BigInteger, nullable=True)
     last_tariff_change_at = Column(DateTime, nullable=True)
+    cashback_basis = Column(JSONB(none_as_null=True), nullable=True)
+
+    @property
+    def cashback_basis_revision(self) -> str | None:
+        """Возвращает отпечаток учтённого кэшбэка для проверки котировки."""
+        if not self.cashback_basis:
+            return None
+        basis = json.dumps(self.cashback_basis, sort_keys=True, separators=(",", ":"))
+        return hashlib.sha256(basis.encode()).hexdigest()
 
 
 class KeyTrafficHistory(DictLikeMixin, Base):

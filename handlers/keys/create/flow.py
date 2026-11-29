@@ -23,6 +23,7 @@ from database.models import Admin
 from database.tariffs import create_subgroup_hash, get_tariffs
 from database.users import get_balance
 from handlers.admin.panel.keyboard import AdminPanelCallback
+from handlers.payments.cashback_display import cashback_rules, with_cashback
 from handlers.payments.fast_payment_flow import try_fast_payment_flow
 from handlers.utils import edit_or_send_message, format_discount_time_left, get_least_loaded_cluster
 from hooks.hook_buttons import insert_hook_buttons
@@ -143,9 +144,13 @@ async def handle_key_creation(
                         builder.row(InlineKeyboardButton(text=MAIN_MENU, callback_data="profile"))
                         await edit_or_send_message(
                             target_message=target_message,
-                            text=f"💰 Пробная подписка стоит {int(trial_price)} ₽.\n"
-                            f"Ваш баланс: {int(balance)} ₽.\n\n"
-                            f"Пополните баланс для активации.",
+                            text=with_cashback(
+                                f"💰 Пробная подписка стоит {int(trial_price)} ₽.\n"
+                                f"Ваш баланс: {int(balance)} ₽.\n\nПополните баланс для активации.",
+                                "tariff_purchase",
+                                trial_price,
+                                topup_rub=shortfall,
+                            ),
                             reply_markup=builder.as_markup(),
                         )
                         return
@@ -288,20 +293,22 @@ async def handle_key_creation(
             )
             discount_message = DISCOUNT_OFFER_MESSAGE.format(offer_text=offer_text, time_left=time_left)
 
+        text = "\n".join(
+            block
+            for block in (
+                SELECT_TARIFF_PLAN_MSG,
+                format_tariff_descriptions(grouped_tariffs.get(None, [])),
+                discount_message,
+                cashback_rules(),
+                SELECT_TARIFF_HINT,
+            )
+            if block
+        )
         await edit_or_send_message(
             target_message=target_message,
-            text="\n".join(
-                block
-                for block in (
-                    SELECT_TARIFF_PLAN_MSG,
-                    format_tariff_descriptions(grouped_tariffs.get(None, [])),
-                    discount_message,
-                    SELECT_TARIFF_HINT,
-                )
-                if block
-            ),
+            text=text,
             reply_markup=builder.as_markup(),
-            media_path=os.path.join("img", "tariffs.jpg"),
+            media_path=os.path.join("img", "tariffs.jpg") if len(text.encode("utf-16-le")) <= 2048 else None,
             disable_web_page_preview=False,
             force_text=True,
         )

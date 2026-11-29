@@ -23,6 +23,7 @@ from database import (
 from database.access.resolution import TelegramId
 from database.notifications import check_cold_lead_discount, check_hot_lead_discount
 from database.tariffs import create_subgroup_hash, find_subgroup_by_hash, get_subgroup_description, get_tariffs
+from handlers.payments.cashback_display import cashback_rules, with_cashback
 from handlers.payments.fast_payment_flow import try_fast_payment_flow
 from handlers.utils import edit_or_send_message, format_discount_time_left, render_text
 from hooks.hook_buttons import insert_hook_buttons
@@ -61,7 +62,7 @@ from ..utils import (
     resolve_key,
 )
 from .flow import _finalize_renewal, complete_key_renewal, normalize_expiry_ms, renewal_key_snapshot
-from .switch import _maybe_show_renewal_unavailable, _maybe_show_switch_confirm
+from .switch import _maybe_show_renewal_unavailable, _pending_renewal_quote
 
 
 router = Router()
@@ -264,6 +265,7 @@ async def process_callback_renew_key(callback_query: CallbackQuery, state: FSMCo
                 addon_warning,
                 format_tariff_descriptions(grouped_tariffs.get(None, [])),
                 discount_message,
+                cashback_rules(),
                 PLAN_SELECTION_HINT,
             )
             if block
@@ -417,6 +419,7 @@ async def show_tariffs_in_renew_subgroup(callback: CallbackQuery, state: FSMCont
                     format_subgroup_description(sub_desc),
                     format_tariff_descriptions(filtered, total_limit=200),
                     discount_message,
+                    cashback_rules(),
                     SELECT_TARIFF_HINT,
                 )
                 if block
@@ -583,7 +586,7 @@ async def process_callback_renew_plan(callback_query: CallbackQuery, state: FSMC
             )
             return
 
-        shown = await _maybe_show_switch_confirm(
+        quote = await _pending_renewal_quote(
             callback_query,
             state,
             session,
@@ -595,7 +598,7 @@ async def process_callback_renew_plan(callback_query: CallbackQuery, state: FSMC
             selected_device=None,
             selected_traffic=None,
         )
-        if shown:
+        if quote is None:
             return
 
         from services.keys import calculate_renewal_pricing
@@ -625,6 +628,7 @@ async def process_callback_renew_plan(callback_query: CallbackQuery, state: FSMC
                         "tariff_id": tariff_id,
                         "client_id": client_id,
                         "cost": cost,
+                        "cashback_operation": quote.cashback_operation,
                         "required_amount": required_amount,
                         "new_expiry_time": new_expiry_time,
                         "selected_duration_days": duration_days,
@@ -649,7 +653,12 @@ async def process_callback_renew_plan(callback_query: CallbackQuery, state: FSMC
             builder.row(InlineKeyboardButton(text=MAIN_MENU, callback_data="profile"))
             await edit_or_send_message(
                 target_message=callback_query.message,
-                text=INSUFFICIENT_FUNDS_RENEWAL_MSG.format(required_amount=required_amount_text),
+                text=with_cashback(
+                    INSUFFICIENT_FUNDS_RENEWAL_MSG.format(required_amount=required_amount_text),
+                    quote.cashback_operation,
+                    cost,
+                    topup_rub=required_amount,
+                ),
                 reply_markup=builder.as_markup(),
             )
             return
@@ -754,7 +763,7 @@ async def handle_renew_config_confirm(callback_query: CallbackQuery, state: FSMC
         )
         final_price += carried.price_rub
 
-        shown = await _maybe_show_switch_confirm(
+        quote = await _pending_renewal_quote(
             callback_query,
             state,
             session,
@@ -766,7 +775,7 @@ async def handle_renew_config_confirm(callback_query: CallbackQuery, state: FSMC
             selected_device=int(selected_devices) if selected_devices is not None else None,
             selected_traffic=int(selected_traffic_gb) if selected_traffic_gb is not None else None,
         )
-        if shown:
+        if quote is None:
             return
 
         balance = round(await get_balance(session, tg_id), 2)
@@ -786,6 +795,7 @@ async def handle_renew_config_confirm(callback_query: CallbackQuery, state: FSMC
                         "tariff_id": int(tariff_id),
                         "client_id": client_id,
                         "cost": cost,
+                        "cashback_operation": quote.cashback_operation,
                         "required_amount": required_amount,
                         "new_expiry_time": int(new_expiry_time),
                         "selected_duration_days": int(tariff["duration_days"]),
@@ -808,7 +818,12 @@ async def handle_renew_config_confirm(callback_query: CallbackQuery, state: FSMC
             builder.row(InlineKeyboardButton(text=MAIN_MENU, callback_data="profile"))
             await edit_or_send_message(
                 target_message=callback_query.message,
-                text=INSUFFICIENT_FUNDS_RENEWAL_MSG.format(required_amount=required_amount_text),
+                text=with_cashback(
+                    INSUFFICIENT_FUNDS_RENEWAL_MSG.format(required_amount=required_amount_text),
+                    quote.cashback_operation,
+                    cost,
+                    topup_rub=required_amount,
+                ),
                 reply_markup=builder.as_markup(),
             )
             return
@@ -899,6 +914,8 @@ async def handle_renew_switch_confirm(callback_query: CallbackQuery, state: FSMC
             duration_days=quote.duration_days,
             total_gb=quote.total_gb,
             cost=float(quote.net_cost_rub),
+            cashback_withheld_rub=getattr(quote, "cashback_withheld_rub", 0),
+            cashback_operation=quote.cashback_operation,
             full_price=quote.new_full_price_rub,
             new_expiry_time=quote.new_expiry_ms,
             selected_device=selected_device,

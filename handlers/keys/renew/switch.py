@@ -10,10 +10,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from database import (
     get_tariff_by_id,
 )
+from handlers.payments.cashback_display import with_cashback
 from handlers.utils import edit_or_send_message, render_text
 from hooks.hook_buttons import insert_hook_buttons
 from hooks.processors import process_process_callback_renew_key
 from services.tariffs.renewal_window import is_renewal_available, renewal_available_from_ms
+from settings import texts
 from settings.buttons import BACK, MAIN_MENU
 from settings.texts import (
     RENEWAL_AVAILABLE_FROM,
@@ -50,11 +52,12 @@ def _build_switch_text(*, old_label: str, new_label: str, quote) -> str:
     """Собирает экран смены тарифа по шаблону из файла текстов."""
     from services.formatting import format_days
 
+    withheld = getattr(quote, "cashback_withheld_rub", 0)
     if quote.keeps_period:
         credit = RENEWAL_SWITCH_CREDIT_KEEP.format(credit=quote.credit_rub)
         if quote.net_cost_rub > 0:
             pay = RENEWAL_SWITCH_PAY_KEEP.format(amount=quote.net_cost_rub)
-        elif quote.refund_to_balance_rub > 0:
+        elif quote.refund_to_balance_rub > 0 or withheld > 0:
             pay = RENEWAL_SWITCH_PAY_REFUND.format(amount=quote.refund_to_balance_rub)
         else:
             pay = RENEWAL_SWITCH_PAY_FREE
@@ -72,6 +75,14 @@ def _build_switch_text(*, old_label: str, new_label: str, quote) -> str:
             pay = RENEWAL_SWITCH_PAY.format(amount=quote.net_cost_rub)
         else:
             pay = RENEWAL_SWITCH_PAY_REFUND.format(amount=quote.refund_to_balance_rub)
+
+    if withheld > 0:
+        notice = getattr(
+            texts,
+            "RENEWAL_SWITCH_CASHBACK_WITHHELD",
+            "Возврат уменьшится на {amount} ₽ — это кэшбэк за возвращаемую часть покупки.",
+        ).format(amount=withheld)
+        credit = f"{credit}\n{notice}" if quote.keeps_period else notice
 
     return render_text(
         RENEWAL_SWITCH_TEXT,
@@ -117,7 +128,7 @@ async def _maybe_show_renewal_unavailable(
     return True
 
 
-async def _maybe_show_switch_confirm(
+async def _pending_renewal_quote(
     callback_query: CallbackQuery,
     state: FSMContext,
     session: AsyncSession,
@@ -129,8 +140,8 @@ async def _maybe_show_switch_confirm(
     record: dict,
     selected_device: int | None,
     selected_traffic: int | None,
-) -> bool:
-    """Экран подтверждения смены тарифа (остаток → на баланс). True — экран показан."""
+):
+    """Возвращает котировку или показывает экран ограничений и смены тарифа."""
     from services.keys import compute_renewal_quote
 
     now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
@@ -150,9 +161,9 @@ async def _maybe_show_switch_confirm(
         new_selected_traffic=selected_traffic,
     )
     if await _maybe_show_renewal_unavailable(callback_query, state, session, record=record, is_switch=quote.is_switch):
-        return True
+        return None
     if not quote.is_switch or (quote.credit_rub <= 0 and quote.credit_days <= 0 and not quote.keeps_period):
-        return False
+        return quote
 
     await state.update_data(
         renew_sw_client_id=client_id,
@@ -190,7 +201,7 @@ async def _maybe_show_switch_confirm(
     builder.row(InlineKeyboardButton(text=MAIN_MENU, callback_data="profile"))
     await edit_or_send_message(
         target_message=callback_query.message,
-        text=text,
+        text=with_cashback(text, quote.cashback_operation, quote.net_cost_rub),
         reply_markup=builder.as_markup(),
     )
-    return True
+    return None

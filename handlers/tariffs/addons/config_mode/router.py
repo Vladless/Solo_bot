@@ -19,6 +19,7 @@ from hooks.processors import process_addon_purchase_complete
 from logger import logger
 from middlewares.session import operation_session
 from services.errors import InsufficientFundsError, ValidationError
+from services.payments import record_paid_purchase
 from services.payments.checkout_intent import checkout_key_snapshot
 from services.payments.currency_rates import format_for_user
 from services.tariffs.pricing import calculate_config_price
@@ -656,6 +657,7 @@ async def handle_addons_confirm(callback: CallbackQuery, state: FSMContext, sess
                     config_mode="addon",
                     user_id=billing_uid,
                 )
+                await record_paid_purchase(billing_session, billing_uid, extra_price, "key_addons", client_id)
         financial_applied = True
         await state.clear()
 

@@ -18,6 +18,7 @@ from database.access.resolution import TelegramId, user_id_from_legacy_ref
 from database.temporary_data import create_temporary_data, get_temporary_data
 from database.users import get_locked_balance
 from handlers.payments.access import balance_topup_enabled
+from handlers.payments.cashback_display import cashback_preview, cashback_rules
 from handlers.payments.checkout_coupon import apply_checkout_coupon, checkout_price
 from handlers.payments.currency_flow import (
     build_currency_choice_kb,
@@ -81,6 +82,20 @@ def _configured_fast_providers(providers_map: dict) -> list[str]:
             if (providers_map.get(provider) or {}).get("enabled") and provider not in configured:
                 configured.append(provider)
     return configured
+
+
+def _checkout_cashback(temp_key: str, payload: dict, shortfall: int | None) -> str:
+    """Оценивает кэшбэк по полной стоимости или сумме пополнения."""
+    operation = {
+        "waiting_for_payment": "gift_create" if payload.get("payment_flow") == "gift_create" else "tariff_purchase",
+        "waiting_for_gift_payment": "gift_create",
+        "waiting_for_addons_payment": "key_addons",
+        "waiting_for_renewal_payment": payload.get("cashback_operation"),
+    }.get(temp_key)
+    price = checkout_price(temp_key, payload)
+    if operation is None or price is None:
+        return cashback_rules()
+    return cashback_preview(operation, price, topup_rub=shortfall)
 
 
 async def _prepare_checkout(
@@ -252,7 +267,8 @@ async def try_fast_payment_flow(
         await _finish_from_balance(callback_query.message, session, temp_key, temp_payload, tg_id, state=state)
         return True
 
-    note_block = f"{coupon_note}\n\n" if coupon_note else ""
+    preview = _checkout_cashback(temp_key, temp_payload, required_amount)
+    note_block = "".join(f"{note}\n\n" for note in (coupon_note, preview) if note)
 
     payment_config = await get_payment_providers_config()
     providers_map = await get_providers_with_hooks(payment_config)
@@ -345,7 +361,7 @@ async def try_fast_payment_flow(
     coupon_offer = bool(BUTTONS_CONFIG.get("COUPON_BUTTON_ENABLE", True)) and not temp_payload.get(
         "applied_coupon_code"
     )
-    if len(providers) == 1 and total_options == 1 and not coupon_offer:
+    if len(providers) == 1 and total_options == 1 and not coupon_offer and not preview:
         single_provider = providers[0]
         cfg = providers_map.get(single_provider) or {}
         currency = get_provider_menu_currency(cfg)
@@ -725,8 +741,10 @@ async def fastflow_apply_coupon(message: Message, state: FSMContext, session: An
         if left == 0:
             await _finish_from_balance(message, session, str(temp_key), payload_after, tg_id, state=state)
             return
+        coupon_message = f"✅ Купон активирован, на баланс начислено {amount_raw}. Осталось доплатить {left}."
+        preview = _checkout_cashback(str(temp_key), payload_after, left)
         await message.answer(
-            f"✅ Купон активирован, на баланс начислено {amount_raw}. Осталось доплатить {left}.",
+            f"{coupon_message}\n\n{preview}" if preview else coupon_message,
             reply_markup=back_markup,
         )
         return
@@ -759,6 +777,10 @@ async def fastflow_apply_coupon(message: Message, state: FSMContext, session: An
         temp_payload=temp_payload_updated,
     )
     await state.set_state(None)
+
+    preview = _checkout_cashback(str(temp_key), temp_payload_updated, required_amount_new)
+    if preview:
+        coupon_text = f"{coupon_text}\n\n{preview}"
 
     if required_amount_new == 0:
         await _finish_from_balance(message, session, str(temp_key), temp_payload_updated, tg_id, state=state)

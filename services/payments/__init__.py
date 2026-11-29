@@ -1,15 +1,22 @@
 from __future__ import annotations
 
+from time import time
 from typing import TYPE_CHECKING
 
-from core.bootstrap import MONEY_CONFIG
+from sqlalchemy import select, update
+
+from core.redis_cache import cache_key
+from core.settings.money_config import cashback_quote
 from database import add_payment
 from database.access.resolution import UserId, resolve_user_optional
+from database.cache_purge import defer_purge
+from database.keys import invalidate_key_details
+from database.models import Key
 from database.referrals import get_referral_by_referred_id, mark_referral_reward_issued
 from database.users import update_balance
 from logger import logger
+from services.payments.cashback_basis import roll_cashback_basis
 from settings.config import (
-    CASHBACK as DEFAULT_CASHBACK,
     CHECK_REFERRAL_REWARD_ISSUED,
     REFERRAL_BONUS_PERCENTAGES,
 )
@@ -67,26 +74,102 @@ async def process_referrals(session: AsyncSession, user_id: int, amount: float) 
     return result_map
 
 
-async def process_cashback(session: AsyncSession, user_id: int, amount: float) -> float:
-    """Начисляет кэшбэк на баланс пользователя."""
-    cashback_config = MONEY_CONFIG.get("CASHBACK", DEFAULT_CASHBACK)
-    try:
-        cashback_percent = float(cashback_config) if cashback_config not in (None, False) else 0.0
-    except (TypeError, ValueError):
-        cashback_percent = 0.0
-
-    if cashback_percent <= 0:
+async def process_cashback(
+    session: AsyncSession,
+    user_id: int,
+    amount: float,
+    *,
+    operation: str = "balance_topup",
+    reference: str | None = None,
+) -> float:
+    """Зачисляет кэшбэк за операцию по действующей ставке."""
+    quote = cashback_quote(operation, amount)
+    reward = quote.reward_rub
+    if reward <= 0:
         return 0.0
 
-    u = await resolve_user_optional(session, user_id)
-    if u is None:
-        return 0.0
-    user_id = UserId(u.id)
+    owner = await resolve_user_optional(session, user_id)
+    if owner is None:
+        raise ValueError("Пользователь для начисления кэшбэка не найден")
+    uid = UserId(owner.id)
+    if await update_balance(session, uid, reward) is None:
+        raise ValueError("Не удалось начислить кэшбэк")
+    metadata = {"operation": operation, "reference": reference, "base_rub": amount, "percent": quote.rate}
+    if quote.starts_at:
+        metadata["starts_at"] = quote.starts_at.isoformat()
+    if quote.ends_at:
+        metadata["ends_at"] = quote.ends_at.isoformat()
+    if operation == "gift_create" and session.info.get("cashback_invoice_id"):
+        metadata["invoice_id"] = session.info["cashback_invoice_id"]
+    await add_payment(
+        session,
+        user_id=uid,
+        amount=reward,
+        payment_system="cashback",
+        metadata=metadata,
+    )
+    logger.info("Начислен кэшбэк {} ₽ пользователю {} за {}", reward, uid, operation)
+    return float(reward)
 
-    cashback_amount = round(amount * (cashback_percent / 100))
-    if cashback_amount > 0:
-        await update_balance(session, user_id, cashback_amount)
-        await add_payment(session, user_id=user_id, amount=cashback_amount, payment_system="cashback")
-        logger.info(f"Начислен кешбэк {cashback_amount}₽ пользователю {user_id}")
 
-    return float(cashback_amount)
+async def record_paid_purchase(
+    session: AsyncSession,
+    user_ref: int,
+    amount: float,
+    operation: str,
+    reference: str,
+    *,
+    previous_expiry_ms: int | None = None,
+    new_expiry_ms: int | None = None,
+    previous_basis: list | None = None,
+    switched: bool = False,
+    cashback_withheld_rub: int = 0,
+) -> int:
+    """Учитывает покупку, бонус и его возвращаемую часть в транзакции списания."""
+    if amount <= 0 and not previous_basis:
+        return 0
+    from database.tracking_sources import record_campaign_purchase
+
+    if isinstance(user_ref, UserId):
+        uid = user_ref
+    else:
+        owner = await resolve_user_optional(session, user_ref)
+        if owner is None:
+            raise ValueError("Владелец покупки не найден")
+        uid = UserId(owner.id)
+    reward = 0
+    if amount > 0:
+        await record_campaign_purchase(session, uid, operation, amount)
+        reward = int(await process_cashback(session, uid, amount, operation=operation, reference=reference))
+    if operation == "gift_create" or not (previous_basis or reward):
+        return reward
+
+    key_filter = (Key.user_id == uid, Key.client_id == reference)
+    if new_expiry_ms is None:
+        from services.keys import normalize_expiry_ms
+
+        key = await session.scalar(
+            select(Key).where(*key_filter).with_for_update().execution_options(populate_existing=True)
+        )
+        if key is None:
+            raise ValueError("Подписка для учёта кэшбэка не найдена")
+        new_expiry_ms = normalize_expiry_ms(key.expiry_time)
+        previous_basis = key.cashback_basis
+        previous_expiry_ms = new_expiry_ms
+    now_ms = int(time() * 1000)
+    new_basis = roll_cashback_basis(
+        previous_basis,
+        max(0, int(previous_expiry_ms or 0) - now_ms),
+        max(0, new_expiry_ms - now_ms),
+        reward,
+        switched=switched,
+        withheld=cashback_withheld_rub,
+    )
+    result = await session.execute(
+        update(Key).where(*key_filter).values(cashback_basis=new_basis or None).returning(Key.email)
+    )
+    email = result.scalar_one()
+    if email:
+        defer_purge(session, cache_key("key_details", email))
+        await invalidate_key_details(email)
+    return reward

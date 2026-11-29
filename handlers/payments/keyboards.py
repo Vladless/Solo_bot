@@ -4,6 +4,7 @@ from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
 from handlers.payments.access import balance_topup_enabled
+from handlers.payments.cashback_display import cashback_amount_label
 from services.payments.currency_rates import format_for_user
 from settings.buttons import BACK, CUSTOM_AMOUNT, MAIN_MENU
 from settings.config import RENEWAL_PRICES
@@ -25,7 +26,7 @@ async def payment_options_for_user(
             language_code,
             force_currency=force_currency,
         )
-        items.append({"text": txt, "callback_data": f"amount|{int(price_rub)}"})
+        items.append({"text": cashback_amount_label(txt, "balance_topup", price_rub), "callback_data": f"amount|{int(price_rub)}"})
     return items
 
 

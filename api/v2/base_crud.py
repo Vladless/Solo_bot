@@ -12,10 +12,13 @@ from api.v1.routes.base_crud import (
     _apply_user_relationship_loader,
     cast_identifier_type,
     normalize_outgoing_object,
+    stamp_user_source,
     to_schema,
 )
+from core.redis_cache import cache_key
 from database.access.identity_cache import invalidate_identity_cache
 from database.access.resolution import TelegramId, resolve_user_optional
+from database.cache_purge import defer_purge
 from database.tariffs import delete_tariff, invalidate_tariff_cache
 
 
@@ -139,6 +142,7 @@ def generate_crud_router(
             if "days" in data and data["days"] == 0:
                 data["days"] = None
             obj = model(**data)
+            await stamp_user_source(session, obj, data, creating=True)
             session.add(obj)
             await session.flush()
             if model.__name__ == "User":
@@ -174,7 +178,9 @@ def generate_crud_router(
             if not obj:
                 raise HTTPException(status_code=404, detail=f"{model.__name__} not found")
             validated = schema_update.model_validate(payload)
-            for k, v in validated.model_dump(exclude_unset=True).items():
+            values = validated.model_dump(exclude_unset=True)
+            await stamp_user_source(session, obj, values)
+            for k, v in values.items():
                 setattr(obj, k, v)
             await session.flush()
             if model.__name__ == "User":
@@ -210,6 +216,8 @@ def generate_crud_router(
                 raise HTTPException(status_code=404, detail=f"{model.__name__} not found")
             if model.__name__ == "ManualBan":
                 await invalidate_identity_cache(session, user_ids=(obj.user_id,))
+            if model.__name__ == "TrackingSource":
+                defer_purge(session, cache_key("utm_exists", obj.code))
             if model.__name__ == "Tariff":
                 await delete_tariff(session, obj.id)
             else:

@@ -165,7 +165,12 @@ SINGLE_SUBSCRIPTION_TITLES: Final[dict[str, str]] = {
 MONEY_FIELDS: Final[dict[str, str]] = {
     "FX_MARKUP": "Наценка FX (%)",
     "RUB_TO_USD": "Курс USD/RUB",
-    "CASHBACK": "Кэшбэк (%)",
+    "CASHBACK": "Пополнение баланса (%)",
+    "CASHBACK_MODE": "Начислять кэшбэк",
+    "CASHBACK_TARIFF_PERCENT": "Покупка тарифа (%)",
+    "CASHBACK_RENEWAL_PERCENT": "Продление (%)",
+    "CASHBACK_GIFT_PERCENT": "Покупка подарка (%)",
+    "CASHBACK_ADDONS_PERCENT": "Докупка опций (%)",
 }
 
 TARIFFS_TITLES: Final[dict[str, str]] = {

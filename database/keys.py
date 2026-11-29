@@ -393,6 +393,9 @@ async def get_key_details(session: AsyncSession, email: str) -> dict | None:
         "current_device_limit": key.current_device_limit,
         "current_traffic_limit": key.current_traffic_limit,
     }
+    basis_revision = getattr(key, "cashback_basis_revision", None)
+    if isinstance(basis_revision, str):
+        out["cashback_basis_revision"] = basis_revision
     if not pending:
         await cache_set(ckey, out, KEY_DETAILS_CACHE_TTL_SEC)
         if key.client_id:

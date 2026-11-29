@@ -19,6 +19,7 @@ from database.access.resolution import TelegramId, UserId, notify_telegram_chat_
 from database.keys import resolve_key_operation_owner
 from database.models import Server
 from handlers.notifications.webapp_only import webapp_only_markup
+from handlers.payments.cashback_display import with_cashback
 from handlers.payments.fast_payment_flow import try_fast_payment_flow
 from handlers.utils import edit_or_send_message, get_russian_month
 from hooks.hook_buttons import insert_hook_buttons
@@ -73,6 +74,8 @@ async def _finalize_renewal(
     expected_key_snapshot: dict | None = None,
     coupon_id: int | None = None,
     applied_coupon_code: str | None = None,
+    cashback_withheld_rub: int = 0,
+    cashback_operation: str = "tariff_switch",
 ) -> None:
     """Пересчитывает баланс и завершает смену тарифа."""
     balance = round(await get_balance(session, tg_id), 2)
@@ -86,6 +89,8 @@ async def _finalize_renewal(
                 "tariff_id": int(tariff_id),
                 "client_id": client_id,
                 "cost": cost,
+                "cashback_withheld_rub": cashback_withheld_rub,
+                "cashback_operation": cashback_operation,
                 "required_amount": required_amount,
                 "new_expiry_time": int(new_expiry_time),
                 "selected_duration_days": int(duration_days),
@@ -120,7 +125,12 @@ async def _finalize_renewal(
         builder.row(InlineKeyboardButton(text=MAIN_MENU, callback_data="profile"))
         await edit_or_send_message(
             target_message=callback_query.message,
-            text=INSUFFICIENT_FUNDS_RENEWAL_MSG.format(required_amount=required_amount_text),
+            text=with_cashback(
+                INSUFFICIENT_FUNDS_RENEWAL_MSG.format(required_amount=required_amount_text),
+                cashback_operation,
+                cost,
+                topup_rub=required_amount,
+            ),
             reply_markup=builder.as_markup(),
         )
         return
@@ -139,6 +149,7 @@ async def _finalize_renewal(
         selected_traffic_limit=selected_traffic,
         selected_price_rub=int(full_price),
         credited_to_balance_rub=max(0, int(round(-cost))),
+        cashback_withheld_rub=cashback_withheld_rub,
         state=state,
         expected_key_snapshot=expected_key_snapshot,
         renewal_duration_days=duration_days,
@@ -178,6 +189,7 @@ async def complete_key_renewal(
     renewal_duration_days: int | None = None,
     coupon_id: int | None = None,
     coupon_paid_quote: bool = False,
+    cashback_withheld_rub: int = 0,
 ):
     """Продлевает подписку через сервис и отправляет Telegram-уведомление."""
     from services.errors import ServiceError
@@ -239,6 +251,7 @@ async def complete_key_renewal(
                 renewal_duration_days=renewal_duration_days,
                 coupon_id=coupon_id,
                 coupon_paid_quote=coupon_paid_quote,
+                cashback_withheld_rub=cashback_withheld_rub,
             )
             new_expiry_time = renewal_result.new_expiry_time
             renewal_applied = True

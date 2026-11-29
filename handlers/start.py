@@ -26,7 +26,8 @@ from database.access.resolution import (
     resolve_admin_user_ref,
     resolve_user_optional,
 )
-from database.tracking_sources import attribute_source_if_known, is_known_tracking_source
+from database.tracking_sources import record_campaign_start
+from database.users import set_source_if_empty
 from handlers.captcha import generate_captcha
 from handlers.coupons import activate_coupon
 from handlers.instructions.instructions import send_instructions
@@ -193,6 +194,15 @@ async def process_start_logic(
     if len(parts) > _MAX_START_PARTS:
         parts = parts[:_MAX_START_PARTS]
 
+    campaign = next((part.strip() for part in parts if part.strip().startswith("utm_")), None)
+    if campaign:
+        if await record_campaign_start(session, campaign):
+            user_data = {**user_data, "source_code": campaign}
+            set_client_invite(INVITE_UTM, campaign)
+        else:
+            await message.answer("❌ UTM ссылка не найдена.")
+            campaign = None
+
     gift_detected = False
     if parts:
         for part in parts:
@@ -200,6 +210,8 @@ async def process_start_logic(
             if not part:
                 continue
             await run_hooks("start_link", message=message, state=state, session=session, user_data=user_data, part=part)
+            if part.startswith("utm_"):
+                continue
             if "coupons" in part:
                 await handle_coupon_link(part, message, state, session, admin, user_data)
                 continue
@@ -209,17 +221,19 @@ async def process_start_logic(
             if "referral" in part:
                 await handle_referral_link_safe(part, message, state, session, user_data)
                 continue
-            if "utm" in part:
-                await handle_utm_link(part, message, state, session, user_data)
 
     text = "-".join(parts) if parts else (text or "")
 
     await state.clear()
+    inserted = None
+    if not gift_detected and not await check_user_exists(session, user_data["tg_id"]):
+        inserted = await add_user(session=session, **user_data)
+    if campaign and inserted is None:
+        user = await resolve_user_optional(session, TelegramId(user_data["tg_id"]))
+        if user is not None and user.source_code is None:
+            await set_source_if_empty(session, user.id, campaign)
     if gift_detected:
         return
-
-    if not await check_user_exists(session, user_data["tg_id"]):
-        await add_user(session=session, **user_data)
 
     from handlers.legal import legal_gate_passed
 
@@ -385,14 +399,6 @@ async def prompt_subscription(callback: CallbackQuery):
     kb.row(InlineKeyboardButton(text=SUB_CHANELL, url=CHANNEL_URL))
     kb.row(InlineKeyboardButton(text=SUB_CHANELL_DONE, callback_data="check_subscription"))
     await edit_or_send_message(callback.message, SUBSCRIPTION_REQUIRED_MSG, reply_markup=kb.as_markup())
-
-
-async def handle_utm_link(utm_code: str, message: Message, state: FSMContext, session: AsyncSession, user_data: dict):
-    if not await is_known_tracking_source(session, utm_code):
-        await message.answer("❌ UTM ссылка не найдена.")
-        return
-    set_client_invite(INVITE_UTM, utm_code)
-    await attribute_source_if_known(session, user_data["tg_id"], utm_code)
 
 
 async def show_webapp_only_start(message: Message, image_path: str) -> bool:

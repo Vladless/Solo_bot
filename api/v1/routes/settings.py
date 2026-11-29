@@ -103,7 +103,10 @@ async def update_config_scope(
         return {"yookassa": dict(YOOKASSA_CONFIG)}
 
     if normalized == "money":
-        await update_money_config(session, data)
+        try:
+            await update_money_config(session, data)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         return {"money": dict(MONEY_CONFIG)}
 
     if normalized == "providers_order":

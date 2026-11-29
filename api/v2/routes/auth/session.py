@@ -49,6 +49,7 @@ from database.models import (
 from database.referrals import get_referral_stats
 from database.web_notifications import count_unread_for_identity
 from logger import logger
+from services.formatting import cashback_history_purpose
 from utils.referral_codes import encode_referral_code
 
 
@@ -295,6 +296,15 @@ class MyPaymentsResponse(BaseModel):
     payments: list[MyPaymentItem]
 
 
+def _payment_purpose(payment: Payment) -> str | None:
+    """Описывает операцию по сохранённым реквизитам."""
+    meta = payment.metadata_ if isinstance(payment.metadata_, dict) else {}
+    if payment.payment_system == "cashback":
+        return cashback_history_purpose(meta)
+    value = meta.get("purpose") or meta.get("description") or meta.get("tariff_name")
+    return str(value) if value is not None else None
+
+
 @router.get("/me/payments", response_model=MyPaymentsResponse)
 async def my_payments(
     request: Request,
@@ -322,12 +332,6 @@ async def my_payments(
     payments = rows.scalars().all()
     dated: list[tuple] = []
     for p in payments:
-        meta = p.metadata_ if isinstance(p.metadata_, dict) else None
-        purpose = None
-        if meta:
-            purpose = meta.get("purpose") or meta.get("description") or meta.get("tariff_name")
-            if purpose is not None:
-                purpose = str(purpose)
         dated.append((
             p.created_at,
             MyPaymentItem(
@@ -338,7 +342,7 @@ async def my_payments(
                 status=str(p.status or ""),
                 provider=str(p.payment_system or ""),
                 created_at=p.created_at.isoformat() if p.created_at else None,
-                purpose=purpose,
+                purpose=_payment_purpose(p),
             ),
         ))
 
@@ -427,12 +431,7 @@ async def get_my_payment_invoice(
     ).scalar_one_or_none()
     if payment is None:
         raise HTTPException(status_code=404, detail="Платёж не найден")
-    meta = payment.metadata_ if isinstance(payment.metadata_, dict) else {}
-    purpose = ""
-    if meta:
-        v = meta.get("purpose") or meta.get("description") or meta.get("tariff_name")
-        if v is not None:
-            purpose = str(v)
+    purpose = _payment_purpose(payment)
     created = payment.created_at.strftime("%d.%m.%Y %H:%M") if payment.created_at else "—"
     amount_value = float(payment.amount or 0)
     currency = str(payment.currency or "RUB").upper()
@@ -446,6 +445,9 @@ async def get_my_payment_invoice(
         else "ОТКЛОНЁН"
     )
     provider = str(payment.payment_system or "").upper() or "—"
+    if payment.payment_system == "cashback" and status_norm in {"completed", "success", "paid"}:
+        status_label = "ЗАЧИСЛЕН"
+        provider = "Бонус на баланс"
     user_label = identity.email or (f"tg · {identity.tg_id}" if identity.tg_id else identity.id)
     payment_identifier = str(payment.payment_id).strip() if payment.payment_id else ""
     title_suffix = payment_identifier if payment_identifier else f"#{payment.id}"
@@ -621,17 +623,11 @@ async def my_search(
         .all()
     )
     for p in payments_rows:
-        meta = p.metadata_ if isinstance(p.metadata_, dict) else None
-        purpose = ""
-        if meta:
-            v = meta.get("purpose") or meta.get("description") or meta.get("tariff_name")
-            if v is not None:
-                purpose = str(v)
         amount_label = f"{float(p.amount or 0):,.0f} {(p.currency or 'RUB').upper()}"
         hits.append(
             AccountSearchHit(
                 kind="payment",
-                label=purpose or amount_label,
+                label=_payment_purpose(p) or amount_label,
                 sublabel=f"{(p.payment_system or '').upper()} · {amount_label}",
                 href="/dashboard",
                 meta=str(p.id),

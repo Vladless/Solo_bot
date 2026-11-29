@@ -19,6 +19,7 @@ from api.depends import (
 from api.shared.http import resolve_default_web_payment_provider, resolve_public_base_url
 from api.v2.base_crud import generate_crud_router
 from api.v2.schemas import GiftBase, GiftResponse, GiftUpdate, GiftUsageResponse
+from api.v2.schemas.cashback import CheckoutCashbackPreview
 from api.v2.schemas.web_public import (
     GiftCreatePreviewResponse,
     GiftCreateRequest,
@@ -36,7 +37,7 @@ from database import (
     identities as idb,
 )
 from database.access.resolution import TelegramId, public_tg_id, resolve_user_optional
-from database.models import Gift, GiftUsage, Tariff, User
+from database.models import Gift, GiftUsage, Payment, Tariff, User
 from database.tariffs import get_tariff_by_id
 from logger import logger
 from services.errors import NotFoundError, ValidationError
@@ -174,6 +175,7 @@ async def create_gift_for_user(
 
     if preview:
         return GiftCreatePreviewResponse(
+            cashback=CheckoutCashbackPreview.for_checkout("gift_create", price, required_amount),
             ok=True,
             price_rub=price,
             balance_rub=balance,
@@ -254,14 +256,18 @@ async def create_gift_for_user(
         raise HTTPException(status_code=404, detail=str(e)) from None
 
     new_balance = float(await get_balance(session, billing_user_id))
+    message = f"Подарок создан — {result.tariff_name} на {result.duration_text}"
+    if result.cashback_rub:
+        message += f". Кэшбек за подарок зачислен на ваш баланс: {result.cashback_rub} ₽."
     return GiftCreateResponse(
         ok=True,
-        message=f"Подарок создан — {result.tariff_name} на {result.duration_text}",
+        message=message,
         gift_id=result.gift_id,
         site_gift_link=result.site_gift_link,
         tariff_name=result.tariff_name,
         duration_days=result.duration_days,
         price_charged=result.price_charged,
+        cashback_rub=result.cashback_rub,
         balance_rub=new_balance,
     )
 
@@ -299,7 +305,21 @@ async def get_my_gifts(
 
     gift_ids = [g.gift_id for g in gifts]
     usages_map: dict[str, list[GiftUsageEntry]] = {gid: [] for gid in gift_ids}
+    gift_rewards: dict[str, float] = {}
     if gift_ids:
+        reference = Payment.metadata_["reference"].as_string()
+        rewards = await session.execute(
+            select(reference, func.sum(Payment.amount))
+            .where(
+                Payment.user_id == billing_user_id,
+                Payment.payment_system == "cashback",
+                Payment.status == "success",
+                Payment.metadata_["operation"].as_string() == "gift_create",
+                reference.in_(gift_ids),
+            )
+            .group_by(reference)
+        )
+        gift_rewards = dict(rewards.all())
         usage_rows = await session.execute(select(GiftUsage).where(GiftUsage.gift_id.in_(gift_ids)))
         for u in usage_rows.scalars().all():
             usages_map.setdefault(u.gift_id, []).append(
@@ -317,6 +337,7 @@ async def get_my_gifts(
                 tariff_name=tariff_map.get(g.tariff_id, ""),
                 duration_days=duration_map.get(g.tariff_id, 0),
                 price_rub=int(g.selected_price_rub or 0),
+                cashback_rub=int(gift_rewards.get(g.gift_id, 0)),
                 created_at=g.created_at.isoformat() if g.created_at else None,
                 expiry_time=g.expiry_time.isoformat() if g.expiry_time else None,
                 is_used=bool(g.is_used),

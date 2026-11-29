@@ -4,6 +4,7 @@ from fastapi import HTTPException
 
 from api.shared.billing_actor import resolve_billing_user_id
 from api.shared.http import resolve_default_web_payment_provider, resolve_public_base_url
+from api.v2.schemas.cashback import CheckoutCashbackPreview
 from services.errors import ValidationError
 from services.keys import normalize_expiry_ms, renewal_key_snapshot
 from services.payments.checkout_intent import autopay_terms_for_tariff
@@ -161,6 +162,7 @@ async def user_key_renew(
             detail=RENEWAL_AVAILABLE_FROM.format(available_from=available_msk.strftime("%d.%m.%Y %H:%M")),
         )
     net_cost = quote.net_cost_rub
+    cashback_withheld = getattr(quote, "cashback_withheld_rub", 0)
     required_amount = max(0, int(round(net_cost - pricing.balance)))
     payment_required = required_amount > 0
 
@@ -180,6 +182,7 @@ async def user_key_renew(
         return AccountKeyRenewResponse(
             ok=True,
             message="Расчет обновлен",
+            cashback=CheckoutCashbackPreview.for_checkout(quote.cashback_operation, net_cost, required_amount),
             client_id=str(client_id),
             tariff_id=effective_tariff_id,
             charged_rub=0,
@@ -204,6 +207,7 @@ async def user_key_renew(
             keeps_period=quote.keeps_period,
             credit_to_balance_rub=quote.credit_rub,
             refund_to_balance_rub=quote.refund_to_balance_rub,
+            cashback_withheld_rub=cashback_withheld,
             credit_days=quote.credit_days,
             credit_value_rub=quote.credit_value_rub,
             new_device_limit=quote.selected_device_limit,
@@ -304,6 +308,7 @@ async def user_key_renew(
             keeps_period=quote.keeps_period,
             credit_to_balance_rub=quote.credit_rub,
             refund_to_balance_rub=quote.refund_to_balance_rub,
+            cashback_withheld_rub=cashback_withheld,
             credit_days=quote.credit_days,
             credit_value_rub=quote.credit_value_rub,
             new_device_limit=quote.selected_device_limit,
@@ -322,6 +327,7 @@ async def user_key_renew(
             new_expiry_time=int(quote.new_expiry_ms),
             total_gb=quote.total_gb,
             cost=float(net_cost),
+            cashback_withheld_rub=cashback_withheld,
             selected_device_limit=quote.selected_device_limit,
             selected_traffic_limit=quote.selected_traffic_limit,
             selected_price_rub=quote.new_full_price_rub,
@@ -360,6 +366,7 @@ async def user_key_renew(
         keeps_period=quote.keeps_period,
         credit_to_balance_rub=quote.credit_rub,
         refund_to_balance_rub=quote.refund_to_balance_rub,
+        cashback_withheld_rub=cashback_withheld,
         credit_days=quote.credit_days,
         credit_value_rub=quote.credit_value_rub,
         new_device_limit=quote.selected_device_limit,

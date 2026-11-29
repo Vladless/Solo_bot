@@ -6,6 +6,7 @@ from aiogram.utils.keyboard import InlineKeyboardBuilder
 
 from core.bootstrap import MODES_CONFIG
 from database import get_tariff_by_id
+from handlers.payments.cashback_display import with_cashback
 from handlers.utils import edit_or_send_message, safe_answer_callback
 from logger import logger
 from services.addons import calc_carried_addons_price_rub, is_addons_carry_enabled
@@ -355,7 +356,7 @@ async def render_user_config_screen(
 
     await edit_or_send_message(
         target_message=callback_query.message,
-        text=text,
+        text=(with_cashback(text) if is_renew_mode else with_cashback(text, "tariff_purchase", final_price)),
         reply_markup=builder.as_markup(),
     )
     await safe_answer_callback(callback_query)

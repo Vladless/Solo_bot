@@ -24,7 +24,7 @@ from api.v2.schemas.web import (
     WebPageVariantsResponse,
     WebUploadResponse,
 )
-from core.client_origin import WEB_ORIGINS
+from core.client_origin import WEB_ORIGINS, normalize_campaign
 from core.constants import PAYMENT_SYSTEMS_EXCLUDED
 from core.executor import run_io
 from database.models import (
@@ -1679,9 +1679,12 @@ async def ingest_page_views(
             visitor_id=visitor_id,
             page_slug=page_slug,
             referrer=(str(raw.get("referrer"))[:255] if raw.get("referrer") else None),
+            tracking_code=normalize_campaign(raw.get("trackingCode")),
             utm_source=(str(raw.get("utmSource"))[:64] if raw.get("utmSource") else None),
             utm_medium=(str(raw.get("utmMedium"))[:64] if raw.get("utmMedium") else None),
             utm_campaign=(str(raw.get("utmCampaign"))[:64] if raw.get("utmCampaign") else None),
+            utm_content=(str(raw.get("utmContent"))[:64] if raw.get("utmContent") else None),
+            utm_term=(str(raw.get("utmTerm"))[:64] if raw.get("utmTerm") else None),
             device=(str(raw.get("device"))[:16] if raw.get("device") else None),
             locale=(str(raw.get("locale"))[:8] if raw.get("locale") else None),
             authenticated=server_authenticated,

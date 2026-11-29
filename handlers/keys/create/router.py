@@ -13,6 +13,7 @@ from database import (
 )
 from database.access.resolution import TelegramId
 from database.tariffs import find_subgroup_by_hash, get_subgroup_description, get_tariffs
+from handlers.payments.cashback_display import cashback_rules
 from handlers.utils import edit_or_send_message
 from services.tariffs.visibility import filter_visible_tariffs
 from settings.buttons import BACK, MAIN_MENU
@@ -116,6 +117,7 @@ async def show_tariffs_in_subgroup_user(callback: CallbackQuery, state: FSMConte
                 SUBGROUP_TITLE_TEMPLATE.format(subgroup=subgroup),
                 format_subgroup_description(sub_desc),
                 format_tariff_descriptions(filtered),
+                cashback_rules(),
                 SELECT_TARIFF_HINT,
             )
             if block
@@ -191,6 +193,7 @@ async def back_to_subgroup_tariffs(callback: CallbackQuery, state: FSMContext, s
                 SUBGROUP_TITLE_TEMPLATE.format(subgroup=subgroup),
                 format_subgroup_description(sub_desc),
                 format_tariff_descriptions(filtered),
+                cashback_rules(),
                 SELECT_TARIFF_HINT,
             )
             if block

@@ -25,7 +25,15 @@ from .tariffs import Tariff, TariffSubgroupSetting
 from .ticket_deliveries import TicketDelivery
 from .tickets import Ticket, TicketMessage, TicketTelegramMessage
 from .traffic_notifications import TrafficNotificationState
-from .users import BlockedUser, ManualBan, TelegramChatStatus, TemporaryData, TrackingSource, User
+from .users import (
+    BlockedUser,
+    ManualBan,
+    TelegramChatStatus,
+    TemporaryData,
+    TrackingSource,
+    TrackingSourcePurchaseTotal,
+    User,
+)
 from .web import (
     WebBlock,
     WebCustomElementBuild,
@@ -63,6 +71,7 @@ __all__ = [
     "BlockedUser",
     "TelegramChatStatus",
     "TrackingSource",
+    "TrackingSourcePurchaseTotal",
     "Key",
     "KeyPanelCleanup",
     "KeyTrafficHistory",

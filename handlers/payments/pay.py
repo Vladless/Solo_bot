@@ -1,5 +1,6 @@
 import os
 
+from html import escape
 from typing import Any
 
 from aiogram import F, Router
@@ -16,11 +17,13 @@ from database.models import User
 from database.payments import get_balance_activity
 from database.temporary_data import clear_temporary_data
 from handlers.payments.access import balance_topup_enabled
+from handlers.payments.cashback_display import with_cashback
 from handlers.payments.currency_flow import build_currency_choice_kb
 from handlers.payments.stars.handlers import process_callback_pay_stars
 from handlers.payments.tribute.handlers import process_callback_pay_tribute
 from hooks.hook_buttons import insert_hook_buttons
 from hooks.hooks import run_hooks
+from services.formatting import cashback_history_purpose
 from services.payments.currency_rates import format_for_user
 from services.payments.providers import get_provider_menu_currency, get_providers_with_hooks
 from settings import buttons as btn
@@ -96,7 +99,7 @@ async def handle_pay(callback_query: CallbackQuery, state: FSMContext, session: 
         )
         await edit_or_send_message(
             target_message=callback_query.message,
-            text=FAST_PAY_CHOOSE_CURRENCY,
+            text=with_cashback(FAST_PAY_CHOOSE_CURRENCY),
             reply_markup=keyboard.as_markup(),
         )
         return
@@ -131,7 +134,7 @@ async def handle_pay(callback_query: CallbackQuery, state: FSMContext, session: 
 
     await edit_or_send_message(
         target_message=callback_query.message,
-        text=PAYMENT_METHODS_MSG,
+        text=with_cashback(PAYMENT_METHODS_MSG),
         reply_markup=builder.as_markup(),
     )
 
@@ -177,7 +180,7 @@ async def handle_pay_currency(callback_query: CallbackQuery, state: FSMContext, 
 
     await edit_or_send_message(
         target_message=callback_query.message,
-        text=PAYMENT_METHODS_MSG,
+        text=with_cashback(PAYMENT_METHODS_MSG),
         reply_markup=builder.as_markup(),
     )
 
@@ -205,7 +208,7 @@ async def balance_handler(callback_query: CallbackQuery, state: FSMContext, sess
         builder.row(InlineKeyboardButton(text=btn.COUPON, callback_data="activate_coupon"))
     builder.row(InlineKeyboardButton(text=btn.MAIN_MENU, callback_data="profile"))
 
-    text = BALANCE_MANAGEMENT_TEXT.format(balance=balance_text)
+    text = with_cashback(BALANCE_MANAGEMENT_TEXT.format(balance=balance_text))
     image_path = os.path.join("img", "pay.jpg")
 
     await edit_or_send_message(
@@ -251,6 +254,12 @@ async def balance_history_handler(callback_query: CallbackQuery, session: Any):
                     session, callback_query.from_user.id, amount_rub, language_code
                 )
                 history_text += BALANCE_HISTORY_GIFT_LINE.format(amount=formatted_amount, date=date) + "\n\n"
+            elif record.system == "cashback":
+                label = escape(cashback_history_purpose(record.cashback_meta))
+                formatted_amount = await format_for_user(
+                    session, callback_query.from_user.id, amount_rub, language_code
+                )
+                history_text += f"💰 +{formatted_amount} · {label}\nДата: {date}\n\n"
             elif record.kind == "spend":
                 formatted_amount = await format_for_user(
                     session, callback_query.from_user.id, abs(amount_rub), language_code
@@ -288,7 +297,7 @@ async def back_to_currency(callback_query: CallbackQuery, state: FSMContext, ses
     keyboard.row(InlineKeyboardButton(text=btn.BACK, callback_data="back_to_pay"))
     await edit_or_send_message(
         target_message=callback_query.message,
-        text=FAST_PAY_CHOOSE_CURRENCY,
+        text=with_cashback(FAST_PAY_CHOOSE_CURRENCY),
         reply_markup=keyboard.as_markup(),
     )
 

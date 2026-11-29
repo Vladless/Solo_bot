@@ -4,7 +4,7 @@ from datetime import datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 
 from pytz import timezone
-from sqlalchemy import Float, and_, cast, func, insert, literal, or_, select, union_all, update
+from sqlalchemy import Float, and_, case, cast, func, insert, literal, or_, select, union_all, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.client_origin import client_origin
@@ -18,7 +18,7 @@ from database.access.resolution import (
     user_id_from_legacy_ref,
     user_ref_cache_key,
 )
-from database.cache_purge import defer_purge
+from database.cache_purge import defer_purge, defer_purge_patterns
 from database.db import async_session_maker
 from database.models import Gift, Payment, PaymentOperationReceipt, SubscriptionEvent, TemporaryData, User
 from database.temporary_data import get_temporary_data
@@ -443,7 +443,9 @@ async def add_payment(
     )
     result = await session.execute(stmt)
     internal_id = result.scalar_one()
-    await cache_delete_pattern(cache_key("my_payments", u.id, "*"))
+    history_pattern = cache_key("my_payments", u.id, "*")
+    defer_purge_patterns(session, history_pattern)
+    await cache_delete_pattern(history_pattern)
     logger.info(
         f"Добавлен платёж id={internal_id}: user_id={u.id}, amount={amount}, system={payment_system}, status={status}"
     )
@@ -476,6 +478,7 @@ def _balance_activity_union(uid: int | None, tg_id: int | None, success_only: bo
         Payment.payment_system.label("system"),
         Payment.status.label("status"),
         Payment.payment_id.label("ref"),
+        case((Payment.payment_system == "cashback", Payment.metadata_)).label("cashback_meta"),
     ).where(or_(*payment_refs) if payment_refs else literal(False))
     if success_only:
         p = p.where(Payment.status == "success")
@@ -492,6 +495,7 @@ def _balance_activity_union(uid: int | None, tg_id: int | None, success_only: bo
         literal("gift").label("system"),
         literal("success").label("status"),
         Gift.gift_id.label("ref"),
+        literal(None).label("cashback_meta"),
     ).where(or_(*gift_refs) if gift_refs else literal(False))
 
     spend_refs = []
@@ -507,6 +511,7 @@ def _balance_activity_union(uid: int | None, tg_id: int | None, success_only: bo
             SubscriptionEvent.event_type.label("system"),
             literal("success").label("status"),
             SubscriptionEvent.client_id.label("ref"),
+            literal(None).label("cashback_meta"),
         )
         .where(or_(*spend_refs) if spend_refs else literal(False))
         .where(SubscriptionEvent.event_type.in_(("created", "renewed", "addons")))
@@ -608,6 +613,25 @@ async def get_payment_from_db_by_payment_id(session: AsyncSession, pid: str) -> 
         "metadata": payment.metadata_,
         "original_amount": payment.original_amount,
     }
+
+
+async def gift_cashback_for_invoice(session: AsyncSession, owner_id: int, invoice_id: str) -> dict | None:
+    """Возвращает начисление отправителю по конкретному оплаченному счёту."""
+    gift_id = Payment.metadata_["reference"].as_string()
+    row = (
+        await session.execute(
+            select(Gift.gift_id, Payment.amount)
+            .join(Gift, and_(Gift.gift_id == gift_id, Gift.sender_user_id == Payment.user_id))
+            .where(
+                Payment.user_id == owner_id,
+                Payment.payment_system == "cashback",
+                Payment.status == "success",
+                Payment.metadata_["operation"].as_string() == "gift_create",
+                Payment.metadata_["invoice_id"].as_string() == invoice_id,
+            )
+        )
+    ).one_or_none()
+    return {"gift_id": row.gift_id, "amount_rub": int(row.amount)} if row else None
 
 
 async def get_payment_by_payment_id(session: AsyncSession, pid: str) -> dict | None:

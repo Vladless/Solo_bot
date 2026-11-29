@@ -45,6 +45,7 @@ from logger import logger
 from middlewares.session import operation_session
 from services.errors import InsufficientFundsError, ServiceError
 from services.operations import create_key_on_cluster, delete_key_from_cluster
+from services.payments import record_paid_purchase
 from services.tariffs.tariff_display import (
     build_key_created_message,
     get_effective_limits_for_key,
@@ -362,6 +363,11 @@ async def key_cluster_mode(
             if not key_record:
                 raise ValueError(f"Ключ не найден после создания: {email}")
             created_client_id = key_record.get("client_id") or client_id
+
+            if price_to_charge and not skip_balance_charge:
+                await record_paid_purchase(
+                    operation, billing_user_id, int(price_to_charge), "tariff_purchase", created_client_id
+                )
 
             final_link = key_record.get("link", "")
 

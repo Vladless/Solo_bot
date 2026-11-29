@@ -9,6 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from api.depends import get_session, verify_identity_token
 from api.shared.http import resolve_default_web_payment_provider, resolve_public_base_url
+from api.v2.schemas.cashback import CheckoutCashbackPreview
 from api.v2.schemas.payment_links import (
     PaymentAmountQuote,
     PaymentLinkCreateRequest,
@@ -23,6 +24,7 @@ from database import (
     identities as idb,
 )
 from database.access.resolution import TelegramId, resolve_user_optional
+from database.payments import gift_cashback_for_invoice
 from database.tariffs import get_tariff_by_id
 from database.temporary_data import create_temporary_data
 from logger import logger
@@ -73,7 +75,11 @@ async def quote_link(body: PaymentLinkCreateRequest, identity=Depends(verify_ide
     if provider in YOOKASSA_PROVIDERS and not PAYMENTS_CONFIG.get(enabled_id):
         raise HTTPException(status_code=400, detail=texts.YOOKASSA_PROVIDER_DISABLED)
     try:
-        return quote_payment_amount(provider, body.amount, body.currency)
+        quote = quote_payment_amount(provider, body.amount, body.currency)
+        if body.currency.upper() == "RUB":
+            amount = float(quote["net_amount"])
+            return {**quote, "cashback": CheckoutCashbackPreview.for_checkout("balance_topup", amount, amount)}
+        return quote
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -361,6 +367,7 @@ async def get_link_status(
     payment_id: str,
     session: AsyncSession = Depends(get_session),
     identity=Depends(verify_identity_token),
+    gift_receipt: bool = False,
 ):
     billing_user_ref = await idb.ensure_billing_user_for_identity(session, identity)
     payment = await get_payment_from_db_by_payment_id(session, payment_id)
@@ -402,10 +409,16 @@ async def get_link_status(
             status = str((current or {}).get("status") or "").lower() or status
         except Exception as e:
             logger.warning(f"[Site:Pay] Не удалось сверить платёж {payment_id} с кассой: {e}")
+    receipt = (
+        await gift_cashback_for_invoice(session, int(owner_ref), payment_id)
+        if gift_receipt and status == "success"
+        else None
+    )
     return PaymentLinkStatusResponse(
         success=True,
         payment_id=payment_id,
         status=status,
         completed=status in {"success", "failed", "cancelled", "refunded", "chargebacked"},
         paid=status == "success",
+        gift_cashback=receipt,
     )

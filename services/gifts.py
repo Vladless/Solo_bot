@@ -30,6 +30,7 @@ from database.tariffs import get_tariff_by_id
 from database.web_notifications import notify_web
 from logger import logger
 from services.formatting import format_days, format_months, get_gift_link, get_plural_form, get_site_gift_link
+from services.payments import record_paid_purchase
 
 from .errors import InsufficientFundsError, NotFoundError, ValidationError
 
@@ -56,6 +57,7 @@ class GiftCreateResult:
     duration_text: str
     expiry_time: datetime
     price_charged: int
+    cashback_rub: int = 0
 
 
 def normalize_gift_code(raw: str) -> str:
@@ -402,6 +404,8 @@ async def create_gift(
         selected_price_rub=price_to_charge,
     )
 
+    cashback_rub = await record_paid_purchase(session, sender_user_ref, price_to_charge, "gift_create", gift_id)
+
     return GiftCreateResult(
         gift_id=gift_id,
         gift_link=gift_link,
@@ -411,4 +415,5 @@ async def create_gift(
         duration_text=_format_duration(duration_days),
         expiry_time=expiry_time,
         price_charged=price_to_charge,
+        cashback_rub=cashback_rub,
     )

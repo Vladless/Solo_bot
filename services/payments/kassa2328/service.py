@@ -31,7 +31,12 @@ from database.payments import invalidate_payment_cache
 from database.temporary_data import get_temporary_data
 from logger import logger
 from services.errors import ServiceError
-from services.payments.checkout_intent import apply_checkout_intent, freeze_checkout_intent, prepare_checkout_completion
+from services.payments.checkout_intent import (
+    apply_checkout_intent,
+    checkout_key_snapshot,
+    freeze_checkout_intent,
+    prepare_checkout_completion,
+)
 from services.payments.currency_rates import get_rub_rate
 from services.payments.kassa2328.api import (
     PaymentError,
@@ -78,24 +83,6 @@ def _metadata(metadata: dict | None) -> dict:
     result["provider"] = PAYMENT_SYSTEM
     result["origin"] = client_origin()
     return result
-
-
-def _key_snapshot(key) -> dict:
-    """Фиксирует параметры подписки, от которых зависела цена."""
-    fields = (
-        "client_id",
-        "email",
-        "server_id",
-        "expiry_time",
-        "tariff_id",
-        "selected_device_limit",
-        "selected_traffic_limit",
-        "selected_price_rub",
-        "current_device_limit",
-        "current_traffic_limit",
-        "is_frozen",
-    )
-    return {field: getattr(key, field, None) for field in fields}
 
 
 async def create_invoice(
@@ -170,7 +157,7 @@ async def create_invoice(
             session, owner, checkout_meta, float(value), trusted_legacy=trusted_legacy
         )
         if key is not None:
-            checkout["key_snapshot"] = _key_snapshot(key)
+            checkout["key_snapshot"] = checkout_key_snapshot(key)
         if temporary:
             checkout["temporary_checkout"] = copy.deepcopy(temporary)
         payload = {

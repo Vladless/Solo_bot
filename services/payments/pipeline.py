@@ -7,6 +7,7 @@ from math import isfinite
 from typing import TYPE_CHECKING
 
 from core.client_origin import normalize_origin, set_client_origin
+from core.settings.money_config import payment_cashback_policy
 from database import (
     add_payment,
     async_session_maker,
@@ -88,6 +89,7 @@ def _resolve_client(parsed: ParsedPayment, *, user_id: int | None = None, fallba
     return parsed.tg_id
 
 
+@payment_cashback_policy()
 async def process_success_payment(
     provider: str,
     parsed: ParsedPayment,
@@ -105,6 +107,7 @@ async def process_success_payment(
         if not isfinite(credit_amount) or credit_amount <= 0:
             raise ValueError("Paid payment amount must be finite and positive")
         async with async_session_maker() as session:
+            session.info["cashback_invoice_id"] = parsed.payment_id
             row = await lock_payment_for_processing(session, parsed.payment_id)
             if row is not None:
                 require_payment_provider(row, provider)

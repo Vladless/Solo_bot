@@ -26,7 +26,9 @@ from logger import logger
 from middlewares.session import operation_session
 from services.addons import resolve_carried_addons
 from services.errors import ServiceError
+from services.keys import normalize_expiry_ms
 from services.operations import renew_key_in_cluster
+from services.payments import record_paid_purchase
 from services.renewal_access import resolve_key_renewal_scope
 from services.tariffs.tariff_display import GB, get_effective_limits_for_key, resolve_price_to_charge
 
@@ -119,7 +121,7 @@ async def try_auto_renew(ctx: NotificationContext, key) -> RenewalResult:
         return RenewalResult(RenewalStatus.FORBIDDEN_TARIFF)
 
     client_id = key.client_id
-    current_expiry = key.expiry_time
+    current_expiry = normalize_expiry_ms(key.expiry_time)
     original_config = {
         "current_device_limit": key.current_device_limit,
         "current_traffic_limit": key.current_traffic_limit,
@@ -195,7 +197,7 @@ async def try_auto_renew(ctx: NotificationContext, key) -> RenewalResult:
             user_id=owner_ref,
             client_id=client_id,
             renewal_cost=renewal_cost,
-            old_expiry=current_expiry,
+            old_expiry=original_state[0],
             old_tariff_id=tariff_id,
             expected_expiry=new_expiry_time,
             original_config=original_config,
@@ -220,6 +222,16 @@ async def try_auto_renew(ctx: NotificationContext, key) -> RenewalResult:
         ctx.session, client_id, new_expiry_time, price_rub=float(renewal_cost), user_id=current_owner
     )
 
+    await record_paid_purchase(
+        ctx.session,
+        current_owner,
+        renewal_cost,
+        "key_renewal",
+        client_id,
+        previous_expiry_ms=current_expiry,
+        new_expiry_ms=new_expiry_time,
+        previous_basis=getattr(key, "cashback_basis", None),
+    )
     return RenewalResult(RenewalStatus.SUCCESS, current_tariff, new_expiry_time)
 
 

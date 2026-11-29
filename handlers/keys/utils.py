@@ -135,6 +135,9 @@ async def add_tariff_button_generic(
     callback_prefix: str,
 ):
     """Добавляет кнопку тарифа с учётом конфигуратора."""
+    from core.settings.buttons_config import BUTTONS_CONFIG
+    from handlers.payments.cashback_display import cashback_amount_label
+
     is_configurable = bool(tariff.get("configurable"))
     if is_configurable:
         button_text = tariff["name"]
@@ -142,6 +145,8 @@ async def add_tariff_button_generic(
         price_rub = float(tariff.get("price_rub") or 0)
         price_text = await format_for_user(session, tg_id, price_rub, language_code)
         button_text = f"{tariff['name']} — {price_text}"
+        if callback_prefix == "select_tariff_plan" and not BUTTONS_CONFIG.get("COUPON_BUTTON_ENABLE", True):
+            button_text = cashback_amount_label(button_text, "tariff_purchase", price_rub)
 
     builder.row(
         InlineKeyboardButton(

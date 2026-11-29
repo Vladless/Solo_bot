@@ -30,6 +30,8 @@ from database.keys import (
 from database.servers import cluster_name_exists, get_cluster_name_for_server_name
 from database.users import get_locked_balance, get_trial
 from logger import logger
+from services.payments import record_paid_purchase
+from services.payments.cashback_basis import refund_cashback
 from services.renewal_access import resolve_key_renewal_scope, resolve_key_renewal_tariff
 from settings.texts import RENEWAL_CURRENT_TARIFF_UNAVAILABLE, RENEWAL_FROZEN_UNAVAILABLE
 
@@ -62,6 +64,7 @@ class RenewalPricing:
     last_tariff_change_at: datetime | None = None
     current_tariff: dict[str, Any] | None = None
     current_key_snapshot: dict[str, Any] | None = None
+    cashback_basis: list | None = None
 
 
 @dataclass
@@ -80,12 +83,14 @@ class RenewalQuote:
     new_expiry_ms: int
     coupon_id: int | None = None
     applied_coupon_code: str | None = None
+    cashback_withheld_rub: int = 0
     credit_days: int = 0
     credit_value_rub: int = 0
     keeps_period: bool = False
     carried_addons_rub: int = 0
     carried_device_limit: int | None = None
     carried_traffic_limit: int | None = None
+    cashback_operation: str = "key_renewal"
 
 
 @dataclass
@@ -311,6 +316,7 @@ async def calculate_renewal_pricing(
         last_tariff_change_at=getattr(current_key, "last_tariff_change_at", None),
         current_tariff=current_tariff,
         current_key_snapshot=renewal_key_snapshot(current_key),
+        cashback_basis=getattr(current_key, "cashback_basis", None),
     )
 
 
@@ -607,6 +613,9 @@ async def compute_renewal_quote(
             carried_traffic_limit=pricing.carried_traffic_limit,
         )
 
+    cashback_operation = renewal_cashback_operation(
+        True, (old_tariff or {}).get("group_code"), current_expiry_ms, now_ms
+    )
     credit = int(
         round(
             await compute_remaining_credit(
@@ -634,8 +643,11 @@ async def compute_renewal_quote(
         remaining_days = remaining_ms / _DAY_MS
         cost_for_remaining = int(round(full_price * remaining_days / duration_days))
         net_cost = cost_for_remaining - credit
+        withheld = refund_cashback(getattr(pricing, "cashback_basis", None), remaining_ms, credit, -net_cost)
+        net_cost += withheld
         return RenewalQuote(
             is_switch=True,
+            cashback_operation=cashback_operation,
             duration_days=duration_days,
             selected_device_limit=eff_dev,
             selected_traffic_limit=eff_trf,
@@ -649,6 +661,7 @@ async def compute_renewal_quote(
             applied_coupon_code=pricing.applied_coupon_code,
             credit_value_rub=credit,
             keeps_period=True,
+            cashback_withheld_rub=withheld,
         )
 
     credit_as_days = bool(MODES_CONFIG.get("RENEWAL_CREDIT_AS_DAYS", False))
@@ -657,6 +670,7 @@ async def compute_renewal_quote(
         if extra_days > 0:
             return RenewalQuote(
                 is_switch=True,
+                cashback_operation=cashback_operation,
                 duration_days=duration_days,
                 selected_device_limit=eff_dev,
                 selected_traffic_limit=eff_trf,
@@ -673,9 +687,12 @@ async def compute_renewal_quote(
             )
 
     net_cost = full_price - credit
+    withheld = refund_cashback(getattr(pricing, "cashback_basis", None), remaining_ms, credit, -net_cost)
+    net_cost += withheld
 
     return RenewalQuote(
         is_switch=True,
+        cashback_operation=cashback_operation,
         duration_days=duration_days,
         selected_device_limit=eff_dev,
         selected_traffic_limit=eff_trf,
@@ -683,12 +700,22 @@ async def compute_renewal_quote(
         new_full_price_rub=full_price,
         credit_rub=credit,
         net_cost_rub=net_cost,
+        cashback_withheld_rub=withheld,
         refund_to_balance_rub=max(0, -net_cost),
         new_expiry_ms=new_expiry,
         coupon_id=pricing.coupon_id,
         applied_coupon_code=pricing.applied_coupon_code,
         credit_value_rub=credit,
     )
+
+
+def renewal_cashback_operation(is_switch: bool, current_group: str | None, current_expiry_ms: int, now_ms: int) -> str:
+    """Определяет вид покупки при продлении или смене тарифа."""
+    if is_switch and current_group == "trial":
+        return "tariff_purchase"
+    if is_switch and current_expiry_ms > now_ms:
+        return "tariff_switch"
+    return "key_renewal"
 
 
 def renewal_key_snapshot(key) -> dict:
@@ -709,6 +736,11 @@ def renewal_key_snapshot(key) -> dict:
     snapshot["is_frozen"] = bool(
         key.get("is_frozen", False) if isinstance(key, dict) else getattr(key, "is_frozen", False)
     )
+    revision = (
+        key.get("cashback_basis_revision") if isinstance(key, dict) else getattr(key, "cashback_basis_revision", None)
+    )
+    if isinstance(revision, str):
+        snapshot["cashback_basis_revision"] = revision
     return snapshot
 
 
@@ -731,6 +763,7 @@ async def execute_renewal(
     carry_addons: bool = True,
     renewal_duration_days: int | None = None,
     coupon_paid_quote: bool = False,
+    cashback_withheld_rub: int = 0,
 ) -> RenewalResult:
     """Продлевает ключ на кластере и обновляет базу."""
     owner_ref = billing_user_id if isinstance(billing_user_id, TelegramId) else UserId(billing_user_id)
@@ -938,6 +971,24 @@ async def execute_renewal(
             elif has_device or has_traffic:
                 await reset_key_current_limits_to_selected(session, effective_client_id, user_id=billing_user_id)
 
+        operation = renewal_cashback_operation(
+            is_switch,
+            (current_tariff or {}).get("group_code"),
+            current_expiry_ms,
+            int(datetime.now(UTC).timestamp() * 1000),
+        )
+        await record_paid_purchase(
+            session,
+            billing_user_id,
+            cost,
+            operation,
+            effective_client_id,
+            previous_expiry_ms=current_expiry_ms,
+            new_expiry_ms=new_expiry_time,
+            previous_basis=getattr(current_key, "cashback_basis", None),
+            switched=is_switch or not carry_addons or new_expiry_time < current_expiry_ms,
+            cashback_withheld_rub=cashback_withheld_rub,
+        )
         new_balance = float(await get_balance(session, billing_user_id))
 
         await _notify_web_renewal(session, billing_user_id, key_email, effective_client_id, new_expiry_time)
@@ -1096,6 +1147,7 @@ async def create_vpn_key_headless(
         debited = await update_balance(session, tg_id, -int(price_to_charge))
         if debited is None:
             raise InsufficientFundsError("Недостаточно средств на балансе")
+        await record_paid_purchase(session, tg_id, int(price_to_charge), "tariff_purchase", client_id)
     elif skip_balance_charge:
         logger.info(f"[Key Creation] Пропуск списания (skip_balance_charge) user={tg_id}")
     else:

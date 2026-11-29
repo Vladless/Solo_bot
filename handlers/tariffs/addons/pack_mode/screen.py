@@ -9,6 +9,7 @@ from core.settings.tariffs_config import TARIFFS_CONFIG
 from database import (
     get_tariff_by_id,
 )
+from handlers.payments.cashback_display import with_cashback
 from handlers.utils import edit_or_send_message
 from hooks.hook_buttons import insert_hook_buttons
 from hooks.processors import process_addons_menu
@@ -305,7 +306,7 @@ async def render_addons_screen(callback: CallbackQuery, state: FSMContext, sessi
 
     await edit_or_send_message(
         target_message=callback.message,
-        text=text,
+        text=with_cashback(text, "key_addons", extra_price),
         reply_markup=builder.as_markup(),
     )
     await callback.answer()

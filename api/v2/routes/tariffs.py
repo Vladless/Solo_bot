@@ -15,6 +15,7 @@ from api.depends import get_session, validate_redirect_url, verify_identity_admi
 from api.shared.http import resolve_default_web_payment_provider, resolve_public_base_url
 from api.v2.base_crud import generate_crud_router
 from api.v2.schemas import TariffBase, TariffResponse, TariffUpdate
+from api.v2.schemas.cashback import CheckoutCashbackPreview
 from api.v2.schemas.tariffs import TariffGroup, TariffPublic
 from api.v2.schemas.web_public import (
     TariffConfigPriceResponse,
@@ -285,6 +286,7 @@ async def purchase_tariff_with_balance(
             tariff, body.selected_device_limit, body.selected_traffic_gb, provider_id="PAYHOT_AUTOPAY"
         )
         return TariffPurchaseResponse(
+            cashback=CheckoutCashbackPreview.for_checkout("tariff_purchase", final_price, required_amount),
             ok=True,
             message="Расчет обновлен",
             key_email=None,

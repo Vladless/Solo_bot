@@ -21,6 +21,7 @@ from database.payments import resolve_payment_creation_owner
 from database.temporary_data import get_temporary_data
 from handlers.keys.view.payload import build_key_view_message
 from handlers.notifications.webapp_only import webapp_only_markup
+from handlers.payments.cashback_display import gift_cashback_receipt
 from handlers.payments.completion import notify_completed_addons, notify_completed_checkout
 from handlers.payments.constants import ALLOWED_TEMP_PAYMENT_STATES
 from handlers.payments.keyboards import (
@@ -391,7 +392,7 @@ async def notify_checkout_completed(session: AsyncSession, owner: int, intent: d
         keyboard.row(InlineKeyboardButton(text=buttons.MAIN_MENU, callback_data="profile"))
         await bot.send_message(
             chat_id=chat_id,
-            text=text,
+            text=gift_cashback_receipt(text, gift.get("cashback_rub")),
             reply_markup=webapp_only_markup() or keyboard.as_markup(),
         )
         return
