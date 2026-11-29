@@ -280,6 +280,9 @@ async def freeze_checkout_intent(
     data["selected_traffic_limit_gb"] = data.get(
         "selected_traffic_gb", data.get("selected_traffic_limit_gb", data.get("selected_traffic_limit"))
     )
+    if flow == "key_addons" and data.get("include_traffic") is False:
+        data["selected_traffic_limit_gb"] = None
+        data["selected_traffic_gb"] = None
     tariff_id = _optional_int(data.get("tariff_id"))
     tariff = await get_tariff_by_id(session, tariff_id) if tariff_id else None
     if not tariff:
@@ -526,7 +529,7 @@ async def _freeze_addons(session, data, key, tariff, devices, traffic, now_ms):
         total_price=int(total),
         pack_mode=pack_mode,
         has_device_choice=has_device,
-        has_traffic_choice=has_traffic,
+        has_traffic_choice=has_traffic and data.get("include_traffic") is not False,
     )
 
 
@@ -632,7 +635,9 @@ async def _apply_addons(session, user_id, data):
         bool(data.get("has_traffic_choice")) and _optional_int(data.get("selected_traffic_limit_gb")) is not None
     )
     traffic_limit_gb = int(data["target_traffic_limit"])
-    if not traffic_changed and traffic_limit_gb == 0:
+    if data.get("include_traffic") is False:
+        traffic_limit_gb = int(resolve_key_traffic_limit_gb(checkout_key_snapshot(key), tariff) or 0)
+    elif not traffic_changed and traffic_limit_gb == 0:
         preserved_traffic = data.get("current_traffic_gb")
         if preserved_traffic is None:
             preserved_traffic = resolve_key_traffic_limit_gb(checkout_key_snapshot(key), tariff)
@@ -666,7 +671,7 @@ async def _apply_addons(session, user_id, data):
         else _optional_int(data.get("selected_traffic_limit_gb")),
         total_price=int(data["total_price"]),
         has_device_choice=bool(data["has_device_choice"]),
-        has_traffic_choice=bool(data["has_traffic_choice"]),
+        has_traffic_choice=bool(data["has_traffic_choice"]) and data.get("include_traffic") is not False,
         config_mode="pack" if data.get("pack_mode") else "addon",
     )
     return key.client_id

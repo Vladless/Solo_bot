@@ -116,9 +116,11 @@ async def user_key_addons_preview(
         selected_traffic = selected_traffic_gb if selected_traffic_gb is not None else None
     else:
         include_device_effective = has_device_option
-        include_traffic_effective = has_traffic_option
+        include_traffic_effective = has_traffic_option and include_traffic is not False
         selected_device = selected_device_limit if selected_device_limit is not None else current_device_limit
-        selected_traffic = selected_traffic_gb if selected_traffic_gb is not None else current_traffic_gb
+        selected_traffic = (
+            selected_traffic_gb if include_traffic_effective and selected_traffic_gb is not None else current_traffic_gb
+        )
     if (
         has_device_option
         and include_device_effective
@@ -178,9 +180,7 @@ async def user_key_addons_preview(
                 selected_device_limit=int(selected_device)
                 if has_device_option and include_device_effective and selected_device is not None
                 else None,
-                selected_traffic_gb=int(selected_traffic)
-                if has_traffic_option and include_traffic_effective and selected_traffic is not None
-                else None,
+                selected_traffic_gb=selected_traffic if has_traffic_option or include_traffic is False else None,
             )
         )
         extra_price_rub = int(max(0, total_price_rub - base_price_for_current))
@@ -328,9 +328,13 @@ async def user_key_apply_addons(
         selected_traffic = body.selected_traffic_gb if body.selected_traffic_gb is not None else None
     else:
         include_device_effective = has_device_option
-        include_traffic_effective = has_traffic_option
+        include_traffic_effective = has_traffic_option and body.include_traffic is not False
         selected_device = body.selected_device_limit if body.selected_device_limit is not None else current_device_limit
-        selected_traffic = body.selected_traffic_gb if body.selected_traffic_gb is not None else current_traffic_gb
+        selected_traffic = (
+            body.selected_traffic_gb
+            if include_traffic_effective and body.selected_traffic_gb is not None
+            else current_traffic_gb
+        )
     if (
         has_device_option
         and include_device_effective
@@ -391,9 +395,7 @@ async def user_key_apply_addons(
                 selected_device_limit=int(selected_device)
                 if has_device_option and selected_device is not None
                 else None,
-                selected_traffic_gb=int(selected_traffic)
-                if has_traffic_option and selected_traffic is not None
-                else None,
+                selected_traffic_gb=selected_traffic if has_traffic_option or body.include_traffic is False else None,
             )
         )
         extra_price_rub = int(max(0, selected_total_price - base_price_for_current))
@@ -475,6 +477,7 @@ async def user_key_apply_addons(
                 else None,
                 "current_device_limit": int(current_device_limit) if current_device_limit is not None else None,
                 "current_traffic_gb": int(current_traffic_gb) if current_traffic_gb is not None else None,
+                "include_traffic": body.include_traffic,
                 "original_price": int(base_price_for_current),
                 "base_price_rub": int(max(0, extra_price_rub)),
                 "discount_rub": int(discount_rub),
@@ -498,6 +501,7 @@ async def user_key_apply_addons(
                 else None,
                 "current_device_limit": int(current_device_limit) if current_device_limit is not None else None,
                 "current_traffic_gb": int(current_traffic_gb) if current_traffic_gb is not None else None,
+                "include_traffic": body.include_traffic,
                 "original_price": int(base_price_for_current),
                 "base_price_rub": int(max(0, extra_price_rub)),
                 "discount_rub": int(discount_rub),

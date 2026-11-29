@@ -92,7 +92,7 @@ def get_git_commit_number() -> str:
 
 
 def get_version(include_git_info: bool = True) -> str:
-    base = "v6.0.2-2811262352"
+    base = "v6.0.3-2911262333"
     if not include_git_info:
         return base
     return f"{base} {get_git_commit_number()}"

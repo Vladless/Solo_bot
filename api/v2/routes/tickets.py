@@ -2,6 +2,7 @@ import asyncio
 import uuid as uuid_mod
 
 from datetime import UTC, datetime
+from io import BytesIO
 from pathlib import Path as FsPath
 
 from fastapi import APIRouter, Depends, File, HTTPException, Path, Query, Request, UploadFile
@@ -275,8 +276,21 @@ def _ticket_dict(t: Ticket) -> dict:
     }
 
 
-_UPLOAD_IMAGE_EXT = {".jpg", ".jpeg", ".png", ".webp", ".gif"}
-_UPLOAD_IMAGE_TYPES = {"image/jpeg", "image/png", "image/webp", "image/gif"}
+_UPLOAD_IMAGE_FORMATS = {"JPEG": ".jpg", "PNG": ".png", "WEBP": ".webp", "GIF": ".gif"}
+_UPLOAD_IMAGE_TYPES = {f"image/{image_format.lower()}": ext for image_format, ext in _UPLOAD_IMAGE_FORMATS.items()}
+
+
+def _ticket_image_extension(data: bytes) -> str | None:
+    """Определяет формат загруженного изображения по содержимому."""
+    from PIL import Image
+
+    try:
+        with Image.open(BytesIO(data), formats=tuple(_UPLOAD_IMAGE_FORMATS)) as image:
+            extension = _UPLOAD_IMAGE_FORMATS.get(image.format)
+            image.verify()
+            return extension
+    except (OSError, ValueError, SyntaxError, Image.DecompressionBombError):
+        return None
 
 
 @router.post("/tickets/upload")
@@ -290,20 +304,22 @@ async def upload_ticket_attachment(
     from utils.web_media import MAX_UPLOAD_BYTES, WEB_UPLOAD_DIR
 
     await enforce_rate_limit(request, session, bucket="ticket_upload", max_per_window=20, window_sec=60)
-    if not file.filename or "." not in file.filename:
-        raise HTTPException(status_code=400, detail="Файл должен иметь расширение")
-    ext = FsPath(file.filename).suffix.lower()
-    if ext not in _UPLOAD_IMAGE_EXT:
-        raise HTTPException(
-            status_code=400, detail=f"Разрешены только картинки: {', '.join(sorted(_UPLOAD_IMAGE_EXT))}"
-        )
-    if file.content_type and file.content_type.lower() not in _UPLOAD_IMAGE_TYPES:
+    suffix = FsPath(file.filename or "").suffix.lower()
+    if suffix == ".jpeg":
+        suffix = ".jpg"
+    if suffix and suffix not in _UPLOAD_IMAGE_FORMATS.values():
+        raise HTTPException(status_code=400, detail="Разрешены только JPG, PNG, WebP и GIF")
+    content_type = (file.content_type or "").lower()
+    if content_type not in {"", "application/octet-stream"} and content_type not in _UPLOAD_IMAGE_TYPES:
         raise HTTPException(status_code=400, detail="Файл не похож на картинку")
-    data = await file.read()
+    data = await file.read(MAX_UPLOAD_BYTES + 1)
     if not data:
         raise HTTPException(status_code=400, detail="Пустой файл")
     if len(data) > MAX_UPLOAD_BYTES:
         raise HTTPException(status_code=400, detail=f"Размер не более {MAX_UPLOAD_BYTES // (1024 * 1024)} МБ")
+    ext = await run_io(_ticket_image_extension, data)
+    if not ext or (suffix and ext != suffix) or _UPLOAD_IMAGE_TYPES.get(content_type, ext) != ext:
+        raise HTTPException(status_code=400, detail="Файл не похож на картинку")
     if ext != ".gif":
         try:
             from core.executor import run_cpu

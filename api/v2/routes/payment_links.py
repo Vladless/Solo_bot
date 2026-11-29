@@ -212,6 +212,8 @@ async def _store_payment_intent(
         selected_traffic_gb = metadata.get("selected_traffic_limit_gb")
         if selected_traffic_gb not in (None, ""):
             payload["selected_traffic_gb"] = int(selected_traffic_gb)
+        if metadata.get("include_traffic") is False:
+            payload["include_traffic"] = False
         current_device_limit = metadata.get("current_device_limit")
         if current_device_limit not in (None, ""):
             payload["current_device_limit"] = int(current_device_limit)
