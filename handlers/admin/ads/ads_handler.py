@@ -19,8 +19,9 @@ from core.settings.web_config import get_site_url, is_web_enabled
 from database import create_tracking_source, get_tracking_source_stats
 from database.cache_purge import defer_purge
 from database.models import TrackingSource, User
+from database.tracking_journeys import get_source_journeys
 from filters.admin import HasPermission, IsAdminFilter
-from filters.permissions import PERM_ADS
+from filters.permissions import PERM_ADS, PERM_USERS
 from logger import logger
 from settings.config import USERNAME_BOT
 
@@ -28,6 +29,8 @@ from ..panel.headers import card, menu_text, quote, section, wrap_text
 from ..panel.keyboard import AdminPanelCallback
 from .keyboard import (
     AdminAdsCallback,
+    AdsClientsPage,
+    build_ads_clients_kb,
     build_ads_delete_confirm_kb,
     build_ads_kb,
     build_ads_list_kb,
@@ -123,7 +126,7 @@ async def handle_ads_code_input(message: Message, state: FSMContext, session: As
         msg = format_ads_stats(stats, USERNAME_BOT)
         await message.answer(
             text=menu_text("Аналитика рекламы", msg),
-            reply_markup=build_ads_stats_kb(code_with_prefix),
+            reply_markup=build_ads_stats_kb(code_with_prefix, show_clients=await HasPermission(PERM_USERS)(message)),
         )
 
     except Exception as e:
@@ -178,7 +181,8 @@ async def save_parameters(message: Message, state: FSMContext, session: AsyncSes
         await message.answer("Рекламная ссылка удалена.", reply_markup=build_ads_kb())
         return
     await message.answer(
-        menu_text("Аналитика рекламы", format_ads_stats(stats, USERNAME_BOT)), reply_markup=build_ads_stats_kb(code)
+        menu_text("Аналитика рекламы", format_ads_stats(stats, USERNAME_BOT)),
+        reply_markup=build_ads_stats_kb(code, show_clients=await HasPermission(PERM_USERS)(message)),
     )
 
 
@@ -220,11 +224,44 @@ async def handle_ads_view(
         msg = format_ads_stats(stats, USERNAME_BOT)
         await callback_query.message.edit_text(
             text=menu_text("Аналитика рекламы", msg),
-            reply_markup=build_ads_stats_kb(code),
+            reply_markup=build_ads_stats_kb(code, show_clients=await HasPermission(PERM_USERS)(callback_query)),
         )
     except Exception as e:
         logger.error(f"Ошибка при просмотре статистики: {e}", exc_info=True)
         await callback_query.message.edit_text(menu_text("Аналитика рекламы", "❌ Ошибка при получении статистики."))
+
+
+@router.callback_query(AdsClientsPage.filter(), HasPermission(PERM_USERS))
+async def handle_ads_clients(callback_query: CallbackQuery, callback_data: AdsClientsPage, session: AsyncSession):
+    """Показывает клиентов источника и подтверждённые события после назначения."""
+    page = max(0, min(callback_data.page, 2**31 - 1))
+    result = await get_source_journeys(session, callback_data.code, limit=5, offset=page * 5)
+    if result is None:
+        await callback_query.answer("Источник не найден.", show_alert=True)
+        return
+    blocks = []
+    moscow = pytz.timezone("Europe/Moscow")
+    for client in result["items"]:
+        name = client["first_name"] or client["username"] or "Клиент"
+        trial = client["trial_at"]
+        action = client["last_action"]
+        last_action = ""
+        if action:
+            destination = f" · {escape(action['destination'])}" if action["destination"] else ""
+            last_action = f"Последнее действие: {escape(action['label'][:90])}{destination}"
+        blocks.append(
+            section(
+                f"{escape(name[:48])} · #{client['user_id']}",
+                f"Триал выдан {trial.astimezone(moscow):%d.%m.%y}" if trial else "Выдача триала не зафиксирована",
+                f"Оплаты: {client['payment_count']} · {client['paid_amount']:.2f} ₽",
+                last_action,
+            )
+        )
+    await callback_query.message.edit_text(
+        menu_text("Клиенты и аудит", escape(callback_data.code), *(blocks or ["На этой странице пока нет клиентов."])),
+        reply_markup=build_ads_clients_kb(callback_data.code, page, result["items"], result["has_more"]),
+    )
+    await callback_query.answer()
 
 
 @router.callback_query(AdminAdsCallback.filter(F.action == "delete_confirm"), IsAdminFilter())
@@ -294,7 +331,7 @@ def format_ads_stats(stats: dict, username_bot: str) -> str:
             "💡 Активность",
             f"Запуски бота: {stats.get('bot_starts', 0)}",
             f"Клиенты с меткой: {stats.get('registrations', 0)}",
-            f"Из них с триалом: {stats.get('trials', 0)}",
+            f"Получили триал после метки: {stats.get('trials', 0)}",
             f"Новые регистрации: {stats.get('signups', 0)}",
         ),
         section(

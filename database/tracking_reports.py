@@ -2,24 +2,72 @@ from sqlalchemy import DateTime, and_, case, cast, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.constants import PAYMENT_SYSTEMS_EXCLUDED
-from database.models import Payment, TrackingSource, TrackingSourcePurchaseTotal, User, WebPageView
+from database.models import (
+    Payment,
+    SubscriptionEvent,
+    TrackingSource,
+    TrackingSourcePurchaseTotal,
+    User,
+    WebPageView,
+)
 from database.users import exclude_shadow_placeholders
 
 
 def _attributed_users(sources):
     """Выбирает клиентов и дату их первого известного касания."""
-    legacy_start = case((User.created_at > sources.c.created_at, User.created_at), else_=sources.c.created_at)
+    legacy_start = func.greatest(User.created_at, sources.c.created_at)
     return (
         select(
             User.id,
+            User.tg_id,
+            User.identity_id,
+            User.username,
+            User.first_name,
+            User.last_name,
             User.source_code,
             User.trial,
             User.source_on_signup,
+            User.source_assigned_at.is_(None).label("assigned_at_estimated"),
             func.coalesce(User.source_assigned_at, legacy_start).label("assigned_at"),
         )
         .join(sources, sources.c.code == User.source_code)
-        .where(exclude_shadow_placeholders())
+        .where(User.is_bot.is_not(True), exclude_shadow_placeholders())
         .cte("attributed_users")
+    )
+
+
+def _attributed_subscriptions(users):
+    """Выбирает события подписок клиента после его первого известного источника."""
+    event = SubscriptionEvent
+    owner = or_(
+        event.user_id == users.c.id,
+        and_(event.user_id.is_(None), users.c.tg_id > 0, event.tg_id == users.c.tg_id),
+    )
+    return (
+        select(
+            event.id,
+            event.created_at,
+            event.event_type,
+            event.source,
+            users.c.id.label("user_id"),
+            users.c.source_code,
+            and_(event.event_type == "created", event.metadata_["is_trial"].astext == "true").label("trial_issued"),
+        )
+        .select_from(users)
+        .join(event, owner)
+        .where(event.created_at >= users.c.assigned_at, event.source.is_distinct_from("backfill"))
+        .subquery()
+    )
+
+
+def _attributed_trials(users):
+    """Определяет дату первой выдачи триала после назначения источника."""
+    events = _attributed_subscriptions(users)
+    return (
+        select(events.c.source_code, events.c.user_id, func.min(events.c.created_at).label("trial_at"))
+        .where(events.c.trial_issued)
+        .group_by(events.c.source_code, events.c.user_id)
+        .subquery()
     )
 
 
@@ -52,16 +100,29 @@ def _attributed_payments(users):
     )
 
 
+def _tagged_page_views(sources):
+    """Сопоставляет просмотр с меткой, действовавшей в момент перехода."""
+    return and_(
+        or_(
+            WebPageView.tracking_code == sources.c.code,
+            and_(WebPageView.tracking_code.is_(None), WebPageView.utm_source == sources.c.code),
+        ),
+        WebPageView.created_at >= func.timezone("UTC", sources.c.created_at),
+    )
+
+
 def _source_summary(sources):
     """Агрегирует клиентов, платежи и веб-переходы независимо друг от друга."""
     users = _attributed_users(sources)
+    trials = _attributed_trials(users)
     audience = (
         select(
             users.c.source_code,
             func.count().label("registrations"),
             func.count().filter(users.c.source_on_signup.is_(True)).label("signups"),
-            func.count().filter(users.c.trial > 0).label("trials"),
+            func.count(trials.c.user_id).label("trials"),
         )
+        .outerjoin(trials, trials.c.user_id == users.c.id)
         .group_by(users.c.source_code)
         .subquery()
     )
@@ -76,18 +137,13 @@ def _source_summary(sources):
         .group_by(payments.c.source_code)
         .subquery()
     )
-    matches_source = or_(
-        WebPageView.tracking_code == sources.c.code,
-        and_(WebPageView.tracking_code.is_(None), WebPageView.utm_source == sources.c.code),
-    )
     visits = (
         select(
             sources.c.code,
             func.count().label("web_visits"),
             func.count(func.distinct(func.nullif(WebPageView.visitor_id, "anon"))).label("web_visitors"),
         )
-        .join(WebPageView, matches_source)
-        .where(WebPageView.created_at >= func.timezone("UTC", sources.c.created_at))
+        .join(WebPageView, _tagged_page_views(sources))
         .group_by(sources.c.code)
         .subquery()
     )
@@ -127,9 +183,13 @@ async def _monthly_report(session: AsyncSession, sources) -> list[dict]:
             cohort_month.label("month"),
             func.count().label("registrations"),
             func.count().filter(users.c.source_on_signup.is_(True)).label("signups"),
-            func.count().filter(users.c.trial > 0).label("trials"),
-        ).group_by(cohort_month)
+        )
+        .where(users.c.assigned_at.is_not(None))
+        .group_by(cohort_month)
     )
+    trial_users = _attributed_trials(users)
+    trial_month = func.to_char(trial_users.c.trial_at, "YYYY-MM")
+    trials = dict((await session.execute(select(trial_month, func.count()).group_by(trial_month))).all())
     payments = _attributed_payments(users)
     ordinal = func.row_number().over(partition_by=payments.c.user_id, order_by=(payments.c.paid_at, payments.c.id))
     ranked = select(payments, ordinal.label("ordinal")).subquery()
@@ -152,7 +212,7 @@ async def _monthly_report(session: AsyncSession, sources) -> list[dict]:
             "month": month,
             "registrations": 0,
             "signups": 0,
-            "trials": 0,
+            "trials": trials.get(month, 0),
             "new_purchases_count": 0,
             "new_purchases_amount": 0.0,
             "repeat_purchases_count": 0,
@@ -160,7 +220,7 @@ async def _monthly_report(session: AsyncSession, sources) -> list[dict]:
             **audience.get(month, {}),
             **money.get(month, {}),
         }
-        for month in sorted(audience.keys() | money.keys())
+        for month in sorted(audience.keys() | money.keys() | trials.keys())
     ]
 
 
@@ -176,8 +236,18 @@ async def get_tracking_source_stats(session: AsyncSession, code: str) -> dict | 
         .where(totals.source_code == code)
         .order_by(totals.category)
     )
+    origin = func.coalesce(WebPageView.source, "web")
+    entries = await session.execute(
+        select(WebPageView.page_slug, origin.label("origin"), func.count().label("visits"))
+        .select_from(sources)
+        .join(WebPageView, _tagged_page_views(sources))
+        .group_by(WebPageView.page_slug, origin)
+        .order_by(func.count().desc(), WebPageView.page_slug, origin)
+        .limit(12)
+    )
     return {
         **row,
+        "entry_pages": [dict(entry) for entry in entries.mappings()],
         "monthly": await _monthly_report(session, sources),
         "purchases_by_category": [dict(item) for item in breakdown.mappings()],
     }

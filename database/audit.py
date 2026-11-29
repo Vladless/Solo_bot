@@ -5,6 +5,7 @@ from datetime import datetime, timedelta
 
 from sqlalchemy import (
     DateTime as SQLADateTime,
+    String,
     and_,
     cast,
     delete,
@@ -12,12 +13,13 @@ from sqlalchemy import (
     func,
     or_,
     select,
+    tuple_,
 )
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.constants import PAYMENT_SYSTEMS_EXCLUDED
 from database.access.resolution import UserId, public_tg_id
-from database.models import AuditEvent, Payment, User
+from database.models import AuditEvent, Payment, TrackingSource, User
 
 
 _AUDIT_TABLE_READY = False
@@ -160,6 +162,104 @@ async def audit_user_tg_ref_is_ambiguous(session: AsyncSession, identity_id: str
     return row is not None and row.identity_id != identity_id
 
 
+def attributed_actor_condition(events, users):
+    """Связывает действие с клиентом, для назначения администратором проверяет адресата."""
+    purchase = events.event_type.startswith("campaign_purchase_", autoescape=True)
+    actor = or_(
+        events.actor_identity_id == users.c.identity_id,
+        and_(events.actor_identity_id.is_(None), users.c.tg_id > 0, events.actor_tg_id == users.c.tg_id),
+    )
+    return or_(
+        and_(
+            ~events.event_type.startswith("admin_user_", autoescape=True),
+            ~purchase,
+            events.event_type.notin_(("web_admin_action", "audit_reset", "trial_issued")),
+            actor,
+        ),
+        and_(
+            events.entity_id == cast(users.c.id, String),
+            or_(
+                and_(events.event_type == "trial_issued", events.entity_type == "billing_user"),
+                and_(
+                    events.metadata_["campaign"].astext == users.c.source_code,
+                    or_(
+                        and_(events.event_type == "admin_user_source_assigned", events.entity_type == "user"),
+                        and_(purchase, events.entity_type == "billing_user"),
+                    ),
+                ),
+            ),
+        ),
+    )
+
+
+async def fetch_campaign_audit_page(
+    session: AsyncSession,
+    *,
+    source: str | None,
+    user_id: int | None,
+    event_filter: str | None,
+    include_api_requests: bool,
+    before: datetime | None,
+    before_id: int | None,
+    after: datetime | None,
+    after_id: int | None,
+    limit: int,
+):
+    """Выбирает страницу сохранённого аудита после закрепления источника за клиентом."""
+    from database.tracking_reports import _attributed_users
+
+    source_query = select(TrackingSource.code, TrackingSource.name, TrackingSource.created_at)
+    if source:
+        source_query = source_query.where(TrackingSource.code == source)
+    sources = source_query.cte("sources")
+    users = _attributed_users(sources)
+    event = AuditEvent
+    query = (
+        select(
+            event.id,
+            event.event_type,
+            event.path_or_handler,
+            event.channel,
+            event.result,
+            event.created_at,
+            func.jsonb_build_object(
+                "page_slug",
+                event.metadata_["page_slug"],
+                "campaign",
+                event.metadata_["campaign"],
+                "origin",
+                event.metadata_["origin"],
+            ).label("details"),
+            users.c.id.label("user_id"),
+            users.c.username,
+            users.c.first_name,
+            users.c.last_name,
+            sources.c.name.label("source_name"),
+            sources.c.code.label("source_code"),
+        )
+        .select_from(event)
+        .join(users, and_(attributed_actor_condition(event, users), event.created_at >= users.c.assigned_at))
+        .join(sources, sources.c.code == users.c.source_code)
+    )
+    if user_id is not None:
+        query = query.where(users.c.id == user_id)
+    if event_filter == "purchase":
+        query = query.where(event.event_type.startswith("campaign_purchase_", autoescape=True))
+    elif event_filter:
+        query = query.where(event.event_type == event_filter)
+    if not include_api_requests:
+        query = query.where(event.event_type != "api_access")
+    if before is not None:
+        query = query.where(tuple_(event.created_at, event.id) < tuple_(before, before_id))
+    if after is not None:
+        query = query.where(tuple_(event.created_at, event.id) > tuple_(after, after_id))
+        query = query.order_by(event.created_at, event.id)
+    else:
+        query = query.order_by(event.created_at.desc(), event.id.desc())
+    rows = await session.execute(query.limit(limit + 1))
+    return rows.mappings().all()
+
+
 async def fetch_audit_events_db(
     session: AsyncSession,
     *,
@@ -185,7 +285,13 @@ async def fetch_audit_events_db(
             and_(AuditEvent.entity_type == "telegram_user", AuditEvent.entity_id == tg_id_str),
         ]
         if not ambiguous_user_ref:
-            tg_filters.append(and_(AuditEvent.entity_type == "user", AuditEvent.entity_id == tg_id_str))
+            tg_filters.append(
+                and_(
+                    AuditEvent.entity_type == "user",
+                    AuditEvent.entity_id == tg_id_str,
+                    ~AuditEvent.event_type.startswith("admin_user_", autoescape=True),
+                )
+            )
         tg_match = or_(*tg_filters)
         if identity_id:
             tg_match = and_(

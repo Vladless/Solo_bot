@@ -326,6 +326,7 @@ async def create_key_on_cluster(
                 current_device_limit=current_device_limit,
                 current_traffic_limit=current_traffic_limit_gb,
                 selected_price_rub=selected_price_rub,
+                trial_issued=bool(is_trial or (tariff and tariff.get("group_code") == "trial")),
             )
             await mark_trial_started_if_eligible(session, tg_id)
             try:

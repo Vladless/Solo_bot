@@ -17,10 +17,11 @@ from database import async_session_maker, delete_user_data, get_servers
 from database.access.identity_cache import invalidate_identity_cache
 from database.access.resolution import UserId, get_user_by_id, get_user_by_tg_id, public_tg_id
 from database.cache_purge import defer_purge
-from database.models import Gift, Identity, Key, ManualBan, Payment, Referral, Tariff, User
+from database.models import Gift, Identity, Key, ManualBan, Payment, Referral, Tariff, TrackingSource, User
 from database.payments import add_payment
 from database.users import update_balance
 from filters.permissions import (
+    PERM_ADS,
     PERM_GIFTS,
     PERM_KEY_CREATE,
     PERM_KEY_DELETE,
@@ -44,6 +45,7 @@ CLIENT_ACTION_PERMISSIONS = {
     "create_subscription": (PERM_KEY_CREATE,),
     "send_message": (PERM_USERS,),
     "view_audit": (PERM_USERS,),
+    "view_campaign": (PERM_ADS, PERM_USERS),
     "view_subscription_history": (PERM_KEY_VIEW,),
     "view_referrals": (PERM_USERS,),
     "view_gifts": (PERM_USERS,),
@@ -173,6 +175,16 @@ async def user_card(
 
     linked = await session.get(Identity, u.identity_id) if u.identity_id else None
     capabilities = await admin_action_capabilities(session, identity, CLIENT_ACTION_PERMISSIONS)
+    campaign = None
+    if capabilities["view_campaign"] and u.source_code:
+        source = await session.scalar(select(TrackingSource).where(TrackingSource.code == u.source_code))
+        if source is not None:
+            campaign = {
+                "code": source.code,
+                "name": source.name,
+                "assigned_at": u.source_assigned_at.replace(tzinfo=UTC) if u.source_assigned_at else None,
+                "on_signup": u.source_on_signup,
+            }
 
     keys_rows = (
         await session.execute(
@@ -240,6 +252,7 @@ async def user_card(
 
     return {
         "user": _user_brief(u),
+        "campaign": campaign,
         "identity": {
             "email": linked.email if linked else None,
             "email_verified": bool(linked and linked.email_verified),

@@ -8,9 +8,11 @@ from types import SimpleNamespace
 
 import pytz
 
-from sqlalchemy import select
+from sqlalchemy import and_, or_, select
 
 from audit import list_audit_events, safe_record_audit_event
+from audit.rules import AUDIT_STEP_LABELS, _normalize_path_to_steps
+from core.client_origin import normalize_campaign
 from database.access.resolution import public_tg_id
 from database.models import AuditEvent
 from logger import logger
@@ -148,6 +150,11 @@ EVENT_CATEGORY_MAP = {
         "telegram_link_failed",
     },
     "payments": {
+        "campaign_purchase_tariff_purchase",
+        "campaign_purchase_key_renewal",
+        "campaign_purchase_gift_create",
+        "campaign_purchase_key_addons",
+        "campaign_purchase_tariff_switch",
         "payment_menu_opened",
         "payment_currency_selected",
         "balance_screen_opened",
@@ -161,6 +168,7 @@ EVENT_CATEGORY_MAP = {
         "coupon_key_selection_opened",
     },
     "subscriptions": {
+        "trial_issued",
         "trial_requested",
         "key_purchase_started",
         "keys_list_opened",
@@ -174,6 +182,7 @@ EVENT_CATEGORY_MAP = {
         "key_renew_failed",
     },
     "marketing": {
+        "admin_user_source_assigned",
         "start_link_opened",
         "coupon_link_opened",
         "gift_link_opened",
@@ -185,11 +194,18 @@ EVENT_CATEGORY_MAP = {
         "top_referrals_opened",
         "utm_link_opened",
         "utm_link_failed",
+        "web_page_viewed",
     },
 }
 
 
 EVENT_TYPE_LABELS = {
+    "trial_issued": "Выдан пробный период",
+    "campaign_purchase_tariff_purchase": "Оплачена покупка тарифа",
+    "campaign_purchase_key_renewal": "Оплачено продление",
+    "campaign_purchase_gift_create": "Оплачена покупка подарка",
+    "campaign_purchase_key_addons": "Оплачены дополнительные опции",
+    "campaign_purchase_tariff_switch": "Оплачена смена тарифа",
     "balance_changed": "Движение баланса",
     "start_entry_opened": "Старт бота",
     "start_link_opened": "Переход по ссылке",
@@ -237,7 +253,42 @@ EVENT_TYPE_LABELS = {
     "top_referrals_opened": "Топ рефералов",
     "utm_link_opened": "Переход по UTM",
     "utm_link_failed": "UTM не найден",
+    "web_page_viewed": "Открыта страница сайта",
+    "admin_user_source_assigned": "Администратор назначил UTM-источник",
 }
+
+
+def campaign_event_destination(event_type: str, metadata: dict | None) -> str | None:
+    """Извлекает только адрес страницы или код рекламной ссылки без данных запроса."""
+    if not isinstance(metadata, dict):
+        return None
+    if event_type == "web_page_viewed":
+        slug = metadata.get("page_slug")
+        if isinstance(slug, str) and re.fullmatch(r"[a-z0-9][a-z0-9-]{0,63}", slug):
+            return slug
+    if event_type == "utm_link_opened":
+        campaign = metadata.get("campaign")
+        return normalize_campaign(campaign) if isinstance(campaign, str) else None
+    return None
+
+
+def campaign_event_kind(event_type: str, path: str) -> str:
+    """Определяет шаг пути по безопасному типу действия."""
+    if event_type in ("telegram_access", "api_access"):
+        return _normalize_path_to_steps((path or "").partition("?")[0])[-1]
+    return event_type
+
+
+def campaign_event_label(event_type: str, path: str, metadata: dict | None) -> str:
+    """Называет действие, не раскрывая текст сообщений, параметры ссылки и идентификаторы."""
+    if event_type in ("telegram_access", "api_access"):
+        step = campaign_event_kind(event_type, path)
+        if step == "key_create":
+            return "Оформление подписки"
+        if step not in ("other", "api_other"):
+            return AUDIT_STEP_LABELS[step]
+        return "Действие в Telegram" if event_type == "telegram_access" else "Обращение к API"
+    return EVENT_TYPE_LABELS.get(event_type, event_type)
 
 
 def _resolve_event_types(category_filter: str) -> list[str] | None:
@@ -400,9 +451,11 @@ async def user_action_history(session, user, *, channel: str = "all", category: 
             limit=needed,
         )
     target_stmt = select(AuditEvent).where(
-        AuditEvent.entity_type == "user",
         AuditEvent.entity_id == str(user.id),
-        AuditEvent.event_type.startswith("admin_user_", autoescape=True),
+        or_(
+            and_(AuditEvent.entity_type == "user", AuditEvent.event_type.startswith("admin_user_", autoescape=True)),
+            AuditEvent.entity_type == "billing_user",
+        ),
     )
     if channel_filter is not None:
         target_stmt = target_stmt.where(AuditEvent.channel == channel_filter)

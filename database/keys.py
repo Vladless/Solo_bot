@@ -9,9 +9,15 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.client_origin import client_origin
 from core.redis_cache import cache_delete, cache_get, cache_key, cache_set
-from database.access.resolution import UserId, resolve_uid_cached, resolve_user_optional, user_ref_cache_key
+from database.access.resolution import (
+    UserId,
+    public_tg_id,
+    resolve_uid_cached,
+    resolve_user_optional,
+    user_ref_cache_key,
+)
 from database.cache_purge import is_purge_pending
-from database.models import Key, Tariff, User
+from database.models import AuditEvent, Key, Tariff, User
 from database.users import invalidate_profile_cache, invalidate_user_snapshot
 from logger import logger
 from settings.cache_config import (
@@ -88,6 +94,7 @@ async def store_key(
     selected_price_rub: int | None = None,
     current_device_limit: int | None = None,
     current_traffic_limit: int | None = None,
+    trial_issued: bool = False,
 ):
     """Сохраняет или обновляет ключ подписки."""
     u = await resolve_user_optional(session, legacy_user_ref)
@@ -154,7 +161,8 @@ async def store_key(
         try:
             from database.subscription_events import record_subscription_event
 
-            await record_subscription_event(
+            origin = client_origin()
+            recorded = await record_subscription_event(
                 session,
                 event_type="created",
                 user_id=uid,
@@ -164,10 +172,24 @@ async def store_key(
                 server_id=server_id,
                 price_rub=float(selected_price_rub) if selected_price_rub is not None else None,
                 expiry_time=expiry_time,
-                source=client_origin(),
+                source=origin,
+                metadata={"is_trial": trial_issued},
             )
-        except Exception:
-            pass
+            if recorded and trial_issued:
+                session.add(
+                    AuditEvent(
+                        event_type="trial_issued",
+                        channel="telegram" if origin == "bot" else "api",
+                        path_or_handler="trial_issued",
+                        actor_identity_id=u.identity_id,
+                        actor_tg_id=public_tg_id(u.tg_id),
+                        entity_type="billing_user",
+                        entity_id=str(uid),
+                        metadata_={"origin": origin, "campaign": u.source_code},
+                    )
+                )
+        except Exception as error:
+            logger.warning("[Store Key] Не удалось записать создание подписки: {}", error)
 
     invalidate_user_snapshot(uid)
     if u.tg_id is not None:

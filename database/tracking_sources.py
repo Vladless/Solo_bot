@@ -1,15 +1,18 @@
 from decimal import Decimal
 
-from sqlalchemy import literal, select, update
+from sqlalchemy import select, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.client_origin import normalize_campaign
 from core.redis_cache import cache_get, cache_key, cache_set
-from database.access.resolution import UserId, resolve_user_optional
+from database.access.resolution import UserId, public_tg_id, resolve_user_optional
 from database.cache_purge import defer_purge
-from database.models import TrackingSource, TrackingSourcePurchaseTotal, User
-from database.tracking_reports import get_all_tracking_sources, get_tracking_source_stats
+from database.models import AuditEvent, TrackingSource, TrackingSourcePurchaseTotal, User
+from database.tracking_reports import (
+    get_all_tracking_sources as get_all_tracking_sources,
+    get_tracking_source_stats as get_tracking_source_stats,
+)
 from database.users import set_source_if_empty, upsert_source_if_empty
 from logger import logger
 from settings.cache_config import START_UTM_EXISTS_TTL_SEC as UTM_EXISTS_TTL_SEC
@@ -74,14 +77,25 @@ async def record_campaign_start(session: AsyncSession, code: str) -> bool:
 
 
 async def record_campaign_purchase(session: AsyncSession, user_id: UserId, category: str, amount: float) -> None:
-    """Суммирует списания клиента по его источнику и виду покупки."""
+    """Сохраняет расход в аудите клиента и в сводке его кампании."""
     if amount <= 0:
         return
+    buyer = (
+        await session.execute(
+            select(User.source_code, User.identity_id, User.tg_id)
+            .where(User.id == user_id, User.source_code.is_not(None))
+            .with_for_update()
+        )
+    ).one_or_none()
+    if buyer is None:
+        return
     totals = TrackingSourcePurchaseTotal
-    purchase = select(User.source_code, literal(category), literal(1), literal(Decimal(str(amount)))).where(
-        User.id == user_id, User.source_code.is_not(None)
+    stmt = insert(totals).values(
+        source_code=buyer.source_code,
+        category=category,
+        purchase_count=1,
+        amount_rub=Decimal(str(amount)),
     )
-    stmt = insert(totals).from_select(["source_code", "category", "purchase_count", "amount_rub"], purchase)
     await session.execute(
         stmt.on_conflict_do_update(
             index_elements=[totals.source_code, totals.category],
@@ -89,5 +103,17 @@ async def record_campaign_purchase(session: AsyncSession, user_id: UserId, categ
                 "purchase_count": totals.purchase_count + 1,
                 "amount_rub": totals.amount_rub + stmt.excluded.amount_rub,
             },
+        )
+    )
+    session.add(
+        AuditEvent(
+            event_type=f"campaign_purchase_{category}",
+            channel="system",
+            path_or_handler=category,
+            actor_identity_id=buyer.identity_id,
+            actor_tg_id=public_tg_id(buyer.tg_id),
+            entity_type="billing_user",
+            entity_id=str(user_id),
+            metadata_={"campaign": buyer.source_code, "amount": float(amount)},
         )
     )

@@ -1236,6 +1236,38 @@ async def _migration_v58_mark_yoomoney_operation_cutoff(conn: AsyncConnection) -
     await finalize_yoomoney_operation_cutoffs(conn)
 
 
+async def _migration_v59_snapshot_issued_trials(conn: AsyncConnection) -> None:
+    """Фиксирует выдачи пробного тарифа до его последующих изменений."""
+    available = await conn.scalar(
+        text("""
+        SELECT COUNT(*) = 10
+        FROM information_schema.columns
+        WHERE table_schema = current_schema() AND (
+            (table_name = 'subscription_events' AND column_name IN ('event_type', 'source', 'client_id', 'tariff_id', 'created_at'))
+            OR (table_name = 'subscription_events' AND column_name = 'metadata' AND data_type = 'jsonb')
+            OR (table_name = 'tariffs' AND column_name IN ('id', 'group_code', 'created_at', 'updated_at'))
+        )
+    """)
+    )
+    if not available:
+        return
+    await conn.execute(
+        text("""
+        UPDATE subscription_events AS event
+        SET metadata = COALESCE(NULLIF(event.metadata, 'null'::jsonb), '{}'::jsonb) || '{"is_trial": true}'::jsonb
+        FROM tariffs AS tariff
+        WHERE event.event_type = 'created'
+          AND event.source IS DISTINCT FROM 'backfill'
+          AND event.client_id IS NOT NULL
+          AND event.tariff_id = tariff.id
+          AND tariff.group_code = 'trial'
+          AND COALESCE(tariff.updated_at, tariff.created_at) <= event.created_at
+          AND event.metadata -> 'is_trial' IS NULL
+          AND (event.metadata IS NULL OR jsonb_typeof(event.metadata) IN ('object', 'null'))
+    """)
+    )
+
+
 _MIGRATIONS = [
     (1, "Добавление users.id", _migration_v1_add_users_id),
     (2, "Добавление user_id колонок", _migration_v2_add_user_id_columns),
@@ -1258,6 +1290,7 @@ _MIGRATIONS = [
     (56, "Снятие индексов audit_events по низкой кардинальности", _migration_v56_drop_low_cardinality_indexes),
     (57, "Сверка счётчиков доставок опросов", _migration_v57_recount_poll_deliveries),
     (58, "Граница учёта переводов по оплаченным счетам YooMoney", _migration_v58_mark_yoomoney_operation_cutoff),
+    (59, "Подтверждённые выдачи пробного тарифа", _migration_v59_snapshot_issued_trials),
 ]
 
 

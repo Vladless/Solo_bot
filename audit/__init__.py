@@ -702,6 +702,7 @@ async def _list_audit_events_from_redis(
                     or (
                         not ambiguous_user_ref
                         and rec.get("entity_type") == "user"
+                        and not str(rec.get("event_type") or "").startswith("admin_user_")
                         and str(rec.get("entity_id")) == str(tg_id)
                     )
                 )

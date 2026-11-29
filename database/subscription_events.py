@@ -71,11 +71,11 @@ async def record_subscription_event(
     was_expired: bool | None = None,
     source: str | None = None,
     metadata: dict | None = None,
-) -> None:
+) -> bool:
     """Сохраняет событие подписки без прерывания основной операции."""
     try:
         if await _already_recorded(session, event_type, client_id, expiry_time, tariff_id):
-            return
+            return False
         add_result = session.add(
             SubscriptionEvent(
                 event_type=event_type,
@@ -94,8 +94,10 @@ async def record_subscription_event(
         )
         if inspect.isawaitable(add_result):
             await add_result
+        return True
     except Exception as e:
         logger.warning("[sub-events] не удалось записать событие {}: {}", event_type, e)
+        return False
 
 
 async def resolve_user_ref_by_client_id(session: AsyncSession, client_id: str) -> tuple[int | None, str | None]:

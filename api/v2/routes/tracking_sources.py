@@ -1,18 +1,21 @@
+from datetime import datetime
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, HTTPException, Path, Response
+from fastapi import APIRouter, Depends, HTTPException, Path, Query, Response
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from api.admin_permissions import require_admin_action
+from api.admin_permissions import admin_action_capabilities, require_admin_action
 from api.depends import get_session, verify_identity_admin
 from api.v2.schemas import TrackingSourceResponse
 from core.client_origin import TRACKING_SUFFIX_PATTERN, UTM_FIELDS
 from database.models import Identity, TrackingSource, User
+from database.tracking_journeys import get_source_journey, get_source_journeys
 from database.tracking_sources import create_tracking_source, get_tracking_source_stats
 from database.users import exclude_shadow_placeholders, set_source_if_empty
-from filters.permissions import PERM_ADS, PERM_USERS
+from filters.permissions import PERM_ADS, PERM_KEY_VIEW, PERM_USERS
+from services.user_audit import record_admin_user_event
 
 
 router = APIRouter()
@@ -20,6 +23,44 @@ AdminIdentity = Annotated[Identity, Depends(verify_identity_admin)]
 DatabaseSession = Annotated[AsyncSession, Depends(get_session)]
 SourceName = Annotated[str, StringConstraints(min_length=1, max_length=128)]
 UtmValue = Annotated[str, StringConstraints(max_length=64)]
+JourneyLimit = Annotated[int, Query(ge=1, le=50)]
+JourneyOffset = Annotated[int, Query(ge=0, le=2**63 - 1)]
+
+
+class JourneyEvent(BaseModel):
+    at: datetime
+    kind: str
+    channel: str | None
+    result: str
+    label: str
+    destination: str | None
+    amount: float | None
+
+
+class JourneyClient(BaseModel):
+    user_id: int
+    username: str | None
+    first_name: str | None
+    assigned_at: datetime | None
+    assigned_at_estimated: bool
+    source_on_signup: bool | None
+    trial_used: bool
+    trial_at: datetime | None
+    first_paid_at: datetime | None
+    payment_count: int
+    paid_amount: float
+    last_action: JourneyEvent | None
+
+
+class JourneyEventPage(BaseModel):
+    items: list[JourneyEvent]
+    has_more: bool
+
+
+class JourneyClientPage(BaseModel):
+    items: list[JourneyClient]
+    has_more: bool
+    can_open_profile: bool
 
 
 class SourceParameters(BaseModel):
@@ -51,6 +92,41 @@ class SourceUpdate(SourceParameters):
         if value is None:
             raise ValueError("Введите название ссылки")
         return value
+
+
+@router.get("/{code}/journeys", response_model=JourneyClientPage)
+async def source_journeys(
+    code: str,
+    identity: AdminIdentity,
+    session: DatabaseSession,
+    limit: JourneyLimit = 20,
+    offset: JourneyOffset = 0,
+    q: Annotated[str | None, Query(max_length=128)] = None,
+):
+    """Показывает привлечённых клиентов и события после назначения метки."""
+    await require_admin_action(session, identity, PERM_ADS, PERM_USERS)
+    page = await get_source_journeys(session, code, limit=limit, offset=offset, q=q)
+    if page is None:
+        raise HTTPException(404, "Рекламная ссылка не найдена")
+    permissions = await admin_action_capabilities(session, identity, {"can_open_profile": (PERM_KEY_VIEW,)})
+    return {**page, **permissions}
+
+
+@router.get("/{code}/journeys/{user_id}", response_model=JourneyEventPage)
+async def source_journey(
+    code: str,
+    user_id: Annotated[int, Path(gt=0, le=2**63 - 1)],
+    identity: AdminIdentity,
+    session: DatabaseSession,
+    limit: JourneyLimit = 20,
+    offset: JourneyOffset = 0,
+):
+    """Показывает путь одного клиента по закреплённому источнику."""
+    await require_admin_action(session, identity, PERM_ADS, PERM_USERS)
+    journey = await get_source_journey(session, code, user_id, limit=limit, offset=offset)
+    if journey is None:
+        raise HTTPException(404, "Клиент с таким источником не найден")
+    return journey
 
 
 @router.post("", response_model=TrackingSourceResponse, status_code=201)
@@ -103,7 +179,15 @@ async def assign_source(
     if user is None:
         raise HTTPException(404, "Клиент с таким ID не найден")
     if user.source_code is None:
-        await set_source_if_empty(session, user_id, source)
+        if await set_source_if_empty(session, user_id, source):
+            await record_admin_user_event(
+                session,
+                identity=identity,
+                user_id=user_id,
+                event_type="admin_user_source_assigned",
+                path="/tracking-sources/assign",
+                metadata={"campaign": source},
+            )
     elif user.source_code != source:
         raise HTTPException(409, "За клиентом уже закреплён другой источник")
     return Response(status_code=204)

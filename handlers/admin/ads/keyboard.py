@@ -5,11 +5,41 @@ from aiogram.utils.keyboard import InlineKeyboardBuilder
 from settings.buttons import BACK
 
 from ..panel.keyboard import build_admin_back_btn
+from ..users.keyboard import AdminUserEditorCallback
 
 
 class AdminAdsCallback(CallbackData, prefix="admin_ads"):
     action: str
     code: str | None = None
+
+
+class AdsClientsPage(CallbackData, prefix="ads_clients"):
+    code: str
+    page: int
+
+
+def build_ads_clients_kb(code: str, page: int, clients: list[dict], has_more: bool) -> InlineKeyboardMarkup:
+    """Открывает аудит клиента или другую страницу списка."""
+    builder = InlineKeyboardBuilder()
+    for client in clients:
+        user_id = client["user_id"]
+        builder.row(
+            InlineKeyboardButton(
+                text=f"Аудит · {client['first_name'] or client['username'] or user_id}"[:64],
+                callback_data=AdminUserEditorCallback(action="users_audit", user_id=user_id).pack(),
+            )
+        )
+    navigation = []
+    if page > 0:
+        navigation.append(InlineKeyboardButton(text="←", callback_data=AdsClientsPage(code=code, page=page - 1).pack()))
+    if has_more:
+        navigation.append(InlineKeyboardButton(text="→", callback_data=AdsClientsPage(code=code, page=page + 1).pack()))
+    if navigation:
+        builder.row(*navigation)
+    builder.row(
+        InlineKeyboardButton(text="К источнику", callback_data=AdminAdsCallback(action="view", code=code).pack())
+    )
+    return builder.as_markup()
 
 
 def build_ads_kb() -> InlineKeyboardMarkup:
@@ -63,8 +93,10 @@ def build_ads_list_kb(ads: list, current_page: int, total_pages: int) -> InlineK
     return builder.as_markup()
 
 
-def build_ads_stats_kb(code: str) -> InlineKeyboardMarkup:
+def build_ads_stats_kb(code: str, *, show_clients: bool = False) -> InlineKeyboardMarkup:
     builder = InlineKeyboardBuilder()
+    if show_clients:
+        builder.button(text="Клиенты и аудит", callback_data=AdsClientsPage(code=code, page=0).pack())
     builder.button(text="UTM-параметры", callback_data=AdminAdsCallback(action="parameters", code=code).pack())
     builder.button(
         text="🔄 Обновить",

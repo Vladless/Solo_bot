@@ -28,6 +28,7 @@ from core.client_origin import WEB_ORIGINS, normalize_campaign
 from core.constants import PAYMENT_SYSTEMS_EXCLUDED
 from core.executor import run_io
 from database.models import (
+    AuditEvent,
     Key,
     User,
     WebBlock,
@@ -1692,6 +1693,16 @@ async def ingest_page_views(
             ab_variant=(str(raw.get("abVariant"))[:16] if raw.get("abVariant") else None),
         )
         session.add(pv)
+        if server_identity is not None:
+            session.add(
+                AuditEvent(
+                    event_type="web_page_viewed",
+                    channel="api",
+                    actor_identity_id=server_identity.id,
+                    path_or_handler=page_slug,
+                    metadata_={"page_slug": page_slug, "origin": pv.source},
+                )
+            )
         created += 1
     return {"ingested": created}
 

@@ -3,7 +3,7 @@ import secrets
 
 from datetime import datetime, timedelta
 
-from sqlalchemy import delete, func, select, text, update
+from sqlalchemy import and_, delete, func, or_, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.client_origin import client_campaign, client_campaigns, client_origin
@@ -762,6 +762,17 @@ async def _transfer_user_data(
     if dst_block is not None and (dst_tg is None or dst_tg <= 0 or dst_block.tg_id != dst_tg):
         await session.delete(dst_block)
 
+    await session.execute(
+        update(AuditEvent)
+        .where(
+            AuditEvent.entity_id == str(src_uid),
+            or_(
+                AuditEvent.entity_type == "billing_user",
+                and_(AuditEvent.entity_type == "user", AuditEvent.event_type == "admin_user_source_assigned"),
+            ),
+        )
+        .values(entity_id=str(dst_uid))
+    )
     if dst_tg is not None and dst_tg > 0:
         await session.execute(
             update(AuditEvent)

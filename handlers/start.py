@@ -10,6 +10,7 @@ from aiogram.types import CallbackQuery, InlineKeyboardButton, Message, WebAppIn
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from audit import record_audit_event
 from bot import bot
 from core.bootstrap import BUTTONS_CONFIG, MODES_CONFIG
 from core.client_origin import INVITE_REFERRAL, INVITE_UTM, set_client_invite
@@ -232,6 +233,15 @@ async def process_start_logic(
         user = await resolve_user_optional(session, TelegramId(user_data["tg_id"]))
         if user is not None and user.source_code is None:
             await set_source_if_empty(session, user.id, campaign)
+    if campaign:
+        await record_audit_event(
+            session,
+            event_type="utm_link_opened",
+            channel="telegram",
+            actor_tg_id=user_data["tg_id"],
+            path_or_handler="/start",
+            metadata={"campaign": campaign},
+        )
     if gift_detected:
         return
 

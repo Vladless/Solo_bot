@@ -134,6 +134,12 @@ class TrackingPurchaseCategory(BaseModel):
     amount: float
 
 
+class TrackingEntryPage(BaseModel):
+    page_slug: str
+    origin: str
+    visits: int
+
+
 class TrackingSourceResponse(BaseModel):
     id: int
     name: str
@@ -159,6 +165,7 @@ class TrackingSourceResponse(BaseModel):
 
     monthly: list[MonthlyStats] = Field(default_factory=list)
     purchases_by_category: list[TrackingPurchaseCategory] = Field(default_factory=list)
+    entry_pages: list[TrackingEntryPage] = Field(default_factory=list)
 
     class Config:
         from_attributes = True
