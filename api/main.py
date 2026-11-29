@@ -14,7 +14,7 @@ from starlette.staticfiles import StaticFiles
 
 from api.module_routers import register_module_api_routers
 from audit import ensure_api_context, log_api_access, record_api_access_event_background
-from core.client_origin import ORIGIN_HEADER, UTM_HEADER, ClientOriginMiddleware
+from core.client_origin import INVITE_HEADER, ORIGIN_HEADER, UTM_HEADER, ClientOriginMiddleware
 from core.executor import spawn
 from database import async_session_maker
 from logger import logger
@@ -50,7 +50,15 @@ app.add_middleware(
     allow_origins=_cors_origins,
     allow_credentials=_cors_credentials,
     allow_methods=["GET", "POST", "PUT", "DELETE", "PATCH", "OPTIONS"],
-    allow_headers=["X-Identity-Id", "X-Token", "Content-Type", "Authorization", ORIGIN_HEADER, UTM_HEADER],
+    allow_headers=[
+        "X-Identity-Id",
+        "X-Token",
+        "Content-Type",
+        "Authorization",
+        ORIGIN_HEADER,
+        UTM_HEADER,
+        INVITE_HEADER,
+    ],
 )
 
 app.add_middleware(GZipMiddleware, minimum_size=1024, compresslevel=6)

@@ -3,10 +3,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.redis_cache import cache_delete, cache_delete_pattern, cache_get, cache_key, cache_set
 from database.access.resolution import resolve_uid_cached, resolve_user_optional
-from database.models import Referral
+from database.invite_attribution import record_relationship_invitation
+from database.models import Payment, Referral
 from logger import logger
 from settings.cache_config import REFERRAL_STATS_CACHE_TTL_SEC
-from settings.config import CHECK_REFERRAL_REWARD_ISSUED, REFERRAL_BONUS_PERCENTAGES
+from settings.config import REFERRAL_BONUS_PERCENTAGES
 
 
 async def add_referral(session: AsyncSession, referred_legacy: int, referrer_legacy: int):
@@ -25,6 +26,16 @@ async def add_referral(session: AsyncSession, referred_legacy: int, referrer_leg
         referrer_tg_id=rf.tg_id,
     )
     await session.execute(stmt)
+    from core.settings.money_config import MONEY_CONFIG
+
+    await record_relationship_invitation(
+        session,
+        kind="referral",
+        inviter_id=rf.id,
+        invitee_id=ru.id,
+        inviter_tg_id=rf.tg_id,
+        new_only=MONEY_CONFIG.get("REFERRAL_REWARD_NEW_ONLY") is True,
+    )
     await cache_delete(cache_key("referral_stats", rf.id))
     await cache_delete_pattern("referral_top:*")
     await cache_delete_pattern("referral_rank:*")
@@ -81,125 +92,17 @@ async def mark_referral_reward_issued(session: AsyncSession, referred_legacy: in
 
 
 async def get_total_referral_bonus(session: AsyncSession, referrer_legacy: int, max_levels: int) -> float:
-    from core.settings.buttons_config import BUTTONS_CONFIG
-
-    referral_enabled = bool(BUTTONS_CONFIG.get("REFERRAL_BUTTON_ENABLED", True))
-    if not referral_enabled:
-        logger.debug("Реферальная программа отключена, бонусы не начисляются")
+    """Суммирует фактически начисленные бонусы по всем уровням."""
+    user = await resolve_user_optional(session, referrer_legacy)
+    if user is None:
         return 0.0
-
-    ru = await resolve_user_optional(session, referrer_legacy)
-    if ru is None:
-        return 0.0
-    uid = ru.id
-
-    if CHECK_REFERRAL_REWARD_ISSUED:
-        bonus_cte = """
-            WITH RECURSIVE
-            referral_levels AS (
-                SELECT 
-                    referred_user_id, 
-                    referrer_user_id, 
-                    1 AS level
-                FROM referrals 
-                WHERE referrer_user_id = :user_id AND reward_issued = TRUE
-                
-                UNION
-                
-                SELECT 
-                    r.referred_user_id, 
-                    r.referrer_user_id, 
-                    rl.level + 1
-                FROM referrals r
-                JOIN referral_levels rl ON r.referrer_user_id = rl.referred_user_id
-                WHERE rl.level < :max_levels AND r.reward_issued = TRUE
-            ),
-            earliest_payments AS (
-                SELECT DISTINCT ON (user_id) user_id, amount, created_at
-                FROM payments
-                WHERE status = 'success' 
-                  AND payment_system NOT IN ('coupon', 'admin', 'referral')
-                ORDER BY user_id, created_at
-            )
-        """
-        bonus_query = (
-            bonus_cte
-            + f"""
-            SELECT 
-                COALESCE(SUM(
-                    CASE
-                        {
-                " ".join([
-                    f"WHEN rl.level = {level} THEN {REFERRAL_BONUS_PERCENTAGES[level]} * ep.amount"
-                    if isinstance(REFERRAL_BONUS_PERCENTAGES[level], float)
-                    else f"WHEN rl.level = {level} THEN {REFERRAL_BONUS_PERCENTAGES[level]}"
-                    for level in REFERRAL_BONUS_PERCENTAGES
-                ])
-            }
-                        ELSE 0 
-                    END
-                ), 0) AS total_bonus
-            FROM referral_levels rl
-            JOIN earliest_payments ep ON rl.referred_user_id = ep.user_id
-            WHERE rl.level <= :max_levels
-        """
-        )
-    else:
-        bonus_cte = """
-            WITH RECURSIVE
-            referral_levels AS (
-                SELECT 
-                    referred_user_id, 
-                    referrer_user_id, 
-                    1 AS level
-                FROM referrals 
-                WHERE referrer_user_id = :user_id
-                
-                UNION
-                
-                SELECT 
-                    r.referred_user_id, 
-                    r.referrer_user_id, 
-                    rl.level + 1
-                FROM referrals r
-                JOIN referral_levels rl ON r.referrer_user_id = rl.referred_user_id
-                WHERE rl.level < :max_levels
-            )
-        """
-        bonus_query = (
-            bonus_cte
-            + f"""
-            SELECT 
-                COALESCE(SUM(
-                    CASE
-                        {
-                " ".join([
-                    f"WHEN rl.level = {level} THEN {REFERRAL_BONUS_PERCENTAGES[level]} * p.amount"
-                    if isinstance(REFERRAL_BONUS_PERCENTAGES[level], float)
-                    else f"WHEN rl.level = {level} THEN {REFERRAL_BONUS_PERCENTAGES[level]}"
-                    for level in REFERRAL_BONUS_PERCENTAGES
-                ])
-            }
-                        ELSE 0 
-                    END
-                ), 0) AS total_bonus
-            FROM referral_levels rl
-            JOIN payments p ON rl.referred_user_id = p.user_id
-            WHERE p.status = 'success' 
-              AND p.payment_system NOT IN ('coupon', 'admin', 'referral')
-              AND rl.level <= :max_levels
-        """
-        )
-
-    result = await session.execute(
-        text(bonus_query),
-        {"user_id": uid, "max_levels": max_levels},
+    owner = Payment.user_id == user.id
+    if user.tg_id is not None and user.tg_id > 0:
+        owner |= and_(Payment.user_id.is_(None), Payment.tg_id == user.tg_id)
+    total = await session.scalar(
+        select(func.sum(Payment.amount)).where(owner, Payment.status == "success", Payment.payment_system == "referral")
     )
-    total_bonus_raw = result.scalar()
-    total_bonus = round(float(total_bonus_raw or 0), 2)
-
-    logger.debug(f"Получена общая сумма бонусов от рефералов: {total_bonus}")
-    return total_bonus
+    return round(float(total or 0), 2)
 
 
 async def get_referrals_by_level(session: AsyncSession, referrer_legacy: int, max_levels: int) -> dict:

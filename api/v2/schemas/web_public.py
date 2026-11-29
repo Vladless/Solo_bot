@@ -354,6 +354,7 @@ class GiftCreateResponse(BaseModel):
     duration_days: int = 0
     price_charged: int = 0
     cashback_rub: int = Field(0, ge=0)
+    pending_cashback_rub: int = Field(0, ge=0)
     balance_rub: float = 0.0
     payment_required: bool = False
     required_amount_rub: int = 0
@@ -372,6 +373,8 @@ class MyGiftItem(BaseModel):
     duration_days: int = 0
     price_rub: int = 0
     cashback_rub: int = 0
+    cashback_offer_rub: int = 0
+    cashback_status: str | None = None
     created_at: str | None = None
     expiry_time: str | None = None
     is_used: bool = False

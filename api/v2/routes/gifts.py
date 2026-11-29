@@ -44,6 +44,7 @@ from services.errors import NotFoundError, ValidationError
 from services.formatting import get_site_gift_link
 from services.gifts import (
     create_gift as service_create_gift,
+    gift_cashback_status,
     redeem_gift as service_redeem_gift,
 )
 from services.payments.payment_links import PaymentLinkRequest, create_payment_link, store_provider_checkout
@@ -259,6 +260,11 @@ async def create_gift_for_user(
     message = f"Подарок создан — {result.tariff_name} на {result.duration_text}"
     if result.cashback_rub:
         message += f". Кэшбек за подарок зачислен на ваш баланс: {result.cashback_rub} ₽."
+    if result.pending_cashback_rub:
+        message += (
+            f". Кэшбек {result.pending_cashback_rub} ₽ поступит на баланс, когда получатель впервые "
+            "зарегистрируется по ссылке этого подарка и активирует его."
+        )
     return GiftCreateResponse(
         ok=True,
         message=message,
@@ -268,6 +274,7 @@ async def create_gift_for_user(
         duration_days=result.duration_days,
         price_charged=result.price_charged,
         cashback_rub=result.cashback_rub,
+        pending_cashback_rub=result.pending_cashback_rub,
         balance_rub=new_balance,
     )
 
@@ -338,6 +345,8 @@ async def get_my_gifts(
                 duration_days=duration_map.get(g.tariff_id, 0),
                 price_rub=int(g.selected_price_rub or 0),
                 cashback_rub=int(gift_rewards.get(g.gift_id, 0)),
+                cashback_offer_rub=(g.cashback_offer or {}).get("reward_rub", 0),
+                cashback_status=gift_cashback_status(g),
                 created_at=g.created_at.isoformat() if g.created_at else None,
                 expiry_time=g.expiry_time.isoformat() if g.expiry_time else None,
                 is_used=bool(g.is_used),

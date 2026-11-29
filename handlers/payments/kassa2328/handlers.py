@@ -392,7 +392,7 @@ async def notify_checkout_completed(session: AsyncSession, owner: int, intent: d
         keyboard.row(InlineKeyboardButton(text=buttons.MAIN_MENU, callback_data="profile"))
         await bot.send_message(
             chat_id=chat_id,
-            text=gift_cashback_receipt(text, gift.get("cashback_rub")),
+            text=gift_cashback_receipt(text, gift.get("cashback_rub"), gift.get("pending_cashback_rub")),
             reply_markup=webapp_only_markup() or keyboard.as_markup(),
         )
         return

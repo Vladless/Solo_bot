@@ -66,6 +66,8 @@ class JourneyClientPage(BaseModel):
 class SourceParameters(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
+    new_only: bool = False
+    inviter_user_id: int | None = Field(default=None, ge=1, le=2**63 - 1)
     utm_source: UtmValue | None = None
     utm_medium: UtmValue | None = None
     utm_campaign: UtmValue | None = None
@@ -129,17 +131,30 @@ async def source_journey(
     return journey
 
 
+async def validate_inviter(session: AsyncSession, identity: Identity, inviter_id: int | None) -> None:
+    """Проверяет право назначать участника и существование клиента."""
+    await require_admin_action(session, identity, PERM_ADS, PERM_USERS)
+    if inviter_id is not None and not await session.scalar(
+        select(User.id)
+        .where(User.id == inviter_id, User.is_bot.is_not(True), exclude_shadow_placeholders())
+        .with_for_update(read=True, key_share=True)
+    ):
+        raise HTTPException(422, "Клиент с таким ID не найден")
+
+
 @router.post("", response_model=TrackingSourceResponse, status_code=201)
 async def create_source(body: SourceCreate, identity: AdminIdentity, session: DatabaseSession):
     """Создаёт рекламную ссылку с параметрами кампании."""
     await require_admin_action(session, identity, PERM_ADS)
+    if body.inviter_user_id is not None:
+        await validate_inviter(session, identity, body.inviter_user_id)
     source = await create_tracking_source(
         session,
         body.name,
         f"utm_{body.code}",
         "utm",
         identity.tg_id,
-        **body.model_dump(include=set(UTM_FIELDS)),
+        **body.model_dump(include={*UTM_FIELDS, "new_only", "inviter_user_id"}),
     )
     if source is None:
         raise HTTPException(409, "Этот код ссылки уже занят")
@@ -153,6 +168,8 @@ async def update_source(code: str, body: SourceUpdate, identity: AdminIdentity, 
     source = await session.scalar(select(TrackingSource).where(TrackingSource.code == code).with_for_update())
     if source is None:
         raise HTTPException(404, "Рекламная ссылка не найдена")
+    if "inviter_user_id" in body.model_fields_set and body.inviter_user_id != source.inviter_user_id:
+        await validate_inviter(session, identity, body.inviter_user_id)
     for field, value in body.model_dump(exclude_unset=True).items():
         setattr(source, field, value)
     await session.flush()

@@ -13,7 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from audit import record_audit_event
 from bot import bot
 from core.bootstrap import BUTTONS_CONFIG, MODES_CONFIG
-from core.client_origin import INVITE_REFERRAL, INVITE_UTM, set_client_invite
+from core.client_origin import INVITE_REFERRAL, INVITE_UTM, set_client_campaign, set_client_invite, set_signup_invites
 from database import (
     add_user,
     check_user_exists,
@@ -196,10 +196,19 @@ async def process_start_logic(
         parts = parts[:_MAX_START_PARTS]
 
     campaign = next((part.strip() for part in parts if part.strip().startswith("utm_")), None)
+    set_client_invite(None, None)
+    set_client_campaign(None)
+    set_signup_invites(
+        (kind, part.strip()[len(kind) :].lstrip("_"))
+        for part in parts
+        for kind in ("gift", "referral", "partner")
+        if part.strip().startswith(kind)
+    )
     if campaign:
         if await record_campaign_start(session, campaign):
             user_data = {**user_data, "source_code": campaign}
             set_client_invite(INVITE_UTM, campaign)
+            set_client_campaign(campaign)
         else:
             await message.answer("❌ UTM ссылка не найдена.")
             campaign = None
@@ -217,6 +226,7 @@ async def process_start_logic(
                 await handle_coupon_link(part, message, state, session, admin, user_data)
                 continue
             if "gift" in part:
+                await state.clear()
                 gift_detected = await handle_gift(part, message, state, session, user_data)
                 break
             if "referral" in part:
@@ -225,7 +235,8 @@ async def process_start_logic(
 
     text = "-".join(parts) if parts else (text or "")
 
-    await state.clear()
+    if not gift_detected:
+        await state.clear()
     inserted = None
     if not gift_detected and not await check_user_exists(session, user_data["tg_id"]):
         inserted = await add_user(session=session, **user_data)

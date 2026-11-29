@@ -15,6 +15,7 @@ from database.access.resolution import (
     user_ref_cache_keys,
 )
 from database.cache_purge import defer_purge, is_purge_pending
+from database.invite_attribution import record_source_invitation, telegram_signup_invites
 from database.kassai_autopay import delete_recurring_user_data as delete_kassai_recurring_user_data
 from database.models import (
     BlockedUser,
@@ -77,6 +78,8 @@ async def add_user(
     is_bot: bool = False,
     source_code: str = None,
 ) -> int | None:
+    registration = await telegram_signup_invites(session, tg_id)
+    new_for_source = source_code in (registration or {}).get("utm", ()) if source_code else None
     stmt = (
         insert(User)
         .values(
@@ -88,7 +91,8 @@ async def add_user(
             is_bot=is_bot,
             source_code=source_code,
             source_assigned_at=datetime.utcnow() if source_code else None,
-            source_on_signup=True if source_code else None,
+            source_on_signup=new_for_source,
+            signup_invites=registration,
         )
         .on_conflict_do_nothing(index_elements=["tg_id"])
         .returning(User.id)
@@ -99,6 +103,8 @@ async def add_user(
         return None
     from database.access.resolution import invalidate_uid_cache
 
+    if source_code:
+        await record_source_invitation(session, inserted_id, source_code, on_signup=bool(new_for_source))
     await invalidate_uid_cache(tg_id, inserted_id)
     await cache_set(user_ref_cache_key("user_exists", tg_id), True, USER_EXISTS_CACHE_TTL_SEC)
     logger.info(f"[DB] Новый пользователь добавлен: tg_id={tg_id} id={inserted_id} (source: {source_code})")
@@ -540,9 +546,17 @@ async def upsert_source_if_empty(
 ) -> bool:
     if not source_code:
         return False
+    registration = await telegram_signup_invites(session, tg_id)
+    is_signup = source_code in (registration or {}).get("utm", ())
     stmt = (
         insert(User)
-        .values(tg_id=tg_id, source_code=source_code, source_assigned_at=datetime.utcnow(), source_on_signup=True)
+        .values(
+            tg_id=tg_id,
+            source_code=source_code,
+            source_assigned_at=datetime.utcnow(),
+            source_on_signup=is_signup,
+            signup_invites=registration,
+        )
         .on_conflict_do_update(
             index_elements=["tg_id"],
             set_={
@@ -552,11 +566,13 @@ async def upsert_source_if_empty(
             },
             where=(User.source_code.is_(None)),
         )
-        .returning(User.tg_id)
+        .returning(User.id, User.source_on_signup)
     )
-    res = await session.execute(stmt)
-    changed_tg_id = res.scalar_one_or_none()
-    return changed_tg_id is not None
+    row = (await session.execute(stmt)).one_or_none()
+    if row is None:
+        return False
+    await record_source_invitation(session, row.id, source_code, on_signup=row.source_on_signup)
+    return True
 
 
 async def get_user_language(session: AsyncSession, user_ref: int) -> str | None:
@@ -593,4 +609,7 @@ async def set_source_if_empty(
         .values(source_code=source_code, source_assigned_at=datetime.utcnow(), source_on_signup=on_signup)
         .returning(User.id)
     )
-    return res.scalar_one_or_none() is not None
+    if res.scalar_one_or_none() is None:
+        return False
+    await record_source_invitation(session, user_id, source_code, on_signup=on_signup)
+    return True

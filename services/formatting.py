@@ -25,6 +25,8 @@ def cashback_history_purpose(metadata: dict | None) -> str:
     if not name:
         return "Кэшбек"
     title = f"Кэшбек за {name}"
+    if operation == "gift_create" and meta.get("new_recipient_only"):
+        title = getattr(texts, "CASHBACK_HISTORY_NEW_GIFT", "Кэшбек за активацию подарка новым получателем")
     try:
         rate = float(meta["percent"])
         base = float(meta["base_rub"])
@@ -74,6 +76,15 @@ def format_duration_days(days: int) -> str:
 
 def get_referral_link(user_id: int) -> str:
     return f"https://t.me/{USERNAME_BOT}?start=referral_{user_id}"
+
+
+def referral_new_client_rule() -> str:
+    """Возвращает условие начисления для новых рефералов."""
+    return getattr(
+        texts,
+        "REFERRAL_NEW_CLIENT_RULE",
+        "Бонус начисляется только с оплат клиентов, которые впервые зарегистрировались по ссылке своего прямого реферера.",
+    )
 
 
 def get_telegram_gift_link(gift_id: str) -> str:

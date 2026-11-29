@@ -19,6 +19,8 @@ async def finalize_key_creation(
     callback_query: CallbackQuery,
     old_key_name: str | None = None,
     tariff_id: int | None = None,
+    gift=None,
+    reserved_gift: bool = False,
 ):
     from_user = callback_query.from_user
 
@@ -364,6 +366,13 @@ async def finalize_key_creation(
                 selected_price_rub=int(price_to_charge) if price_to_charge is not None else None,
             )
             session.add(new_key)
+            if gift is not None:
+                from services.gifts import complete_gift_activation, mark_gift_redeemed_if_complete
+
+                if reserved_gift:
+                    await mark_gift_redeemed_if_complete(session, gift, uid, from_user.id)
+                else:
+                    await complete_gift_activation(session, gift, uid, from_user.id)
             if price_to_charge and not skip_balance_charge:
                 await record_paid_purchase(session, billing_user_id, int(price_to_charge), "tariff_purchase", client_id)
             if is_trial:

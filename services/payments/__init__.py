@@ -6,10 +6,11 @@ from typing import TYPE_CHECKING
 from sqlalchemy import select, update
 
 from core.redis_cache import cache_key
-from core.settings.money_config import cashback_quote
+from core.settings.money_config import MONEY_CONFIG, CashbackQuote, cashback_quote
 from database import add_payment
 from database.access.resolution import UserId, resolve_user_optional
 from database.cache_purge import defer_purge
+from database.invite_attribution import is_new_invitation
 from database.keys import invalidate_key_details
 from database.models import Key
 from database.referrals import get_referral_by_referred_id, mark_referral_reward_issued
@@ -33,12 +34,14 @@ async def process_referrals(session: AsyncSession, user_id: int, amount: float) 
         return {}
 
     first_level_referral = await get_referral_by_referred_id(session, UserId(u.id))
-
-    if (
-        CHECK_REFERRAL_REWARD_ISSUED
-        and first_level_referral is not None
-        and bool(first_level_referral.get("reward_issued"))
+    if first_level_referral is None:
+        return {}
+    if MONEY_CONFIG.get("REFERRAL_REWARD_NEW_ONLY") is True and not await is_new_invitation(
+        session, kind="referral", inviter_id=first_level_referral["referrer_user_id"], invitee_id=u.id
     ):
+        return {}
+
+    if CHECK_REFERRAL_REWARD_ISSUED and first_level_referral.get("reward_issued"):
         return {}
 
     max_levels = len(REFERRAL_BONUS_PERCENTAGES)
@@ -65,10 +68,11 @@ async def process_referrals(session: AsyncSession, user_id: int, amount: float) 
     for referrer_id, (bonus, lvl) in bonus_by_chain.items():
         await update_balance(session, referrer_id, float(bonus))
         await add_payment(session, user_id=referrer_id, amount=bonus, payment_system="referral")
+        defer_purge(session, cache_key("referral_stats", referrer_id))
         logger.info(f"Начислен бонус {bonus}₽ пользователю {referrer_id} за уровень {lvl}")
         result_map[referrer_id] = bonus
 
-    if CHECK_REFERRAL_REWARD_ISSUED and result_map and first_level_referral is not None:
+    if CHECK_REFERRAL_REWARD_ISSUED and result_map:
         await mark_referral_reward_issued(session, UserId(u.id))
 
     return result_map
@@ -81,19 +85,20 @@ async def process_cashback(
     *,
     operation: str = "balance_topup",
     reference: str | None = None,
+    quote: CashbackQuote | None = None,
 ) -> float:
     """Зачисляет кэшбэк за операцию по действующей ставке."""
-    quote = cashback_quote(operation, amount)
+    quote = quote or cashback_quote(operation, amount)
     reward = quote.reward_rub
-    if reward <= 0:
+    if reward <= 0 or quote.new_recipient_only:
         return 0.0
 
-    owner = await resolve_user_optional(session, user_id)
-    if owner is None:
-        raise ValueError("Пользователь для начисления кэшбэка не найден")
-    uid = UserId(owner.id)
-    if await update_balance(session, uid, reward) is None:
-        raise ValueError("Не удалось начислить кэшбэк")
+    metadata = cashback_metadata(session, operation, reference, amount, quote)
+    return await credit_cashback(session, user_id, reward, metadata)
+
+
+def cashback_metadata(session, operation: str, reference: str | None, amount: float, quote: CashbackQuote) -> dict:
+    """Сохраняет условия начисления, действовавшие при оплате."""
     metadata = {"operation": operation, "reference": reference, "base_rub": amount, "percent": quote.rate}
     if quote.starts_at:
         metadata["starts_at"] = quote.starts_at.isoformat()
@@ -101,6 +106,17 @@ async def process_cashback(
         metadata["ends_at"] = quote.ends_at.isoformat()
     if operation == "gift_create" and session.info.get("cashback_invoice_id"):
         metadata["invoice_id"] = session.info["cashback_invoice_id"]
+    return metadata
+
+
+async def credit_cashback(session: AsyncSession, user_id: int, reward: int, metadata: dict) -> float:
+    """Зачисляет рассчитанную сумму и записывает её в историю операций."""
+    owner = await resolve_user_optional(session, user_id)
+    if owner is None:
+        raise ValueError("Пользователь для начисления кэшбэка не найден")
+    uid = UserId(owner.id)
+    if await update_balance(session, uid, reward) is None:
+        raise ValueError("Не удалось начислить кэшбэк")
     await add_payment(
         session,
         user_id=uid,
@@ -108,7 +124,7 @@ async def process_cashback(
         payment_system="cashback",
         metadata=metadata,
     )
-    logger.info("Начислен кэшбэк {} ₽ пользователю {} за {}", reward, uid, operation)
+    logger.info("Начислен кэшбэк {} ₽ пользователю {} за {}", reward, uid, metadata["operation"])
     return float(reward)
 
 
@@ -124,6 +140,7 @@ async def record_paid_purchase(
     previous_basis: list | None = None,
     switched: bool = False,
     cashback_withheld_rub: int = 0,
+    quote: CashbackQuote | None = None,
 ) -> int:
     """Учитывает покупку, бонус и его возвращаемую часть в транзакции списания."""
     if amount <= 0 and not previous_basis:
@@ -140,7 +157,9 @@ async def record_paid_purchase(
     reward = 0
     if amount > 0:
         await record_campaign_purchase(session, uid, operation, amount)
-        reward = int(await process_cashback(session, uid, amount, operation=operation, reference=reference))
+        reward = int(
+            await process_cashback(session, uid, amount, operation=operation, reference=reference, quote=quote)
+        )
     if operation == "gift_create" or not (previous_basis or reward):
         return reward
 

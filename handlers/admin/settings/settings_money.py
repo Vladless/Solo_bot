@@ -16,10 +16,15 @@ from settings.buttons import BACK
 from ..panel.headers import menu_text, note, quote, section
 from ..panel.keyboard import AdminPanelCallback
 from .keyboard import MONEY_FIELDS, build_settings_money_kb
+from .settings_descriptions import SETTING_HINTS
 
 
 MONEY_SETTINGS_DESCRIPTION = "Валюты, курс, кэшбэк и наценка на конвертацию."
 _MOSCOW = ZoneInfo("Europe/Moscow")
+_AUDIENCE_SETTINGS = {
+    "settings_gift_audience": "CASHBACK_GIFT_NEW_ONLY",
+    "settings_referral_audience": "REFERRAL_REWARD_NEW_ONLY",
+}
 
 _CASHBACK_OPERATIONS = {
     "balance_topup": "за пополнение баланса",
@@ -61,6 +66,8 @@ def cashback_summary(config: dict, *, at: datetime | None = None) -> str:
         recipient = "отправителю" if operation == "gift_create" else "плательщику"
         percent = str(rule.configured_rate).removesuffix(".0").replace(".", ",")
         detail = f"{label} — {percent} % {recipient}"
+        if rule.new_recipient_only:
+            detail += " после принятия подарка новым клиентом"
         if rule.starts_at or rule.ends_at:
             status = {"active": "Действует", "upcoming": "Запланировано", "expired": "Завершено"}[rule.status]
             detail += f"\n{status} · {cashback_span(rule.starts_at, rule.ends_at)}"
@@ -77,19 +84,32 @@ def cashback_summary(config: dict, *, at: datetime | None = None) -> str:
 @router.callback_query(AdminPanelCallback.filter(F.action == "settings_money"))
 async def open_settings_money(callback: CallbackQuery, state: FSMContext) -> None:
     await state.clear()
-    text = menu_text(
-        "Деньги",
-        MONEY_SETTINGS_DESCRIPTION,
+    await callback.message.edit_text(
+        menu_text("Деньги", MONEY_SETTINGS_DESCRIPTION), reply_markup=build_settings_money_kb(MONEY_CONFIG)
+    )
+    await callback.answer()
+
+
+def _cashback_screen(description: str = "Выберите операции, ставку и период начисления.") -> str:
+    """Собирает описание и действующие условия кэшбэка."""
+    return menu_text(
+        "Кэшбэк",
+        description,
         note("Действующее правило", cashback_summary(MONEY_CONFIG)),
         quote(
-            "Кэшбэк за покупку поступает на баланс после оплаты. Процент считается от списанной суммы после скидок."
+            "Процент считается от списанной суммы после скидок. Условия для подарка фиксируются при оплате."
             if MONEY_CONFIG.get("CASHBACK_MODE") == "purchases"
             else "Процент считается от суммы успешного внешнего пополнения баланса."
         ),
     )
+
+
+@router.callback_query(AdminPanelCallback.filter(F.action == "settings_cashback"))
+async def open_settings_cashback(callback: CallbackQuery, state: FSMContext) -> None:
+    """Открывает настройки кэшбэка."""
+    await state.clear()
     await callback.message.edit_text(
-        text=text,
-        reply_markup=build_settings_money_kb(MONEY_CONFIG),
+        _cashback_screen(), reply_markup=build_settings_money_kb(MONEY_CONFIG, cashback=True)
     )
     await callback.answer()
 
@@ -108,6 +128,26 @@ async def edit_money_field_start(
         return
 
     key = keys[index - 1]
+    back_action = "settings_cashback" if key.startswith("CASHBACK") else "settings_money"
+    back_button = InlineKeyboardButton(text=BACK, callback_data=AdminPanelCallback(action=back_action).pack())
+    if key in _AUDIENCE_SETTINGS.values():
+        await state.clear()
+        action = next(action for action, field in _AUDIENCE_SETTINGS.items() if field == key)
+        rows = [
+            [
+                InlineKeyboardButton(
+                    text=f"✅ {label}" if (MONEY_CONFIG.get(key) is True) == enabled else label,
+                    callback_data=AdminPanelCallback(action=action, page=page).pack(),
+                )
+            ]
+            for page, (enabled, label) in enumerate(((False, "Все"), (True, "Только новые")), 1)
+        ]
+        rows.append([back_button])
+        await callback.message.edit_text(
+            menu_text(MONEY_FIELDS[key], SETTING_HINTS[key]), reply_markup=InlineKeyboardMarkup(inline_keyboard=rows)
+        )
+        await callback.answer()
+        return
     if key == "CASHBACK_MODE":
         await state.clear()
         modes = (("payments", "За пополнения"), ("purchases", "За покупки"))
@@ -122,7 +162,7 @@ async def edit_money_field_start(
                     callback_data=AdminPanelCallback(action="settings_money_cashback_set", page=page).pack(),
                 )
             ])
-        rows.append([InlineKeyboardButton(text=BACK, callback_data=AdminPanelCallback(action="settings_money").pack())])
+        rows.append([back_button])
         await callback.message.edit_text(
             menu_text("Начислять кэшбэк", "Выбор сразу изменит режим начисления.", *previews),
             reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
@@ -148,16 +188,7 @@ async def edit_money_field_start(
     else:
         text = menu_text("Новое значение", "Пришлите значение.")
 
-    keyboard = InlineKeyboardMarkup(
-        inline_keyboard=[
-            [
-                InlineKeyboardButton(
-                    text="Отмена",
-                    callback_data=AdminPanelCallback(action="settings_money").pack(),
-                )
-            ]
-        ]
-    )
+    keyboard = InlineKeyboardMarkup(inline_keyboard=[[back_button]])
     if key in CASHBACK_RATE_FIELDS.values():
         keyboard.inline_keyboard.insert(
             0,
@@ -234,9 +265,25 @@ async def save_cashback_window(message: Message, state: FSMContext, session: Asy
         return
     await state.clear()
     await message.answer(
-        menu_text("Деньги", "Период сохранён.", note("Действующее правило", cashback_summary(MONEY_CONFIG))),
-        reply_markup=build_settings_money_kb(MONEY_CONFIG),
+        _cashback_screen("Период сохранён."),
+        reply_markup=build_settings_money_kb(MONEY_CONFIG, cashback=True),
     )
+
+
+@router.callback_query(AdminPanelCallback.filter(F.action.in_(tuple(_AUDIENCE_SETTINGS))))
+async def set_reward_audience(
+    callback: CallbackQuery, callback_data: AdminPanelCallback, state: FSMContext, session: AsyncSession
+) -> None:
+    """Сохраняет выбранную аудиторию начисления."""
+    if callback_data.page not in (1, 2):
+        await callback.answer("Некорректная аудитория", show_alert=True)
+        return
+    key = _AUDIENCE_SETTINGS[callback_data.action]
+    await update_money_config(session, {key: callback_data.page == 2})
+    if key == "CASHBACK_GIFT_NEW_ONLY":
+        await open_settings_cashback(callback, state)
+    else:
+        await open_settings_money(callback, state)
 
 
 @router.callback_query(AdminPanelCallback.filter(F.action == "settings_money_cashback_set"))
@@ -248,7 +295,7 @@ async def set_cashback_mode(
         await callback.answer("Некорректный режим", show_alert=True)
         return
     await update_money_config(session, {"CASHBACK_MODE": mode})
-    await open_settings_money(callback, state)
+    await open_settings_cashback(callback, state)
 
 
 @router.message(MoneySettingsState.waiting_value)
@@ -297,13 +344,14 @@ async def edit_money_field_save(
     try:
         await update_money_config(session, {key: value})
     except ValueError as exc:
-        await message.answer(menu_text("Деньги", str(exc)))
+        await message.answer(menu_text("Кэшбэк" if key.startswith("CASHBACK") else "Деньги", str(exc)))
         return
     await state.clear()
 
+    cashback = key.startswith("CASHBACK")
     await message.answer(
-        menu_text("Деньги", "Настройки сохранены.", note("Действующее правило", cashback_summary(MONEY_CONFIG))),
-        reply_markup=build_settings_money_kb(MONEY_CONFIG),
+        _cashback_screen("Настройки сохранены.") if cashback else menu_text("Деньги", "Настройки сохранены."),
+        reply_markup=build_settings_money_kb(MONEY_CONFIG, cashback=cashback),
     )
 
 

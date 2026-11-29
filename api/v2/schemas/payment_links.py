@@ -44,6 +44,7 @@ class PaymentLinkCreateResponse(BaseModel):
 class GiftCashbackReceipt(BaseModel):
     gift_id: str
     amount_rub: int
+    pending_cashback_rub: int = 0
 
 
 class PaymentLinkStatusResponse(BaseModel):

@@ -49,7 +49,12 @@ async def attribute_source_if_known(
 
 
 async def create_tracking_source(
-    session: AsyncSession, name: str, code: str, type_: str, created_by: int | None, **parameters: str | None
+    session: AsyncSession,
+    name: str,
+    code: str,
+    type_: str,
+    created_by: int | None,
+    **parameters: str | int | bool | None,
 ) -> TrackingSource | None:
     """Создаёт рекламную ссылку, если её код свободен."""
     stmt = (

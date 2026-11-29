@@ -7,6 +7,7 @@ from .gifts import Gift, GiftUsage
 from .identity import Identity
 from .identity_notif_prefs import IdentityNotifPref
 from .identity_session import IdentitySession
+from .invitations import InvitationEvent
 from .kassai_autopay import KassaIAutopayAttempt, KassaISavedMethod, KassaISubscription
 from .key_panel_cleanup import KeyPanelCleanup
 from .keys import Key, KeyTrafficHistory, KeyTrafficHourly
@@ -65,6 +66,7 @@ __all__ = [
     "Identity",
     "IdentityNotifPref",
     "IdentitySession",
+    "InvitationEvent",
     "User",
     "ManualBan",
     "TemporaryData",

@@ -21,6 +21,7 @@ async def store_gift_link(
     selected_device_limit: int | None = None,
     selected_traffic_gb: int | None = None,
     selected_price_rub: int | None = None,
+    cashback_offer: dict | None = None,
 ) -> bool:
     u = await resolve_user_optional(session, sender_legacy_ref)
     if u is None:
@@ -41,6 +42,7 @@ async def store_gift_link(
         selected_device_limit=selected_device_limit,
         selected_traffic_gb=selected_traffic_gb,
         selected_price_rub=selected_price_rub,
+        cashback_offer=cashback_offer,
     )
     await session.execute(stmt)
     logger.info(
@@ -53,7 +55,9 @@ async def store_gift_link(
 
 async def get_gift_locked(session: AsyncSession, gift_id: str) -> Gift | None:
     """Блокирует подарок для безопасной активации."""
-    result = await session.execute(select(Gift).where(Gift.gift_id == gift_id).with_for_update())
+    result = await session.execute(
+        select(Gift).where(Gift.gift_id == gift_id).with_for_update().execution_options(populate_existing=True)
+    )
     return result.scalar_one_or_none()
 
 

@@ -631,7 +631,23 @@ async def gift_cashback_for_invoice(session: AsyncSession, owner_id: int, invoic
             )
         )
     ).one_or_none()
-    return {"gift_id": row.gift_id, "amount_rub": int(row.amount)} if row else None
+    if row:
+        return {"gift_id": row.gift_id, "amount_rub": int(row.amount)}
+    pending = await session.scalar(
+        select(Gift).where(
+            Gift.sender_user_id == owner_id,
+            Gift.cashback_offer["metadata"]["invoice_id"].as_string() == invoice_id,
+            Gift.cashback_offer["status"].as_string() == "pending",
+            or_(Gift.expiry_time.is_(None), Gift.expiry_time > datetime.utcnow()),
+        )
+    )
+    if pending:
+        return {
+            "gift_id": pending.gift_id,
+            "amount_rub": 0,
+            "pending_cashback_rub": pending.cashback_offer["reward_rub"],
+        }
+    return None
 
 
 async def get_payment_by_payment_id(session: AsyncSession, pid: str) -> dict | None:

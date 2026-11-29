@@ -13,6 +13,7 @@ from sqlalchemy import (
     Numeric,
     String,
     Text,
+    false,
 )
 
 from ._base import Base, DictLikeMixin
@@ -48,6 +49,7 @@ class User(DictLikeMixin, Base):
         index=True,
     )
     source_assigned_at = Column(DateTime, nullable=True)
+    signup_invites = Column(JSON(none_as_null=True), nullable=True)
     source_on_signup = Column(Boolean, nullable=True)
     legal_accepted_at = Column(DateTime, nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow, index=True)
@@ -103,6 +105,13 @@ class TrackingSource(DictLikeMixin, Base):
     utm_content = Column(String(64))
     utm_term = Column(String(64))
     bot_starts = Column(BigInteger, nullable=False, server_default="0")
+    new_only = Column(Boolean, nullable=False, server_default=false())
+    inviter_user_id = Column(
+        BigInteger,
+        ForeignKey("users.id", ondelete="SET NULL", use_alter=True, name="fk_tracking_source_inviter"),
+        nullable=True,
+        index=True,
+    )
     created_by = Column(BigInteger)
     created_at = Column(DateTime, default=datetime.utcnow)
 

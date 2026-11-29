@@ -15,7 +15,7 @@ from aiogram.utils.keyboard import InlineKeyboardBuilder
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from bot import bot
-from core.bootstrap import BUTTONS_CONFIG, MODES_CONFIG
+from core.bootstrap import BUTTONS_CONFIG, MODES_CONFIG, MONEY_CONFIG
 from database import (
     add_referral,
     add_user,
@@ -25,7 +25,7 @@ from database import (
 from database.access.resolution import TelegramId, UserId, resolve_user_optional
 from database.tariffs import get_tariffs
 from logger import logger
-from services.formatting import format_days, get_referral_link
+from services.formatting import format_days, get_referral_link, referral_new_client_rule
 from services.payments.currency_rates import format_for_user
 from services.tariffs.trial import select_trial_tariff
 from settings.buttons import BACK, INVITE, MAIN_MENU, QR, TOP_FIVE
@@ -96,6 +96,8 @@ async def invite_handler(callback_query_or_message: Message | CallbackQuery, ses
         bonus=total_bonus_text,
     )
     image_path = os.path.join("img", "pic_invite.jpg")
+    if MONEY_CONFIG.get("REFERRAL_REWARD_NEW_ONLY") is True:
+        invite_message += f"\n\n<i>{referral_new_client_rule()}</i>"
 
     inline_mode_enabled = bool(MODES_CONFIG.get("INLINE_MODE_ENABLED", INLINE_MODE))
 

@@ -43,6 +43,14 @@ def _schedule(quote: CashbackQuote) -> str:
     return template.format(schedule=" ".join(terms))
 
 
+def _new_recipient_rule() -> str:
+    """Поясняет отправителю условие первой регистрации."""
+    return getattr(
+        texts, "CASHBACK_GIFT_NEW_RULE",
+        "Отправитель получит кэшбек, когда получатель впервые зарегистрируется по ссылке этого подарка и активирует его.",
+    )
+
+
 def cashback_rules() -> str:
     """Показывает ставки и сроки акций до выбора суммы покупки."""
     rules = []
@@ -55,6 +63,8 @@ def cashback_rules() -> str:
         line = f"{label} {schedule}" if schedule else label
         if quote.status in {"upcoming", "expired"}:
             line += " " + getattr(texts, "CASHBACK_INACTIVE_NOW", "Сейчас 0 ₽.")
+        if quote.new_recipient_only:
+            line += " " + _new_recipient_rule()
         rules.append(line)
     if not rules:
         return ""
@@ -93,7 +103,8 @@ def cashback_preview(operation: str, amount: float, *, topup_rub: float | None =
         template = getattr(
             texts, "CASHBACK_OUTSIDE_OFFER", "Сейчас кэшбек {operation} — 0 ₽. Ставка акции {rate}%. {schedule}"
         )
-        return template.format(operation=_OPERATIONS[operation], rate=_amount(quote.configured_rate), schedule=schedule)
+        line = template.format(operation=_OPERATIONS[operation], rate=_amount(quote.configured_rate), schedule=schedule)
+        return line + " " + _new_recipient_rule() if quote.new_recipient_only and quote.status == "upcoming" else line
     recipient = "на ваш баланс как отправителя" if operation == "gift_create" else "на ваш баланс"
     template = getattr(
         texts, "CASHBACK_PURCHASE_PREVIEW",
@@ -103,6 +114,8 @@ def cashback_preview(operation: str, amount: float, *, topup_rub: float | None =
         operation=_OPERATIONS[operation], recipient=recipient, base=_amount(max(0, amount)),
         rate=_amount(quote.rate), reward=_amount(quote.reward_rub),
     )
+    if quote.new_recipient_only:
+        line += " " + _new_recipient_rule()
     if amount > 0 and quote.reward_rub == 0:
         line += " " + getattr(texts, "CASHBACK_ROUNDING", "Сумма округляется до целого рубля.")
     if schedule:
@@ -121,13 +134,26 @@ def with_cashback(
     return f"{text}\n\n{preview}" if preview else text
 
 
-def gift_cashback_receipt(text: str, reward: int | None) -> str:
-    """Добавляет в карточку подарка фактическое зачисление отправителю."""
-    if reward is None:
+def gift_cashback_label(status: str, reward: int) -> str:
+    """Показывает обещанный кэшбэк либо результат активации."""
+    labels = {
+        "credited": ("CASHBACK_GIFT_RECEIPT", "На ваш баланс начислен кэшбек за подарок — <b>{reward} ₽</b>."),
+        "pending": ("CASHBACK_GIFT_PENDING", "Кэшбек <b>{reward} ₽</b> поступит на ваш баланс, когда новый получатель зарегистрируется по ссылке этого подарка и активирует его."),
+        "ineligible": ("CASHBACK_GIFT_INELIGIBLE", "Кэшбек не начислен. Получатель уже был зарегистрирован или пришёл по другой ссылке."),
+        "expired": ("CASHBACK_GIFT_EXPIRED", "Срок активации истёк. Кэшбек не начислен."),
+    }
+    key, fallback = labels[status]
+    return getattr(texts, key, fallback).format(reward=_amount(reward))
+
+
+def gift_cashback_receipt(text: str, reward: int | None, pending: int | None = None) -> str:
+    """Добавляет в карточку подарка результат расчёта бонуса."""
+    if pending and pending > 0:
+        label = gift_cashback_label("pending", pending)
+    elif reward is None:
         return text
-    if reward > 0:
-        template = getattr(
-            texts, "CASHBACK_GIFT_RECEIPT", "На ваш баланс начислен кэшбек за подарок — <b>{reward} ₽</b>."
-        )
-        return f"{text}\n\n{template.format(reward=_amount(reward))}"
-    return f"{text}\n\n" + getattr(texts, "CASHBACK_GIFT_RECEIPT_ZERO", "Кэшбек за этот подарок — 0 ₽.")
+    elif reward > 0:
+        label = gift_cashback_label("credited", reward)
+    else:
+        label = getattr(texts, "CASHBACK_GIFT_RECEIPT_ZERO", "Кэшбек за этот подарок — 0 ₽.")
+    return f"{text}\n\n{label}"

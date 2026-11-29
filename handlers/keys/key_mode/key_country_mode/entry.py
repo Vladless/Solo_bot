@@ -24,6 +24,7 @@ async def key_country_mode(
     selected_traffic_gb: int | None = None,
     selected_price_rub: int | None = None,
     skip_balance_charge: bool | None = None,
+    gift_id: str | None = None,
 ):
     target_message = None
     safe_to_edit = False
@@ -157,7 +158,10 @@ async def key_country_mode(
                 "tariff_id": int(plan),
                 "servers": available_servers,
                 "checkout": checkout,
-                "gift_receipt": data.get("country_gift_receipt") if checkout["skip_balance_charge"] else None,
+                "gift_id": gift_id,
+                "gift_receipt": data.get("country_gift_receipt")
+                if checkout["skip_balance_charge"] and not gift_id
+                else None,
             }
         )
         await state.update_data(country_gift_receipt=None)
@@ -231,6 +235,8 @@ async def handle_country_selection(callback_query: CallbackQuery, session: Any, 
             pass
         return
 
+    gift = None
+    reserved = False
     if old_key_name:
         expiry_time = datetime.now(moscow_tz)
         await state.update_data(creating_key=True)
@@ -250,6 +256,22 @@ async def handle_country_selection(callback_query: CallbackQuery, session: Any, 
             ):
                 await callback_query.message.answer("❌ Некорректные данные. Попробуйте снова.")
                 return
+        gift_id = purchase.get("gift_id") or (receipt and receipt["gift_id"])
+        if gift_id:
+            from database.gifts import get_gift_locked
+            from services.gifts import gift_claim_error
+
+            gift = await get_gift_locked(session, gift_id)
+            owner = await resolve_user_optional(session, tg_id)
+            if not gift or not owner or gift.tariff_id != tariff_id:
+                await callback_query.message.answer("Подарок недоступен.")
+                return
+            reserved = bool(receipt)
+            if not reserved:
+                error = await gift_claim_error(session, gift, owner.id)
+                if error:
+                    await callback_query.message.answer(error)
+                    return
         claim_key = f"country_purchase:{int(tg_id)}:{data[2]}"
         if isinstance(state.storage, MemoryStorage):
             already_used = check_and_increment(claim_key, 1, 900) > 1
@@ -279,6 +301,8 @@ async def handle_country_selection(callback_query: CallbackQuery, session: Any, 
             callback_query=callback_query,
             old_key_name=old_key_name,
             tariff_id=tariff_id,
+            gift=gift,
+            reserved_gift=reserved,
         )
     finally:
         fsm_data = await state.get_data()

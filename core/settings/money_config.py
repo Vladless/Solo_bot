@@ -93,6 +93,7 @@ class CashbackQuote:
     starts_at: datetime | None
     ends_at: datetime | None
     status: str
+    new_recipient_only: bool = False
 
 
 def cashback_quote(
@@ -129,7 +130,8 @@ def cashback_quote(
                 status = "active"
     rate = configured if status == "active" else 0.0
     reward = round(amount * (rate / 100)) if rate and amount > 0 else 0
-    return CashbackQuote(mode, rate, reward, configured, starts_at, ends_at, status)
+    new_recipient_only = operation == "gift_create" and config.get("CASHBACK_GIFT_NEW_ONLY") is True
+    return CashbackQuote(mode, rate, reward, configured, starts_at, ends_at, status, new_recipient_only)
 
 
 def cashback_rate(operation: str, *, config: dict[str, Any] | None = None, at: datetime | None = None) -> float:
@@ -142,6 +144,9 @@ def validate_cashback_settings(values: dict[str, Any]) -> dict[str, Any]:
     clean = values.copy()
     if "CASHBACK_MODE" in clean and clean["CASHBACK_MODE"] not in ("payments", "purchases"):
         raise ValueError("Неизвестный режим кэшбэка")
+    for key in ("CASHBACK_GIFT_NEW_ONLY", "REFERRAL_REWARD_NEW_ONLY"):
+        if key in clean and not isinstance(clean[key], bool):
+            raise ValueError("Выберите аудиторию вознаграждения переключателем")
     for key in CASHBACK_RATE_FIELDS.values():
         if key not in clean:
             continue

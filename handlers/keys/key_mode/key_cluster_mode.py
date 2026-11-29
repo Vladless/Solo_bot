@@ -232,6 +232,7 @@ async def key_cluster_mode(
     selected_price_rub: int | None = None,
     skip_balance_charge: bool | None = None,
     is_trial: bool | None = None,
+    gift_id: str | None = None,
 ):
     target_message = None
     safe_to_edit = False
@@ -369,6 +370,15 @@ async def key_cluster_mode(
                     operation, billing_user_id, int(price_to_charge), "tariff_purchase", created_client_id
                 )
 
+            if gift_id:
+                from database.gifts import get_gift_locked
+                from services.gifts import complete_gift_activation
+
+                gift = await get_gift_locked(operation, gift_id)
+                if gift is None:
+                    raise ValueError("Подарок не найден")
+                await complete_gift_activation(operation, gift, uid, tg_notify)
+
             final_link = key_record.get("link", "")
 
             if is_trial:
@@ -421,3 +431,4 @@ async def key_cluster_mode(
 
     if state:
         await state.clear()
+    return True

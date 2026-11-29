@@ -6,13 +6,15 @@ from datetime import datetime, timedelta
 from sqlalchemy import and_, delete, func, or_, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from core.client_origin import client_campaign, client_campaigns, client_origin
+from core.client_origin import client_campaigns, client_origin
 from core.executor import run_cpu, run_io
 from database import identity_sessions as _idsess
 from database.access.identity_cache import invalidate_identity_cache
 from database.access.resolution import TelegramId, UserId, get_user_by_tg_id
 from database.access.tg_mirror import freeze_legacy_tg_owner, refresh_tg_mirrors_for_user, release_tg_mirrors
 from database.admins import is_configured_web_admin
+from database.invitations import merge_invitation_users
+from database.invite_attribution import capture_signup_invites, transfer_signup_partner_owner
 from database.kassai_autopay import transfer_recurring_user_data as transfer_kassai_recurring_user_data
 from database.models import (
     Admin,
@@ -106,6 +108,9 @@ async def create_identity(
         email=email.strip().lower() if email else None,
         tg_id=tg_id,
         signup_origin=client_origin(),
+        signup_invites=(
+            billing_user.signup_invites if tg_id and billing_user is not None else await capture_signup_invites(session)
+        ),
     )
     session.add(identity)
     await session.flush()
@@ -207,7 +212,7 @@ async def _claim_verified_email(session: AsyncSession, email: str) -> Identity:
         else:
             await _confirm_independent_email_ownership(session, identity)
     if identity is None:
-        identity = Identity(email=email, email_verified=True)
+        identity = Identity(email=email, email_verified=True, signup_invites=await capture_signup_invites(session))
         session.add(identity)
     await session.flush()
     return identity
@@ -236,7 +241,11 @@ async def _get_or_create_oauth_identity(
             identity.email_verified = True
             await session.flush()
         return identity
-    identity = await _claim_verified_email(session, email_clean) if email_clean else Identity()
+    identity = (
+        await _claim_verified_email(session, email_clean)
+        if email_clean
+        else Identity(signup_invites=await capture_signup_invites(session))
+    )
     if getattr(identity, field) not in (None, subject):
         raise ValueError("Email is already linked to another OAuth account")
     setattr(identity, field, subject)
@@ -408,20 +417,20 @@ async def change_identity_password(
     return None
 
 
-async def _attribute_client_campaign(session: AsyncSession, user_id: int | None, *, on_signup: bool = False) -> None:
-    """Закрепляет рекламный источник посетителя сайта за клиентом."""
-    campaign = client_campaign()
-    if not campaign or user_id is None:
+async def _attribute_client_campaign(session: AsyncSession, user_id: int, *, registration: dict | None = None) -> None:
+    """Закрепляет первую известную метку регистрации или текущего визита."""
+    signup_codes = tuple((registration or {}).get("utm", ()))
+    candidates = tuple(dict.fromkeys((*signup_codes, *client_campaigns())))
+    if not candidates:
         return
     from database.tracking_sources import attribute_source_if_known
 
-    candidates = client_campaigns()
+    campaign = candidates[0]
     if len(candidates) > 1:
         known = set(await session.scalars(select(TrackingSource.code).where(TrackingSource.code.in_(candidates))))
         campaign = next((code for code in candidates if code in known), None)
-        if campaign is None:
-            return
-    await attribute_source_if_known(session, UserId(user_id), campaign, on_signup=on_signup)
+    if campaign:
+        await attribute_source_if_known(session, UserId(user_id), campaign, on_signup=campaign in signup_codes)
 
 
 async def ensure_billing_user_for_identity(session: AsyncSession, identity: Identity) -> int:
@@ -433,7 +442,7 @@ async def ensure_billing_user_for_identity(session: AsyncSession, identity: Iden
         created = False
         if not await check_user_exists(session, tid):
             inserted = await add_user(session, tid)
-            if inserted is not None and client_campaign():
+            if inserted is not None:
                 previous = await session.scalar(select(User.id).where(User.identity_id == identity.id).limit(1))
                 created = previous is None
         ur = await session.execute(
@@ -446,7 +455,7 @@ async def ensure_billing_user_for_identity(session: AsyncSession, identity: Iden
             await session.execute(update(User).where(User.id == u.id).values(identity_id=identity.id))
         await _consolidate_billing_users(session, identity, u.id)
         if not u.source_code:
-            await _attribute_client_campaign(session, u.id, on_signup=created)
+            await _attribute_client_campaign(session, u.id, registration=u.signup_invites if created else None)
         return UserId(u.id)
     res = await session.execute(
         select(User).where(User.identity_id == identity.id).order_by(User.id).execution_options(populate_existing=True)
@@ -473,10 +482,10 @@ async def ensure_billing_user_for_identity(session: AsyncSession, identity: Iden
         if not row.source_code:
             await _attribute_client_campaign(session, row.id)
         return UserId(row.id)
-    new_u = User(identity_id=identity.id, tg_id=None)
+    new_u = User(identity_id=identity.id, tg_id=None, signup_invites=identity.signup_invites)
     session.add(new_u)
     await session.flush()
-    await _attribute_client_campaign(session, new_u.id, on_signup=True)
+    await _attribute_client_campaign(session, new_u.id, registration=identity.signup_invites)
     try:
         from services.admin_notify import notify_new_client
 
@@ -603,15 +612,30 @@ async def _transfer_user_data(
         for field in ("username", "first_name", "last_name", "language_code", "source_code")
         if not getattr(target, field) and getattr(source, field)
     }
+    source_first = source.created_at is not None and (
+        target.created_at is None or source.created_at < target.created_at
+    )
+    later_id = None
+    if source.created_at != target.created_at:
+        later_id = dst_uid if source_first else src_uid
+    if source_first:
+        values["signup_invites"] = source.signup_invites
+    await merge_invitation_users(session, src_uid, dst_uid, later_user_id=later_id)
+    await session.execute(
+        update(TrackingSource).where(TrackingSource.inviter_user_id == src_uid).values(inviter_user_id=dst_uid)
+    )
     if "source_code" in values:
         values["source_assigned_at"] = source.source_assigned_at
-        values["source_on_signup"] = source.source_on_signup
+        values["source_on_signup"] = False if later_id == src_uid else source.source_on_signup
+    elif target.source_code and later_id == dst_uid and target.source_on_signup:
+        values["source_on_signup"] = bool(source.source_code == target.source_code and source.source_on_signup)
     for field in ("created_at", "legal_accepted_at"):
         src_value, dst_value = getattr(source, field), getattr(target, field)
         if src_value is not None and (dst_value is None or src_value < dst_value):
             values[field] = src_value
     if values:
         await session.execute(update(User).where(User.id == dst_uid).values(**values))
+    await transfer_signup_partner_owner(session, src_uid, dst_uid)
     await invalidate_identity_cache(session, identity_ids=(dst_identity_id,), user_ids=(src_uid, dst_uid))
     await session.execute(update(Key).where(Key.user_id == src_uid).values(user_id=dst_uid))
     await session.execute(update(Payment).where(Payment.user_id == src_uid).values(user_id=dst_uid))
@@ -826,6 +850,9 @@ def _can_merge_identity_channels(source: Identity, target: Identity) -> bool:
 async def _transfer_identity_data(session: AsyncSession, source: Identity, target: Identity) -> None:
     """Переносит сессии и историю объединяемой идентичности."""
     await invalidate_identity_cache(session, identity_ids=(source.id, target.id))
+    if source.created_at and (not target.created_at or source.created_at < target.created_at):
+        target.signup_invites = source.signup_invites
+        target.created_at = source.created_at
     channels = {field: getattr(source, field) for field in ("google_sub", "yandex_sub")}
     source.email = None
     source.tg_id = None
@@ -949,6 +976,8 @@ async def merge_billing_user_into_telegram(
             balance=0.0,
             trial=int(billing.trial or 0),
             preferred_currency=billing.preferred_currency or "RUB",
+            signup_invites=billing.signup_invites,
+            created_at=billing.created_at,
             source_code=billing.source_code,
             source_assigned_at=billing.source_assigned_at,
             source_on_signup=billing.source_on_signup,
@@ -1159,7 +1188,14 @@ async def get_or_create_identity_for_tg(session: AsyncSession, tg_id: int) -> Id
     ).scalar_one_or_none()
     if billing_user is not None and billing_user.identity_id is not None:
         raise ValueError("Identity has a foreign Telegram owner")
-    identity = Identity(tg_id=tg_id, is_admin=is_admin, signup_origin=client_origin())
+    identity = Identity(
+        tg_id=tg_id,
+        is_admin=is_admin,
+        signup_origin=client_origin(),
+        signup_invites=(
+            billing_user.signup_invites if billing_user is not None else await capture_signup_invites(session)
+        ),
+    )
     session.add(identity)
     await session.flush()
     await session.execute(User.__table__.update().where(User.tg_id == tg_id).values(identity_id=identity.id))

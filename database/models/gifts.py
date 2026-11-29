@@ -2,7 +2,7 @@ import uuid
 
 from datetime import datetime
 
-from sqlalchemy import BigInteger, Boolean, Column, DateTime, ForeignKey, Integer, String
+from sqlalchemy import JSON, BigInteger, Boolean, Column, DateTime, ForeignKey, Integer, String
 from sqlalchemy.orm import Mapped, mapped_column
 
 from ._base import Base, DictLikeMixin
@@ -28,6 +28,7 @@ class Gift(DictLikeMixin, Base):
     selected_device_limit = Column(Integer, nullable=True)
     selected_traffic_gb = Column(Integer, nullable=True)
     selected_price_rub = Column(Integer, nullable=True)
+    cashback_offer: Mapped[dict | None] = mapped_column(JSON(none_as_null=True))
 
 
 class GiftUsage(DictLikeMixin, Base):

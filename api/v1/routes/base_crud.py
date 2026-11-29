@@ -17,6 +17,7 @@ from core.redis_cache import cache_key
 from database.access.identity_cache import invalidate_identity_cache
 from database.access.resolution import TelegramId, resolve_user_optional
 from database.cache_purge import defer_purge
+from database.invite_attribution import record_source_invitation
 from database.models import Admin, TrackingSource, User
 from database.tariffs import delete_tariff, invalidate_tariff_cache
 from services.formatting import get_site_gift_link, get_telegram_gift_link
@@ -61,13 +62,13 @@ def to_schema(schema_response: type, obj: object):
     return schema_response.model_validate(obj, from_attributes=True)
 
 
-async def stamp_user_source(session: AsyncSession, obj, data: dict, *, creating: bool = False) -> None:
+async def stamp_user_source(session: AsyncSession, obj, data: dict, *, creating: bool = False) -> bool:
     """Фиксирует время назначения метки через административный API."""
     if not isinstance(obj, User) or "source_code" not in data:
-        return
+        return False
     code = data["source_code"]
     if not creating and obj.source_code == code:
-        return
+        return False
     if code is not None:
         known = await session.scalar(
             select(TrackingSource.id).where(TrackingSource.code == code).with_for_update(read=True, key_share=True)
@@ -75,7 +76,8 @@ async def stamp_user_source(session: AsyncSession, obj, data: dict, *, creating:
         if known is None:
             raise HTTPException(422, "Неизвестный источник клиента")
     obj.source_assigned_at = datetime.utcnow() if code is not None else None
-    obj.source_on_signup = creating if code is not None else None
+    obj.source_on_signup = False if code is not None else None
+    return code is not None
 
 
 def generate_crud_router(
@@ -192,9 +194,11 @@ def generate_crud_router(
             if "days" in data and data["days"] == 0:
                 data["days"] = None
             obj = model(**data)
-            await stamp_user_source(session, obj, data, creating=True)
+            assigned = await stamp_user_source(session, obj, data, creating=True)
             session.add(obj)
             await session.flush()
+            if assigned:
+                await record_source_invitation(session, obj.id, obj.source_code, on_signup=False)
             if model.__name__ == "User":
                 await invalidate_identity_cache(session, user_ids=(obj.id,))
             await session.refresh(obj)
@@ -229,11 +233,13 @@ def generate_crud_router(
 
             validated = schema_update.model_validate(payload)
             values = validated.model_dump(exclude_unset=True)
-            await stamp_user_source(session, obj, values)
+            assigned = await stamp_user_source(session, obj, values)
             for k, v in values.items():
                 setattr(obj, k, v)
 
             await session.flush()
+            if assigned:
+                await record_source_invitation(session, obj.id, obj.source_code, on_signup=False)
             if model.__name__ == "User":
                 await invalidate_identity_cache(session, user_ids=(obj.id,))
             elif model.__name__ == "Tariff":

@@ -305,11 +305,13 @@ def build_settings_single_subscription_kb(modes_state: dict[str, bool]) -> Inlin
     )
 
 
-def build_settings_money_kb(money_state: dict[str, object]) -> InlineKeyboardMarkup:
+def build_settings_money_kb(money_state: dict[str, object], *, cashback: bool = False) -> InlineKeyboardMarkup:
     builder = InlineKeyboardBuilder()
 
     field_keys = list(MONEY_FIELDS.keys())
     for index, key in enumerate(field_keys, start=1):
+        if key.startswith("CASHBACK") != cashback:
+            continue
         title = MONEY_FIELDS[key]
         value = money_state.get(key)
 
@@ -320,6 +322,11 @@ def build_settings_money_kb(money_state: dict[str, object]) -> InlineKeyboardMar
                 value_text = str(value)
         elif key == "CASHBACK_MODE":
             value_text = "за покупки" if value == "purchases" else "за пополнения"
+        elif key in ("CASHBACK_GIFT_NEW_ONLY", "REFERRAL_REWARD_NEW_ONLY"):
+            if key == "CASHBACK_GIFT_NEW_ONLY" and money_state.get("CASHBACK_MODE") != "purchases":
+                continue
+            title = "Получатели подарка" if key == "CASHBACK_GIFT_NEW_ONLY" else "Реферальные бонусы"
+            value_text = "только новые" if value is True else "все"
         elif key in CASHBACK_RATE_FIELDS.values():
             purchases = money_state.get("CASHBACK_MODE") == "purchases"
             if purchases == (key == "CASHBACK"):
@@ -343,6 +350,12 @@ def build_settings_money_kb(money_state: dict[str, object]) -> InlineKeyboardMar
             ).pack(),
         )
 
+    if cashback:
+        builder.button(text=BACK, callback_data=AdminPanelCallback(action="settings_money").pack())
+        builder.adjust(1)
+        return builder.as_markup()
+
+    builder.button(text="Кэшбэк", callback_data=AdminPanelCallback(action="settings_cashback").pack())
     mode, one_screen = get_currency_mode()
     if mode == "RUB+USD" and one_screen:
         mode_text = "RUB+USD (одним экраном)"

@@ -171,6 +171,8 @@ MONEY_FIELDS: Final[dict[str, str]] = {
     "CASHBACK_RENEWAL_PERCENT": "Продление (%)",
     "CASHBACK_GIFT_PERCENT": "Покупка подарка (%)",
     "CASHBACK_ADDONS_PERCENT": "Докупка опций (%)",
+    "CASHBACK_GIFT_NEW_ONLY": "Кэшбэк только за новых получателей подарка",
+    "REFERRAL_REWARD_NEW_ONLY": "Реферальный бонус только за новых клиентов",
 }
 
 TARIFFS_TITLES: Final[dict[str, str]] = {

@@ -20,7 +20,7 @@ from api.v2.schemas.web_public import (
     ReferralTopEntryResponse,
     ReferralTopResponse,
 )
-from core.bootstrap import BUTTONS_CONFIG
+from core.bootstrap import BUTTONS_CONFIG, MONEY_CONFIG
 from database import (
     add_referral,
     get_referral_by_referred_id,
@@ -30,6 +30,7 @@ from database import (
 from database.access.resolution import TelegramId, UserId, public_tg_id, resolve_user_optional
 from database.models import Referral
 from database.referrals import get_referral_position, get_top_referrals
+from services.formatting import referral_new_client_rule
 from settings.config import (
     CHECK_REFERRAL_REWARD_ISSUED,
     REFERRAL_BONUS_PERCENTAGES,
@@ -218,6 +219,8 @@ async def referral_conditions(
         "Реферальную связь можно применить только один раз.",
         "Размер бонуса зависит от уровня реферальной программы.",
     ]
+    if MONEY_CONFIG.get("REFERRAL_REWARD_NEW_ONLY") is True:
+        rules.insert(0, referral_new_client_rule())
     return ReferralConditionsResponse(
         title="Условия реферальной программы",
         summary=f"Режим начисления: {bonus_mode_label}.",

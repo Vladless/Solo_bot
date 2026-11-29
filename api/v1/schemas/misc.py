@@ -141,6 +141,8 @@ class TrackingEntryPage(BaseModel):
 
 
 class TrackingSourceResponse(BaseModel):
+    new_only: bool = False
+    inviter_user_id: int | None = None
     id: int
     name: str
     code: str

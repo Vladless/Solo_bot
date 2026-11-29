@@ -20,6 +20,7 @@ from database import create_tracking_source, get_tracking_source_stats
 from database.cache_purge import defer_purge
 from database.models import TrackingSource, User
 from database.tracking_journeys import get_source_journeys
+from database.users import exclude_shadow_placeholders
 from filters.admin import HasPermission, IsAdminFilter
 from filters.permissions import PERM_ADS, PERM_USERS
 from logger import logger
@@ -48,6 +49,7 @@ class AdminAdsState(StatesGroup):
     waiting_for_new_name = State()
     waiting_for_new_code = State()
     waiting_for_parameters = State()
+    waiting_for_inviter = State()
 
 
 def _ads_menu_text() -> str:
@@ -132,6 +134,88 @@ async def handle_ads_code_input(message: Message, state: FSMContext, session: As
     except Exception as e:
         logger.error(f"Ошибка при создании ссылки: {e}", exc_info=True)
         await message.answer(menu_text("Аналитика рекламы", "❌ Не удалось создать ссылку."))
+
+
+def raffle_settings(source: TrackingSource):
+    """Показывает условия учёта приглашений по метке."""
+    from aiogram.utils.keyboard import InlineKeyboardBuilder
+
+    kb = InlineKeyboardBuilder()
+    for text, action in (
+        ("Назначить участника", "owner"),
+        (
+            "Учитывать всех клиентов" if source.new_only else "Учитывать только новых",
+            "everyone" if source.new_only else "new",
+        ),
+        ("⬅️ Назад", "view"),
+    ):
+        kb.button(text=text, callback_data=AdminAdsCallback(action=action, code=source.code).pack())
+    kb.adjust(1)
+    return menu_text(
+        "Условия розыгрыша",
+        f"Участник: клиент #{source.inviter_user_id}" if source.inviter_user_id else "Участник не назначен.",
+        "Засчитываются только зарегистрировавшиеся по метке."
+        if source.new_only
+        else "Засчитываются новые и существующие клиенты.",
+        "Изменения применяются к следующим назначениям метки.",
+    ), kb.as_markup()
+
+
+@router.callback_query(
+    AdminAdsCallback.filter(F.action.in_({"raffle", "new", "everyone", "owner"})),
+    IsAdminFilter(),
+    HasPermission(PERM_USERS),
+)
+async def edit_raffle_terms(
+    callback: CallbackQuery, callback_data: AdminAdsCallback, state: FSMContext, session: AsyncSession
+):
+    """Изменяет условия участия по рекламной ссылке."""
+    code = callback_data.code
+    source = await session.scalar(select(TrackingSource).where(TrackingSource.code == code).with_for_update())
+    if source is None:
+        await callback.answer("Рекламная ссылка удалена.", show_alert=True)
+        return
+    if callback_data.action == "owner":
+        await state.set_state(AdminAdsState.waiting_for_inviter)
+        await state.update_data(source_code=code)
+        await callback.message.edit_text(
+            menu_text("Участник розыгрыша", "Введите ID клиента из его карточки. Чтобы убрать участника, отправьте 0."),
+            reply_markup=build_cancel_input_kb(),
+        )
+    else:
+        if callback_data.action in ("new", "everyone"):
+            source.new_only = callback_data.action == "new"
+        text, kb = raffle_settings(source)
+        await callback.message.edit_text(text, reply_markup=kb)
+    await callback.answer()
+
+
+@router.message(AdminAdsState.waiting_for_inviter, IsAdminFilter(), HasPermission(PERM_USERS))
+async def save_raffle_owner(message: Message, state: FSMContext, session: AsyncSession):
+    """Назначает владельца метки для следующих приглашений."""
+    code = (await state.get_data())["source_code"]
+    raw = (message.text or "").strip()
+    owner = int(raw) if re.fullmatch(r"[0-9]{1,19}", raw) else -1
+    if not 0 <= owner < 2**63 or (
+        owner
+        and not await session.scalar(
+            select(User.id)
+            .where(User.id == owner, User.is_bot.is_not(True), exclude_shadow_placeholders())
+            .with_for_update(read=True, key_share=True)
+        )
+    ):
+        await message.answer(
+            "Клиент с таким ID не найден. Введите ID из карточки или 0.", reply_markup=build_cancel_input_kb()
+        )
+        return
+    source = await session.scalar(select(TrackingSource).where(TrackingSource.code == code).with_for_update())
+    await state.clear()
+    if source is None:
+        await message.answer("Рекламная ссылка удалена.", reply_markup=build_ads_kb())
+        return
+    source.inviter_user_id = owner or None
+    text, kb = raffle_settings(source)
+    await message.answer(text, reply_markup=kb)
 
 
 @router.callback_query(AdminAdsCallback.filter(F.action == "parameters"), IsAdminFilter())

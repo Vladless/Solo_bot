@@ -339,6 +339,7 @@ async def create_key(
     selected_price_rub: int | None = None,
     skip_balance_charge: bool | None = None,
     is_trial: bool = False,
+    gift_id: str | None = None,
 ):
     from_user = message_or_query.from_user if isinstance(message_or_query, CallbackQuery | Message) else None
     if from_user:
@@ -369,6 +370,8 @@ async def create_key(
         )
     ):
         state_data = await state.get_data()
+        if gift_id:
+            state_data["is_trial"] = False
         if is_trial:
             state_data["is_trial"] = True
         if selected_duration_days is not None:
@@ -385,7 +388,7 @@ async def create_key(
         await state.set_data(state_data)
 
     if use_country_selection:
-        await key_country_mode(
+        return await key_country_mode(
             tg_id=tg_id,
             expiry_time=expiry_time,
             state=state,
@@ -397,9 +400,10 @@ async def create_key(
             selected_traffic_gb=selected_traffic_gb,
             selected_price_rub=selected_price_rub,
             skip_balance_charge=skip_balance_charge,
+            gift_id=gift_id,
         )
     else:
-        await key_cluster_mode(
+        return await key_cluster_mode(
             tg_id=tg_id,
             expiry_time=expiry_time,
             state=state,
@@ -410,5 +414,6 @@ async def create_key(
             selected_traffic_gb=selected_traffic_gb,
             selected_price_rub=selected_price_rub,
             skip_balance_charge=skip_balance_charge,
+            gift_id=gift_id,
             is_trial=is_trial or None,
         )

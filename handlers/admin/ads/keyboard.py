@@ -96,6 +96,7 @@ def build_ads_list_kb(ads: list, current_page: int, total_pages: int) -> InlineK
 def build_ads_stats_kb(code: str, *, show_clients: bool = False) -> InlineKeyboardMarkup:
     builder = InlineKeyboardBuilder()
     if show_clients:
+        builder.button(text="Условия розыгрыша", callback_data=AdminAdsCallback(action="raffle", code=code).pack())
         builder.button(text="Клиенты и аудит", callback_data=AdsClientsPage(code=code, page=0).pack())
     builder.button(text="UTM-параметры", callback_data=AdminAdsCallback(action="parameters", code=code).pack())
     builder.button(

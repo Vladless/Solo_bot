@@ -9,6 +9,8 @@ from typing import TYPE_CHECKING, Any
 
 from sqlalchemy import select
 
+from core.client_origin import registering_gift_referral
+from core.settings.money_config import cashback_quote
 from database import (
     add_referral,
     get_balance,
@@ -30,7 +32,7 @@ from database.tariffs import get_tariff_by_id
 from database.web_notifications import notify_web
 from logger import logger
 from services.formatting import format_days, format_months, get_gift_link, get_plural_form, get_site_gift_link
-from services.payments import record_paid_purchase
+from services.payments import cashback_metadata, credit_cashback, record_paid_purchase
 
 from .errors import InsufficientFundsError, NotFoundError, ValidationError
 
@@ -58,6 +60,7 @@ class GiftCreateResult:
     expiry_time: datetime
     price_charged: int
     cashback_rub: int = 0
+    pending_cashback_rub: int = 0
 
 
 def normalize_gift_code(raw: str) -> str:
@@ -217,20 +220,73 @@ async def format_gift_limits_display(
     return " • ".join(parts) if parts else "—"
 
 
+def gift_cashback_status(gift: Gift) -> str | None:
+    """Возвращает статус обещанного кэшбэка с учётом срока ссылки."""
+    offer = gift.cashback_offer
+    if not offer or not offer["reward_rub"]:
+        return None
+    if offer["status"] == "pending" and gift.expiry_time and gift.expiry_time <= datetime.utcnow():
+        return "expired"
+    return offer["status"]
+
+
+async def gift_claim_error(session: AsyncSession, gift: Gift, recipient_id: int) -> str | None:
+    """Проверяет получателя, срок и число доступных активаций подарка."""
+    if gift.expiry_time and gift.expiry_time <= datetime.utcnow():
+        return "Срок действия подарка истёк"
+    if gift.sender_user_id == recipient_id:
+        return "Нельзя активировать подарок, который вы создали сами"
+    if await get_gift_usage(session, gift.gift_id, recipient_id) is not None:
+        return "Вы уже активировали этот подарок"
+    if not gift.is_unlimited:
+        if gift.is_used or gift.recipient_user_id:
+            return "Этот подарок уже был использован"
+        if await count_gift_usages(session, gift.gift_id) >= (gift.max_usages or 1):
+            return "Лимит активаций подарка исчерпан"
+    return None
+
+
 async def mark_gift_redeemed_if_complete(
     session: AsyncSession,
     gift: Gift,
     recipient_user_id: int,
     recipient_tg_id: int | None,
 ) -> None:
-    if gift.is_unlimited:
-        return
+    """Закрывает использованный подарок и учитывает приглашение после выдачи подписки."""
+    from database.invite_attribution import record_gift_invitation
 
-    usage_count = await count_gift_usages(session, gift.gift_id)
-    max_usages = gift.max_usages
-    should_mark = (max_usages is not None and usage_count >= max_usages) or (max_usages is None and usage_count >= 1)
-    if should_mark:
-        await mark_gift_fully_redeemed(session, gift.gift_id, recipient_user_id, recipient_tg_id)
+    exhausted = False
+    if not gift.is_unlimited:
+        usage_count = await count_gift_usages(session, gift.gift_id)
+        exhausted = usage_count >= (gift.max_usages or 1)
+        if exhausted:
+            await mark_gift_fully_redeemed(session, gift.gift_id, recipient_user_id, recipient_tg_id)
+
+    if not gift.sender_user_id or gift.sender_user_id == recipient_user_id:
+        return
+    is_new = await record_gift_invitation(
+        session,
+        gift_id=gift.gift_id,
+        sender_user_id=gift.sender_user_id,
+        recipient_user_id=recipient_user_id,
+        new_only=bool(gift.cashback_offer),
+    )
+    offer = gift.cashback_offer
+    if not offer or offer["status"] != "pending":
+        return
+    if is_new:
+        metadata = {**offer["metadata"], "new_recipient_only": True, "recipient_user_id": recipient_user_id}
+        await credit_cashback(session, UserId(gift.sender_user_id), offer["reward_rub"], metadata)
+        gift.cashback_offer = {**offer, "status": "credited"}
+    elif exhausted:
+        gift.cashback_offer = {**offer, "status": "ineligible"}
+
+
+async def complete_gift_activation(session: AsyncSession, gift: Gift, user_id: int, tg_id: int | None) -> None:
+    """Учитывает выданный подарок, получателя и награду в одной транзакции."""
+    await update_trial(session, UserId(user_id), 1)
+    await record_gift_usage(session, gift.gift_id, user_id, tg_id)
+    await mark_gift_redeemed_if_complete(session, gift, user_id, tg_id)
 
 
 async def redeem_gift(
@@ -251,26 +307,9 @@ async def redeem_gift(
     if wu is None:
         raise NotFoundError("Пользователь не найден")
 
-    if gift_info.expiry_time and gift_info.expiry_time < datetime.utcnow():
-        raise ValidationError("Срок действия подарка истёк")
-
-    if gift_info.sender_user_id == wu.id:
-        raise ValidationError("Нельзя активировать подарок, который вы создали сами")
-
-    if await get_gift_usage(session, gift_info.gift_id, wu.id) is not None:
-        raise ValidationError("Вы уже активировали этот подарок")
-
-    if gift_info.recipient_user_id and not gift_info.is_unlimited:
-        raise ValidationError("Этот подарок уже был активирован другим пользователем")
-
-    if not gift_info.is_unlimited:
-        usage_count = await count_gift_usages(session, gift_info.gift_id)
-        if (
-            gift_info.is_used
-            or (gift_info.max_usages is not None and usage_count >= gift_info.max_usages)
-            or (gift_info.max_usages is None and gift_info.recipient_user_id is not None)
-        ):
-            raise ValidationError("Этот подарок уже был использован")
+    error = await gift_claim_error(session, gift_info, wu.id)
+    if error:
+        raise ValidationError(error)
 
     existing_referral = await get_referral_by_referred_id(session, UserId(wu.id))
     if not existing_referral and gift_info.sender_user_id:
@@ -286,19 +325,18 @@ async def redeem_gift(
             from hooks.hooks import run_hooks
 
             sender = await resolve_user_optional(session, UserId(gift_info.sender_user_id))
-            results = await run_hooks(
-                "referral_register",
-                referrer=sender.tg_id if sender is not None else None,
-                referred=wu.tg_id,
-                referrer_user_id=UserId(gift_info.sender_user_id),
-                referred_user_id=UserId(wu.id),
-                context="gift_web",
-                session=session,
-            )
-            if not (results and "HANDLED" in results):
-                await add_referral(session, UserId(wu.id), UserId(gift_info.sender_user_id))
-
-    await update_trial(session, UserId(wu.id), 1)
+            with registering_gift_referral():
+                results = await run_hooks(
+                    "referral_register",
+                    referrer=sender.tg_id if sender is not None else None,
+                    referred=wu.tg_id,
+                    referrer_user_id=UserId(gift_info.sender_user_id),
+                    referred_user_id=UserId(wu.id),
+                    context="gift_web",
+                    session=session,
+                )
+                if not (results and "HANDLED" in results):
+                    await add_referral(session, UserId(wu.id), UserId(gift_info.sender_user_id))
 
     tariff = await get_tariff_by_id(session, int(gift_info.tariff_id)) if gift_info.tariff_id else None
     if not tariff:
@@ -324,9 +362,7 @@ async def redeem_gift(
         skip_balance_charge=True,
     )
 
-    await record_gift_usage(session, gift_info.gift_id, wu.id, wu.tg_id)
-    await session.flush()
-    await mark_gift_redeemed_if_complete(session, gift_info, wu.id, wu.tg_id)
+    await complete_gift_activation(session, gift_info, wu.id, wu.tg_id)
 
     duration_text = _format_duration(duration_days)
 
@@ -390,6 +426,16 @@ async def create_gift(
     gift_link = get_gift_link(sender_user_ref, gift_id)
     site_gift_link = get_site_gift_link(gift_id)
 
+    quote = cashback_quote("gift_create", price_to_charge)
+    pending = quote.reward_rub if quote.new_recipient_only else 0
+    offer = None
+    if quote.new_recipient_only and quote.status == "active":
+        offer = {
+            "status": "pending" if pending else "zero",
+            "reward_rub": pending,
+            "metadata": cashback_metadata(session, "gift_create", gift_id, price_to_charge, quote),
+        }
+
     await store_gift_link(
         session=session,
         gift_id=gift_id,
@@ -402,9 +448,12 @@ async def create_gift(
         selected_device_limit=selected_device_limit,
         selected_traffic_gb=selected_traffic_gb,
         selected_price_rub=price_to_charge,
+        cashback_offer=offer,
     )
 
-    cashback_rub = await record_paid_purchase(session, sender_user_ref, price_to_charge, "gift_create", gift_id)
+    cashback_rub = await record_paid_purchase(
+        session, sender_user_ref, price_to_charge, "gift_create", gift_id, quote=quote
+    )
 
     return GiftCreateResult(
         gift_id=gift_id,
@@ -416,4 +465,5 @@ async def create_gift(
         expiry_time=expiry_time,
         price_charged=price_to_charge,
         cashback_rub=cashback_rub,
+        pending_cashback_rub=pending,
     )
