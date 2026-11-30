@@ -1,14 +1,14 @@
 from dataclasses import dataclass
-from datetime import date, datetime, time, timedelta
+from datetime import UTC, date, datetime, time, timedelta
 from typing import Literal
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import and_, delete, func, select, update
+from sqlalchemy import and_, case, delete, func, or_, select, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
-from database.models import InvitationEvent, User
+from database.models import Identity, InvitationEvent, User
 
 
 InvitationKind = Literal["gift", "referral", "partner", "utm"]
@@ -23,6 +23,9 @@ class InvitationFilters:
     source_code: str | None = None
     since: date | None = None
     until: date | None = None
+    contest_start: datetime | None = None
+    contest_end: datetime | None = None
+    as_of: datetime | None = None
 
 
 async def record_invitation(
@@ -101,6 +104,11 @@ async def merge_invitation_users(
     await session.execute(update(event).where(event.inviter_id == source_id).values(inviter_id=target_id))
 
 
+def _shares_identity(user, identity):
+    """Сопоставляет клиента с идентичностью, включая отложенную привязку Telegram."""
+    return or_(user.identity_id == identity.id, and_(user.identity_id.is_(None), user.tg_id == identity.tg_id))
+
+
 def _ranked_invitations(filters: InvitationFilters):
     """Распределяет один билет на приглашённого среди подходящих записей выборки."""
     event = InvitationEvent
@@ -116,18 +124,53 @@ def _ranked_invitations(filters: InvitationFilters):
             event.eligible,
             event.invitee_id,
             event.inviter_id,
-            eligible.label("can_enter"),
-            func.row_number()
-            .over(
-                partition_by=event.invitee_id,
-                order_by=(eligible.desc(), event.occurred_at, event.id),
-            )
-            .label("position"),
         )
         .select_from(event)
         .join(User, User.id == event.invitee_id)
         .outerjoin(inviter, inviter.id == event.inviter_id)
         .where(User.is_bot.is_not(True))
+    )
+    partition = (event.invitee_id,)
+    if filters.contest_start is not None:
+        identity = aliased(Identity)
+        start_utc = filters.contest_start.astimezone(UTC).replace(tzinfo=None)
+        sibling = aliased(User)
+        earlier_billing = (
+            select(sibling.id)
+            .where(
+                _shares_identity(sibling, identity),
+                sibling.id != User.id,
+                or_(sibling.created_at < start_utc, sibling.created_at.is_(None)),
+            )
+            .correlate(User, identity)
+            .exists()
+        )
+        statement = statement.outerjoin(identity, _shares_identity(User, identity)).where(
+            event.is_new.is_(True),
+            event.occurred_at >= filters.contest_start,
+            User.created_at >= start_utc,
+            or_(identity.id.is_(None), and_(identity.created_at >= start_utc, ~earlier_billing)),
+        )
+        eligible = and_(eligible, _shares_identity(inviter, identity).is_not(True))
+        partition = (identity.id, case((identity.id.is_(None), event.invitee_id)))
+        if filters.contest_end is not None:
+            statement = statement.where(event.occurred_at < filters.contest_end)
+        if filters.as_of is not None:
+            statement = statement.where(event.occurred_at <= filters.as_of)
+        first_seen = case(
+            (identity.id.is_(None), User.created_at),
+            (User.created_at <= identity.created_at, User.created_at),
+            else_=identity.created_at,
+        )
+        if filters.contest_end is not None:
+            statement = statement.where(first_seen < filters.contest_end.astimezone(UTC).replace(tzinfo=None))
+        if filters.as_of is not None:
+            statement = statement.where(first_seen <= filters.as_of.astimezone(UTC).replace(tzinfo=None))
+    statement = statement.add_columns(
+        eligible.label("can_enter"),
+        func.row_number()
+        .over(partition_by=partition, order_by=(eligible.desc(), event.occurred_at, event.id))
+        .label("position"),
     )
     if filters.kind:
         statement = statement.where(event.kind == filters.kind)
@@ -174,15 +217,20 @@ def invitation_events(filters: InvitationFilters):
     )
 
 
-def invitation_participants(filters: InvitationFilters):
-    """Считает вес, общий тираж и непересекающиеся номера билетов участников."""
+def invitation_counts(filters: InvitationFilters):
+    """Группирует уникальных приглашённых по участникам выборки."""
     r = _ranked_invitations(filters).c
-    counts = (
+    return (
         select(r.inviter_id, func.count().label("weight"))
         .where(r.can_enter, r.position == 1)
         .group_by(r.inviter_id)
         .subquery()
     )
+
+
+def invitation_participants(filters: InvitationFilters):
+    """Считает вес, общий тираж и непересекающиеся номера билетов участников."""
+    counts = invitation_counts(filters)
     c = counts.c
     order = (c.weight.desc(), c.inviter_id)
     last = func.sum(c.weight).over(order_by=order, rows=(None, 0))

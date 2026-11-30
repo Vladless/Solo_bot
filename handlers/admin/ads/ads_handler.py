@@ -62,7 +62,10 @@ def _ads_menu_text() -> str:
 
 @router.callback_query(AdminPanelCallback.filter(F.action == "ads"), IsAdminFilter())
 async def handle_ads_menu(callback_query: CallbackQuery):
-    await callback_query.message.edit_text(text=wrap_text(_ads_menu_text()), reply_markup=build_ads_kb())
+    await callback_query.message.edit_text(
+        text=wrap_text(_ads_menu_text()),
+        reply_markup=build_ads_kb(show_contests=await HasPermission(PERM_USERS)(callback_query)),
+    )
 
 
 @router.callback_query(AdminAdsCallback.filter(F.action == "create"), IsAdminFilter())
@@ -211,7 +214,10 @@ async def save_raffle_owner(message: Message, state: FSMContext, session: AsyncS
     source = await session.scalar(select(TrackingSource).where(TrackingSource.code == code).with_for_update())
     await state.clear()
     if source is None:
-        await message.answer("Рекламная ссылка удалена.", reply_markup=build_ads_kb())
+        await message.answer(
+            "Рекламная ссылка удалена.",
+            reply_markup=build_ads_kb(show_contests=await HasPermission(PERM_USERS)(message)),
+        )
         return
     source.inviter_user_id = owner or None
     text, kb = raffle_settings(source)
@@ -262,7 +268,10 @@ async def save_parameters(message: Message, state: FSMContext, session: AsyncSes
     stats = await get_tracking_source_stats(session, code)
     await state.clear()
     if stats is None:
-        await message.answer("Рекламная ссылка удалена.", reply_markup=build_ads_kb())
+        await message.answer(
+            "Рекламная ссылка удалена.",
+            reply_markup=build_ads_kb(show_contests=await HasPermission(PERM_USERS)(message)),
+        )
         return
     await message.answer(
         menu_text("Аналитика рекламы", format_ads_stats(stats, USERNAME_BOT)),
@@ -374,7 +383,7 @@ async def handle_ads_delete(
         defer_purge(session, cache_key("utm_exists", code))
         await callback_query.message.edit_text(
             menu_text("Аналитика рекламы", f"🗑️ Ссылка <code>{code}</code> удалена."),
-            reply_markup=build_ads_kb(),
+            reply_markup=build_ads_kb(show_contests=await HasPermission(PERM_USERS)(callback_query)),
         )
     except Exception as e:
         logger.error(f"Ошибка при удалении метки {code}: {e}", exc_info=True)
@@ -384,7 +393,10 @@ async def handle_ads_delete(
 @router.callback_query(AdminAdsCallback.filter(F.action == "cancel_input"), IsAdminFilter())
 async def handle_ads_cancel_input(callback_query: CallbackQuery, state: FSMContext):
     await state.clear()
-    await callback_query.message.edit_text(text=wrap_text(_ads_menu_text()), reply_markup=build_ads_kb())
+    await callback_query.message.edit_text(
+        text=wrap_text(_ads_menu_text()),
+        reply_markup=build_ads_kb(show_contests=await HasPermission(PERM_USERS)(callback_query)),
+    )
 
 
 def format_ads_stats(stats: dict, username_bot: str) -> str:

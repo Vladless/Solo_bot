@@ -19,6 +19,7 @@ BUTTON_TITLES: dict[str, dict[str, str]] = {
         "balance": "Баланс",
         "gifts": "Подарки",
         "invite": "Пригласить",
+        "contests": "Розыгрыши",
         "instructions": "Инструкции",
         "modules": "Модули",
         "admin": "Админка",

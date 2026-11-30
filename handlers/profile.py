@@ -43,6 +43,7 @@ from settings.config import (
 from settings.texts import ADD_SUBSCRIPTION_HINT, PROFILE_CHANNEL_LINK, PROFILE_TEXT
 
 from .admin.panel.keyboard import ADMIN_BTN, AdminPanelCallback
+from .invitation_contests import ContestPageCallback, contest_title
 from .menu_layout import PROFILE_MENU, arrange_menu, split_hook_buttons
 from .utils import edit_or_send_message, get_username, join_blocks, render_text
 
@@ -210,6 +211,7 @@ async def process_callback_view_profile(
         "invite": InlineKeyboardButton(text=INVITE, callback_data="invite")
         if BUTTONS_CONFIG.get("REFERRAL_BUTTON_ENABLE", REFERRAL_BUTTON)
         else None,
+        "contests": InlineKeyboardButton(text=contest_title(), callback_data=ContestPageCallback(page=0).pack()),
         "instructions": InlineKeyboardButton(text=INSTRUCTIONS, callback_data="instructions")
         if BUTTONS_CONFIG.get("INSTRUCTIONS_BUTTON_ENABLE", INSTRUCTIONS_BUTTON)
         else None,

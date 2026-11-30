@@ -42,10 +42,12 @@ def build_ads_clients_kb(code: str, page: int, clients: list[dict], has_more: bo
     return builder.as_markup()
 
 
-def build_ads_kb() -> InlineKeyboardMarkup:
+def build_ads_kb(*, show_contests: bool = False) -> InlineKeyboardMarkup:
     builder = InlineKeyboardBuilder()
     builder.button(text="➕ Новая ссылка", callback_data=AdminAdsCallback(action="create").pack())
     builder.button(text="📊 Список", callback_data=AdminAdsCallback(action="list").pack())
+    if show_contests:
+        builder.button(text="Розыгрыши", callback_data=AdminAdsCallback(action="contests").pack())
     builder.row(build_admin_back_btn())
     builder.adjust(1)
     return builder.as_markup()
