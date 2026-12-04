@@ -1,7 +1,7 @@
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
-from core.settings.money_config import CASHBACK_RATE_FIELDS, CashbackQuote, cashback_quote
+from core.settings.money_config import CashbackQuote, cashback_quote
 from settings import texts
 
 
@@ -51,28 +51,21 @@ def _new_recipient_rule() -> str:
     )
 
 
-def cashback_rules() -> str:
-    """Показывает ставки и сроки акций до выбора суммы покупки."""
-    rules = []
-    for operation in CASHBACK_RATE_FIELDS:
-        quote = cashback_quote(operation, 0)
-        if quote.status == "disabled":
-            continue
-        schedule = _schedule(quote)
-        label = f"{_OPERATIONS[operation]} — {_amount(quote.configured_rate)}%."
-        line = f"{label} {schedule}" if schedule else label
-        if quote.status in {"upcoming", "expired"}:
-            line += " " + getattr(texts, "CASHBACK_INACTIVE_NOW", "Сейчас 0 ₽.")
-        if quote.new_recipient_only:
-            line += " " + _new_recipient_rule()
-        rules.append(line)
-    if not rules:
+def cashback_rules(operation: str) -> str:
+    """Показывает условия выбранной операции до ввода суммы."""
+    quote = cashback_quote(operation, 0)
+    if quote.status == "disabled":
         return ""
-    if len(rules) == 1:
-        template = getattr(texts, "CASHBACK_ONLY_RULE", "Кэшбек только {rule}")
-        return template.format(rule=rules[0])
+    line = f"{_OPERATIONS[operation]} — {_amount(quote.configured_rate)}%."
+    schedule = _schedule(quote)
+    if schedule:
+        line += " " + schedule
+    if quote.status in {"upcoming", "expired"}:
+        line += " " + getattr(texts, "CASHBACK_INACTIVE_NOW", "Сейчас 0 ₽.")
+    if quote.new_recipient_only:
+        line += " " + _new_recipient_rule()
     template = getattr(texts, "CASHBACK_ACTIVE_RULES", "Кэшбек на баланс\n{rules}")
-    return template.format(rules="\n".join(rules))
+    return template.format(rules=line)
 
 
 def cashback_amount_label(label: str, operation: str, amount: float) -> str:
@@ -87,17 +80,15 @@ def cashback_amount_label(label: str, operation: str, amount: float) -> str:
 def cashback_preview(operation: str, amount: float, *, topup_rub: float | None = None) -> str:
     """Показывает базу, ставку и ожидаемый бонус за выбранное действие."""
     if operation not in _OPERATIONS:
-        return cashback_rules()
+        return ""
     quote = cashback_quote(operation, amount)
-    if quote.mode == "payments" and topup_rub is not None:
+    if quote.mode == "payments" and operation != "balance_topup":
+        if topup_rub is None or topup_rub <= 0:
+            return ""
         operation, amount = "balance_topup", topup_rub
         quote = cashback_quote(operation, amount)
     if quote.status == "disabled":
-        rules = cashback_rules()
-        if not rules:
-            return ""
-        template = getattr(texts, "CASHBACK_NOT_APPLICABLE", "Кэшбек {operation} — 0 ₽.\n{rules}")
-        return template.format(operation=_OPERATIONS[operation], rules=rules)
+        return ""
     schedule = _schedule(quote)
     if quote.status in {"upcoming", "expired"}:
         template = getattr(
@@ -124,12 +115,12 @@ def cashback_preview(operation: str, amount: float, *, topup_rub: float | None =
 
 
 def with_cashback(
-    text: str, operation: str | None = None, amount: float | None = None, *, topup_rub: float | None = None
+    text: str, operation: str, amount: float | None = None, *, topup_rub: float | None = None
 ) -> str:
     """Дополняет экран оплаты условиями или предварительным расчётом кэшбэка."""
     preview = (
         cashback_preview(operation, amount, topup_rub=topup_rub)
-        if operation is not None and amount is not None else cashback_rules()
+        if amount is not None else cashback_rules(operation)
     )
     return f"{text}\n\n{preview}" if preview else text
 

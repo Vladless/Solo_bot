@@ -299,7 +299,7 @@ async def handle_key_creation(
                 SELECT_TARIFF_PLAN_MSG,
                 format_tariff_descriptions(grouped_tariffs.get(None, [])),
                 discount_message,
-                cashback_rules(),
+                cashback_rules("tariff_purchase"),
                 SELECT_TARIFF_HINT,
             )
             if block

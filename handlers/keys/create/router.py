@@ -117,7 +117,7 @@ async def show_tariffs_in_subgroup_user(callback: CallbackQuery, state: FSMConte
                 SUBGROUP_TITLE_TEMPLATE.format(subgroup=subgroup),
                 format_subgroup_description(sub_desc),
                 format_tariff_descriptions(filtered),
-                cashback_rules(),
+                cashback_rules("tariff_purchase"),
                 SELECT_TARIFF_HINT,
             )
             if block
@@ -193,7 +193,7 @@ async def back_to_subgroup_tariffs(callback: CallbackQuery, state: FSMContext, s
                 SUBGROUP_TITLE_TEMPLATE.format(subgroup=subgroup),
                 format_subgroup_description(sub_desc),
                 format_tariff_descriptions(filtered),
-                cashback_rules(),
+                cashback_rules("tariff_purchase"),
                 SELECT_TARIFF_HINT,
             )
             if block

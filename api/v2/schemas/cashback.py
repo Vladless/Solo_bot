@@ -3,7 +3,7 @@ from typing import Literal
 
 from pydantic import BaseModel
 
-from core.settings.money_config import CASHBACK_RATE_FIELDS, cashback_quote
+from core.settings.money_config import cashback_quote
 
 
 class CheckoutCashbackPreview(BaseModel):
@@ -27,34 +27,25 @@ class CheckoutCashbackPreview(BaseModel):
         base = max(0.0, cost)
         quote = cashback_quote(operation, base, at=now)
         if quote.mode == "payments" and operation != "balance_topup":
-            operation = "balance_topup"
-            base = max(0.0, topup)
-            quote = cashback_quote(operation, base, at=now)
-        eligible_gift_new_only = False
-        eligible_rates = None
-        schedules = [quote]
-        if not quote.rate:
-            rules = {key: cashback_quote(key, 0, at=now) for key in CASHBACK_RATE_FIELDS}
-            eligible_rates = {key: rule.rate for key, rule in rules.items() if rule.rate > 0}
-            eligible_gift_new_only = bool(eligible_rates.get("gift_create") and rules["gift_create"].new_recipient_only)
-            schedules = rules.values()
-            if not eligible_rates and quote.status == "disabled":
+            if topup <= 0:
                 return None
-        boundaries = [
-            rule.starts_at if rule.status == "upcoming" else rule.ends_at
-            for rule in schedules
-            if rule.status in ("upcoming", "active")
-        ]
-        boundary = min((date for date in boundaries if date is not None), default=None)
+            operation = "balance_topup"
+            base = topup
+            quote = cashback_quote(operation, base, at=now)
+        if quote.status == "disabled":
+            return None
+        boundary = None
+        if quote.status == "upcoming":
+            boundary = quote.starts_at
+        elif quote.status == "active":
+            boundary = quote.ends_at
         delay = max(1, int((boundary - now).total_seconds() * 1000) + 1) if boundary else None
         return cls(
             operation=operation,
             base_rub=base,
             percent=quote.rate,
             reward_rub=quote.reward_rub,
-            eligible_rates=eligible_rates,
             new_recipient_only=quote.new_recipient_only,
-            eligible_gift_new_only=eligible_gift_new_only,
             status=quote.status,
             starts_at=quote.starts_at,
             ends_at=quote.ends_at,

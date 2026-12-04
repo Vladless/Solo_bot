@@ -18,7 +18,7 @@ from database.access.resolution import TelegramId, user_id_from_legacy_ref
 from database.temporary_data import create_temporary_data, get_temporary_data
 from database.users import get_locked_balance
 from handlers.payments.access import balance_topup_enabled
-from handlers.payments.cashback_display import cashback_preview, cashback_rules
+from handlers.payments.cashback_display import cashback_preview
 from handlers.payments.checkout_coupon import apply_checkout_coupon, checkout_price
 from handlers.payments.currency_flow import (
     build_currency_choice_kb,
@@ -86,15 +86,20 @@ def _configured_fast_providers(providers_map: dict) -> list[str]:
 
 def _checkout_cashback(temp_key: str, payload: dict, shortfall: int | None) -> str:
     """Оценивает кэшбэк по полной стоимости или сумме пополнения."""
-    operation = {
+    operations = {
         "waiting_for_payment": "gift_create" if payload.get("payment_flow") == "gift_create" else "tariff_purchase",
         "waiting_for_gift_payment": "gift_create",
         "waiting_for_addons_payment": "key_addons",
-        "waiting_for_renewal_payment": payload.get("cashback_operation"),
-    }.get(temp_key)
+        "waiting_for_renewal_payment": payload.get(
+            "cashback_operation", "key_renewal" if payload.get("renewal_is_switch") is False else None
+        ),
+    }
+    if temp_key not in operations:
+        return ""
+    operation = operations[temp_key]
     price = checkout_price(temp_key, payload)
     if operation is None or price is None:
-        return cashback_rules()
+        return cashback_preview("balance_topup", shortfall) if shortfall is not None and shortfall > 0 else ""
     return cashback_preview(operation, price, topup_rub=shortfall)
 
 

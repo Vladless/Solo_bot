@@ -99,7 +99,7 @@ async def handle_pay(callback_query: CallbackQuery, state: FSMContext, session: 
         )
         await edit_or_send_message(
             target_message=callback_query.message,
-            text=with_cashback(FAST_PAY_CHOOSE_CURRENCY),
+            text=with_cashback(FAST_PAY_CHOOSE_CURRENCY, "balance_topup"),
             reply_markup=keyboard.as_markup(),
         )
         return
@@ -134,7 +134,7 @@ async def handle_pay(callback_query: CallbackQuery, state: FSMContext, session: 
 
     await edit_or_send_message(
         target_message=callback_query.message,
-        text=with_cashback(PAYMENT_METHODS_MSG),
+        text=with_cashback(PAYMENT_METHODS_MSG, "balance_topup"),
         reply_markup=builder.as_markup(),
     )
 
@@ -180,7 +180,7 @@ async def handle_pay_currency(callback_query: CallbackQuery, state: FSMContext, 
 
     await edit_or_send_message(
         target_message=callback_query.message,
-        text=with_cashback(PAYMENT_METHODS_MSG),
+        text=with_cashback(PAYMENT_METHODS_MSG, "balance_topup"),
         reply_markup=builder.as_markup(),
     )
 
@@ -208,7 +208,7 @@ async def balance_handler(callback_query: CallbackQuery, state: FSMContext, sess
         builder.row(InlineKeyboardButton(text=btn.COUPON, callback_data="activate_coupon"))
     builder.row(InlineKeyboardButton(text=btn.MAIN_MENU, callback_data="profile"))
 
-    text = with_cashback(BALANCE_MANAGEMENT_TEXT.format(balance=balance_text))
+    text = with_cashback(BALANCE_MANAGEMENT_TEXT.format(balance=balance_text), "balance_topup")
     image_path = os.path.join("img", "pay.jpg")
 
     await edit_or_send_message(
@@ -297,7 +297,7 @@ async def back_to_currency(callback_query: CallbackQuery, state: FSMContext, ses
     keyboard.row(InlineKeyboardButton(text=btn.BACK, callback_data="back_to_pay"))
     await edit_or_send_message(
         target_message=callback_query.message,
-        text=with_cashback(FAST_PAY_CHOOSE_CURRENCY),
+        text=with_cashback(FAST_PAY_CHOOSE_CURRENCY, "balance_topup"),
         reply_markup=keyboard.as_markup(),
     )
 

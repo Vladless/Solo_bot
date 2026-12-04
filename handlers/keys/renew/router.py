@@ -265,7 +265,7 @@ async def process_callback_renew_key(callback_query: CallbackQuery, state: FSMCo
                 addon_warning,
                 format_tariff_descriptions(grouped_tariffs.get(None, [])),
                 discount_message,
-                cashback_rules(),
+                cashback_rules("key_renewal"),
                 PLAN_SELECTION_HINT,
             )
             if block
@@ -419,7 +419,7 @@ async def show_tariffs_in_renew_subgroup(callback: CallbackQuery, state: FSMCont
                     format_subgroup_description(sub_desc),
                     format_tariff_descriptions(filtered, total_limit=200),
                     discount_message,
-                    cashback_rules(),
+                    cashback_rules("key_renewal"),
                     SELECT_TARIFF_HINT,
                 )
                 if block

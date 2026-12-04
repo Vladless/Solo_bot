@@ -356,7 +356,7 @@ async def render_user_config_screen(
 
     await edit_or_send_message(
         target_message=callback_query.message,
-        text=(with_cashback(text) if is_renew_mode else with_cashback(text, "tariff_purchase", final_price)),
+        text=text if is_renew_mode else with_cashback(text, "tariff_purchase", final_price),
         reply_markup=builder.as_markup(),
     )
     await safe_answer_callback(callback_query)
