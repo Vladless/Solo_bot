@@ -1,10 +1,11 @@
 {
   "id": "default",
   "name": "Стандарт",
-  "version": "1.2.12",
+  "version": "1.2.16",
   "hostApiVersion": 20,
   "entry": "bundle.js",
   "seed": "seed.json",
+  "assets": ["solonet-pwa.png"],
   "traits": {
     "panelRadiusPx": 22,
     "contentAnim": {

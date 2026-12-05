@@ -77,11 +77,7 @@ def _build_switch_text(*, old_label: str, new_label: str, quote) -> str:
             pay = RENEWAL_SWITCH_PAY_REFUND.format(amount=quote.refund_to_balance_rub)
 
     if withheld > 0:
-        notice = getattr(
-            texts,
-            "RENEWAL_SWITCH_CASHBACK_WITHHELD",
-            "Возврат уменьшится на {amount} ₽ — это кэшбэк за возвращаемую часть покупки.",
-        ).format(amount=withheld)
+        notice = texts.RENEWAL_SWITCH_CASHBACK_WITHHELD.format(amount=withheld)
         credit = f"{credit}\n{notice}" if quote.keeps_period else notice
 
     return render_text(

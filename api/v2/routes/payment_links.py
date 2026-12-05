@@ -75,6 +75,10 @@ async def quote_link(body: PaymentLinkCreateRequest, identity=Depends(verify_ide
     if provider in YOOKASSA_PROVIDERS and not PAYMENTS_CONFIG.get(enabled_id):
         raise HTTPException(status_code=400, detail=texts.YOOKASSA_PROVIDER_DISABLED)
     try:
+        if provider == "PAYRED":
+            from services.payments.payred.service import order_amount
+
+            order_amount(body.amount, body.currency)
         quote = quote_payment_amount(provider, body.amount, body.currency)
         if body.currency.upper() == "RUB":
             amount = float(quote["net_amount"])
@@ -118,7 +122,7 @@ async def _store_payment_intent(
     billing_user_ref: int,
     metadata: dict | None,
     amount: int | float,
-) -> None:
+) -> dict | None:
     if not isinstance(metadata, dict):
         return
     payment_flow = str(metadata.get("payment_flow") or "").strip().lower()
@@ -160,7 +164,7 @@ async def _store_payment_intent(
         if applied_coupon_code not in (None, ""):
             payload["applied_coupon_code"] = str(applied_coupon_code)
         await create_temporary_data(session, billing_user_ref, "waiting_for_payment", payload)
-        return
+        return {"state": "waiting_for_payment", "data": payload}
     if payment_flow == "key_renewal":
         required_fields = ("tariff_id", "client_id", "email", "cost")
         if any(metadata.get(field) in (None, "") for field in required_fields):
@@ -200,7 +204,7 @@ async def _store_payment_intent(
         if applied_coupon_code not in (None, ""):
             payload["applied_coupon_code"] = str(applied_coupon_code)
         await create_temporary_data(session, billing_user_ref, "waiting_for_renewal_payment", payload)
-        return
+        return {"state": "waiting_for_renewal_payment", "data": payload}
     if payment_flow == "key_addons":
         required_fields = ("tariff_id", "email", "original_price")
         if any(metadata.get(field) in (None, "") for field in required_fields):
@@ -239,6 +243,7 @@ async def _store_payment_intent(
         if applied_coupon_code not in (None, ""):
             payload["applied_coupon_code"] = str(applied_coupon_code)
         await create_temporary_data(session, billing_user_ref, "waiting_for_addons_payment", payload)
+        return {"state": "waiting_for_addons_payment", "data": payload}
 
 
 @router.post("", response_model=PaymentLinkCreateResponse)
@@ -268,7 +273,15 @@ async def create_link(
         metadata=web_metadata,
         accepted_gross_amount=body.accepted_gross_amount,
     )
-    if str(payment_request.provider_id).strip().upper() not in {
+    provider = payment_request.provider_id.strip().upper()
+    if provider == "PAYRED":
+        from services.payments.payred.service import order_amount
+
+        try:
+            order_amount(body.amount, body.currency)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from None
+    if provider not in {
         "YOOKASSA_AUTOPAY",
         "YOOKASSA_AUTOPAY_WEB",
         "KASSAI_AUTOPAY",
@@ -277,12 +290,16 @@ async def create_link(
         "KASSA2328",
     }:
         try:
-            await _store_payment_intent(
+            expected = await _store_payment_intent(
                 session=session,
                 billing_user_ref=billing_user_ref,
                 metadata=web_metadata,
                 amount=body.amount,
             )
+            if provider == "PAYRED" and web_metadata["payment_flow"] != "balance_topup":
+                if expected is None:
+                    raise ValueError
+                session.info["payred_expected_checkout"] = expected
         except ServiceError as exc:
             raise HTTPException(status_code=400, detail=exc.message) from None
         except (TypeError, ValueError):
@@ -391,6 +408,7 @@ async def get_link_status(
         "OVERPAY_AUTOPAY",
         "PAYHOT_AUTOPAY",
         "2328",
+        "PAYRED",
         "PAYHOT",
         "PAYHOT_CARDS",
         "PAYHOT_SBP",

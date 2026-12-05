@@ -1,7 +1,12 @@
+import fcntl
 import json
+import os
 import shutil
+import tempfile
 import zipfile
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -62,17 +67,21 @@ def read_manifest(path: Path) -> dict | None:
     return data
 
 
-def list_installed_packs(base_url: str = "/api/web/packs/files") -> list[dict]:
-    """Манифесты установленных паков со ссылкой на бандл в origin бота."""
-    root = packs_dir()
-    result: list[dict] = []
-    for pack_path in sorted(root.iterdir()):
-        if not pack_path.is_dir():
+def _installed_manifests() -> Iterator[tuple[Path, dict]]:
+    """Читает манифесты из каталогов, по которым сайт загружает наборы."""
+    for pack_path in sorted(packs_dir().iterdir()):
+        if not pack_path.is_dir() or not is_safe_pack_id(pack_path.name):
             continue
         manifest = read_manifest(pack_path / MANIFEST_NAME)
-        if manifest is None:
-            continue
-        pack_id = str(manifest["id"]).strip()
+        if manifest and str(manifest["id"]).strip() == pack_path.name:
+            yield pack_path, manifest
+
+
+def list_installed_packs(base_url: str = "/api/web/packs/files") -> list[dict]:
+    """Манифесты установленных паков со ссылкой на бандл в origin бота."""
+    result: list[dict] = []
+    for pack_path, manifest in _installed_manifests():
+        pack_id = pack_path.name
         entry = str(manifest.get("entry") or "").strip().lstrip("/")
         if not entry:
             continue
@@ -143,12 +152,7 @@ def installed_pack_has_blocks(pack_id: str) -> bool:
 def installed_pack_block_types() -> dict[str, dict]:
     """Блоки установленных наборов по их манифестам: по ним видно, что дизайн держится на поставляемом наборе."""
     out: dict[str, dict] = {}
-    for pack_path in sorted(packs_dir().iterdir()):
-        if not pack_path.is_dir():
-            continue
-        manifest = read_manifest(pack_path / MANIFEST_NAME)
-        if manifest is None:
-            continue
+    for pack_path, manifest in _installed_manifests():
         elements = manifest.get("elements")
         types = [
             str(item.get("type") or "").strip()
@@ -157,7 +161,7 @@ def installed_pack_block_types() -> dict[str, dict]:
         ]
         if not types:
             continue
-        pack_id = str(manifest["id"]).strip()
+        pack_id = pack_path.name
         out[pack_id] = {"name": str(manifest.get("name") or pack_id), "types": types}
     return out
 
@@ -212,7 +216,18 @@ def _refuse_replacement(pack_id: str, incoming: dict) -> str | None:
     return None
 
 
-def install_pack_from_zip(archive: Path) -> PackInstallResult:
+@contextmanager
+def _pack_write_lock(directory: Path) -> Iterator[None]:
+    """Сериализует замену и удаление наборов между процессами."""
+    descriptor = os.open(directory, os.O_RDONLY)
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(descriptor)
+
+
+def install_pack_from_zip(archive: Path, *, expected_pack_id: str | None = None) -> PackInstallResult:
     """Ставит пак из архива: манифест обязателен, чужие пути в архиве отсекаются."""
     if not archive.exists():
         return PackInstallResult(ok=False, error="архив не найден")
@@ -231,12 +246,21 @@ def install_pack_from_zip(archive: Path) -> PackInstallResult:
             pack_id = str(manifest.get("id") or "").strip()
             if not is_safe_pack_id(pack_id):
                 return PackInstallResult(ok=False, error="недопустимый id пака")
+            if expected_pack_id is not None and pack_id != expected_pack_id:
+                return PackInstallResult(
+                    ok=False, pack_id=expected_pack_id, error="id в манифесте не совпал с запрошенным"
+                )
             entry = str(manifest.get("entry") or "").strip().lstrip("/")
             seed = str(manifest.get("seed") or "").strip().lstrip("/")
             if entry and entry not in names:
                 return PackInstallResult(ok=False, error="бандл из манифеста отсутствует в архиве")
             if seed and seed not in names:
                 return PackInstallResult(ok=False, error="сид из манифеста отсутствует в архиве")
+            assets = manifest.get("assets", [])
+            if not isinstance(assets, list) or any(
+                not isinstance(asset, str) or asset not in names or zf.getinfo(asset).is_dir() for asset in assets
+            ):
+                return PackInstallResult(ok=False, pack_id=pack_id, error="ресурс из манифеста отсутствует в архиве")
             if not entry and not seed:
                 return PackInstallResult(ok=False, error="в манифесте нет ни бандла, ни сида")
             required = manifest.get("hostApiVersion")
@@ -246,16 +270,31 @@ def install_pack_from_zip(archive: Path) -> PackInstallResult:
                     pack_id=pack_id,
                     error=f"набор собран под версию сайта {required}, эта версия понимает {HOST_API_MIN_VERSION}-{HOST_API_VERSION}",
                 )
-            refusal = _refuse_replacement(pack_id, manifest)
-            if refusal:
-                logger.warning("[Site:Packs] Набор {} не заменён: {}", pack_id, refusal)
-                return PackInstallResult(ok=False, pack_id=pack_id, error=refusal)
-
-            destination = packs_dir() / pack_id
-            if destination.exists():
-                shutil.rmtree(destination)
-            destination.mkdir(parents=True, exist_ok=True)
-            zf.extractall(destination)
+            directory = packs_dir()
+            destination = directory / pack_id
+            with tempfile.TemporaryDirectory(dir=directory, prefix=".install-") as tmp:
+                staged = Path(tmp) / "new"
+                staged.mkdir()
+                zf.extractall(staged)
+                with _pack_write_lock(directory):
+                    refusal = _refuse_replacement(pack_id, manifest)
+                    if refusal:
+                        logger.warning("[Site:Packs] Набор {} не заменён: {}", pack_id, refusal)
+                        return PackInstallResult(ok=False, pack_id=pack_id, error=refusal)
+                    previous = Path(f"{tmp}-previous") if destination.exists() else None
+                    if previous is not None:
+                        destination.rename(previous)
+                    try:
+                        staged.rename(destination)
+                    except OSError:
+                        if previous is not None:
+                            previous.rename(destination)
+                        raise
+                if previous is not None:
+                    try:
+                        shutil.rmtree(previous)
+                    except OSError as error:
+                        logger.warning("[Site:Packs] Не удалось удалить предыдущую копию {}: {}", previous, error)
     except zipfile.BadZipFile:
         return PackInstallResult(ok=False, error="архив повреждён")
     except Exception as e:
@@ -269,8 +308,6 @@ def install_pack_from_zip(archive: Path) -> PackInstallResult:
 
 async def download_and_install_pack(pack_id: str) -> PackInstallResult:
     """Ставит набор из источника. Архив попадает в каталог паков только после проверки."""
-    import tempfile
-
     from core.rpc import fetch_pack_payload
 
     if not is_safe_pack_id(pack_id):
@@ -284,12 +321,7 @@ async def download_and_install_pack(pack_id: str) -> PackInstallResult:
     with tempfile.TemporaryDirectory() as tmp:
         archive = Path(tmp) / f"{pack_id}.zip"
         archive.write_bytes(payload)
-        result = install_pack_from_zip(archive)
-
-    if result.ok and result.pack_id != pack_id:
-        remove_pack(result.pack_id)
-        return PackInstallResult(ok=False, pack_id=pack_id, error="id в манифесте не совпал с запрошенным")
-    return result
+        return install_pack_from_zip(archive, expected_pack_id=pack_id)
 
 
 async def available_pack_version(pack_id: str, *, timeout: float = 5.0) -> str:
@@ -329,9 +361,11 @@ def remove_pack(pack_id: str) -> bool:
     """Удаляет установленный пак вместе с файлами."""
     if not is_safe_pack_id(pack_id):
         return False
-    destination = packs_dir() / pack_id.strip()
-    if not destination.is_dir():
-        return False
-    shutil.rmtree(destination)
+    directory = packs_dir()
+    destination = directory / pack_id.strip()
+    with _pack_write_lock(directory):
+        if not destination.is_dir():
+            return False
+        shutil.rmtree(destination)
     logger.info("[Site:Packs] Набор {} удалён", pack_id)
     return True

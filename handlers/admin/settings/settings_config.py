@@ -1,7 +1,7 @@
 from typing import Final
 
 from core.settings.autopay_locations import AUTOPAY_MANAGEMENT_OPTIONS
-from settings.buttons import KASSA2328, YOOKASSA_SBP
+from settings.buttons import KASSA2328, PAYRED, YOOKASSA_SBP
 
 
 BUTTON_TITLES: Final[dict[str, str]] = {
@@ -91,6 +91,7 @@ PAYMENT_PROVIDER_TITLES: Final[dict[str, str]] = {
     "PAYHOT_SBP": "PayHOT СБП",
     "PAYHOT_SBERPAY": "PayHOT SberPay",
     "PAYHOT_AUTOPAY": "PayHOT · автоплатёж карты / СБП",
+    "PAYRED": PAYRED,
 }
 
 PAYMENT_CASHBOX_TITLES: Final[dict[str, str]] = {
@@ -109,6 +110,7 @@ PAYMENT_CASHBOX_TITLES: Final[dict[str, str]] = {
     "STARS": "Telegram Stars",
     "KASSA2328": "2328 (криптовалюта)",
     "PAYHOT": "PayHOT",
+    "PAYRED": "PayRed",
 }
 
 PAYMENT_CASHBOX_GROUPS: Final[dict[str, tuple[str, ...]]] = {
@@ -127,6 +129,7 @@ PAYMENT_CASHBOX_GROUPS: Final[dict[str, tuple[str, ...]]] = {
     "STARS": ("STARS",),
     "KASSA2328": ("KASSA2328",),
     "PAYHOT": ("PAYHOT_CARDS", "PAYHOT_SBP", "PAYHOT_SBERPAY", "PAYHOT_AUTOPAY"),
+    "PAYRED": ("PAYRED",),
 }
 
 MODES_TITLES: Final[dict[str, str]] = {

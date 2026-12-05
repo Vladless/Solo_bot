@@ -78,7 +78,7 @@ def _configured_fast_providers(providers_map: dict) -> list[str]:
     if USE_NEW_PAYMENT_FLOW and (providers_map.get("KASSA2328") or {}).get("enabled") and "KASSA2328" not in configured:
         configured.append("KASSA2328")
     if USE_NEW_PAYMENT_FLOW:
-        for provider in ("PAYHOT_CARDS", "PAYHOT_SBP", "PAYHOT_SBERPAY"):
+        for provider in ("PAYHOT_CARDS", "PAYHOT_SBP", "PAYHOT_SBERPAY", "PAYRED"):
             if (providers_map.get(provider) or {}).get("enabled") and provider not in configured:
                 configured.append(provider)
     return configured
@@ -227,6 +227,8 @@ async def _run_provider_flow(
                 logger.warning(f"[FAST_FLOW] Не удалось удалить меню перед STARS: {error}")
         if provider_upper == "FREEKASSA":
             await func(callback_query, state=state, session=session)
+        elif provider_upper == "PAYRED":
+            await func(callback_query, session, checkout={"state": temp_key, "data": payload})
         elif provider_upper in {
             "YOOKASSA_AUTOPAY",
             "KASSAI_AUTOPAY",

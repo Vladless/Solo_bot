@@ -45,6 +45,8 @@ export function DefaultTariffPanelBlockView({ block, context, editMode }: TypedB
     renameBusy,
     renameError,
     connectLink,
+    canConnect,
+    missingPage,
     keyTitle,
     startRename,
     saveRename,
@@ -355,7 +357,7 @@ export function DefaultTariffPanelBlockView({ block, context, editMode }: TypedB
       cursor: "pointer",
     });
 
-    const showConnectSection = cfg.showConnectSection && (isPreview || connectLink !== "");
+    const showConnectSection = cfg.showConnectSection && (isPreview || canConnect || missingPage || connectLink !== "");
     const heroDivider = <div aria-hidden style={{ width: 1, alignSelf: "stretch", background: hexToRgba(onAccent, 0.16), flexShrink: 0 }} />;
 
     const chipsRow = list.length > 1 && !isPreview ? (
@@ -439,8 +441,8 @@ export function DefaultTariffPanelBlockView({ block, context, editMode }: TypedB
       <button
         type="button"
         onClick={onConnect}
-        disabled={!connectLink}
-        style={{ ...heroBtn(onAccent, t.accent), minHeight: isMobile ? 52 : 44, flex: isMobile ? "0 0 auto" : "1 1 0", width: isMobile ? "100%" : undefined, minWidth: 0, padding: "0 12px", whiteSpace: "nowrap", fontSize: isMobile ? t.font.md : t.font.sm, opacity: connectLink || isPreview ? 1 : 0.5, cursor: connectLink || isPreview ? "pointer" : "default" }}
+        disabled={!canConnect}
+        style={{ ...heroBtn(onAccent, t.accent), minHeight: isMobile ? 52 : 44, flex: isMobile ? "0 0 auto" : "1 1 0", width: isMobile ? "100%" : undefined, minWidth: 0, padding: "0 12px", whiteSpace: "nowrap", fontSize: isMobile ? t.font.md : t.font.sm, opacity: canConnect || isPreview ? 1 : 0.5, cursor: canConnect ? "pointer" : "default" }}
       >
         {cfg.connectLabel}
       </button>
@@ -561,6 +563,7 @@ export function DefaultTariffPanelBlockView({ block, context, editMode }: TypedB
         {sublineEl}
         {progressEl}
         {connectBtn}
+        {connectBtn && missingPage ? <p role="status">{missingPage}</p> : null}
         {shareBtn || qrBtn ? <div style={{ display: "flex", gap: t.space.smPlus }}>{shareBtn}{qrBtn}</div> : null}
         {tariffButtons}
       </>
@@ -578,6 +581,7 @@ export function DefaultTariffPanelBlockView({ block, context, editMode }: TypedB
               {shareBtn}
               {qrBtn}
             </div>
+            {connectBtn && missingPage ? <p role="status">{missingPage}</p> : null}
           </div>
           {heroDivider}
           <div style={{ flex: "1 1 0", minWidth: 0, display: "flex", flexDirection: "column", gap: t.space.md }}>

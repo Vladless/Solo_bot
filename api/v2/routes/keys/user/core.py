@@ -9,6 +9,7 @@ from .._common import (
     _key_actions_config,
     user_router,
 )
+from .import_metadata import key_import_metadata
 
 
 async def _is_key_renew_available(session: AsyncSession, key) -> bool:
@@ -30,8 +31,9 @@ async def user_keys(
 
     billing_user_id = await resolve_billing_user_id(request, identity, session)
     keys = await get_keys(session, billing_user_id)
+    metadata = await key_import_metadata(session, keys, billing_user_id)
     result: list[AccountKeyResponse] = []
-    for key in keys:
+    for key, (panel_type, subscription_page_url) in zip(keys, metadata, strict=True):
         key_actions = AccountKeyActionsAvailability()
         key_ref = str(getattr(key, "client_id", "") or getattr(key, "email", "") or "")
         actions_key = cache_key("key_actions", key_ref)
@@ -43,7 +45,9 @@ async def user_keys(
                 cached_actions = None
         if not isinstance(cached_actions, dict):
             try:
-                _, markup, _ = await build_key_view_payload(session, billing_user_id, key_ref)
+                _, markup, _ = await build_key_view_payload(
+                    session, billing_user_id, key_ref, include_panel_usage=False
+                )
                 key_actions = _extract_key_actions_from_markup(markup)
                 """Действия ключа меняются только вместе с самим ключом, а тот чистит кеш сам."""
                 await cache_set(actions_key, key_actions.model_dump(), 600)
@@ -62,6 +66,8 @@ async def user_keys(
                 expiry_time=int(getattr(key, "expiry_time", 0) or 0),
                 key=getattr(key, "key", None),
                 remnawave_link=getattr(key, "remnawave_link", None),
+                panel_type=panel_type,
+                subscription_page_url=subscription_page_url,
                 is_frozen=bool(getattr(key, "is_frozen", False)),
                 actions=key_actions,
             )
@@ -337,6 +343,7 @@ async def user_key_update_alias(
     ).scalar_one_or_none()
     if db_key is None:
         raise HTTPException(status_code=404, detail="Подписка не найдена")
+    [(panel_type, subscription_page_url)] = await key_import_metadata(session, [db_key], billing_user_id)
     db_key.alias = alias
     await session.flush()
     from database.keys import invalidate_key_details, invalidate_keys_list
@@ -353,6 +360,8 @@ async def user_key_update_alias(
         expiry_time=int(getattr(db_key, "expiry_time", 0) or 0),
         key=getattr(db_key, "key", None),
         remnawave_link=getattr(db_key, "remnawave_link", None),
+        panel_type=panel_type,
+        subscription_page_url=subscription_page_url,
         is_frozen=bool(getattr(db_key, "is_frozen", False)),
     )
 

@@ -213,6 +213,10 @@ async def security_and_cache_middleware(request: Request, call_next):
             response.headers["Content-Disposition"] = "attachment"
         return response
 
+    cache_directives = response.headers.get("cache-control", "").lower().split(",")
+    if any(directive.strip() == "no-store" for directive in cache_directives):
+        return response
+
     if request.method == "GET" and response.status_code == 200 and "application/json" in content_type:
         content_length_header = response.headers.get("content-length")
         try:

@@ -142,6 +142,7 @@ PAYHOT_SBP = "🏦 PayHOT: СБП"
 PAYHOT_SBERPAY = "🟢 PayHOT: SberPay"
 TRIBUTE = "💳 Tribute"
 HELEKET = "Heleket Crypto"
+PAYRED = "PayRed · криптовалюта"
 
 # === ЮКасса и автоплатежи ===
 

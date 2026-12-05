@@ -73,6 +73,8 @@ class AccountKeyResponse(BaseModel):
     expiry_time: int = 0
     key: str | None = None
     remnawave_link: str | None = None
+    panel_type: Literal["remnawave", "3x-ui"] | None = None
+    subscription_page_url: str | None = None
     is_frozen: bool = False
     actions: AccountKeyActionsAvailability | None = None
 

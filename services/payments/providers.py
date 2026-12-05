@@ -1,5 +1,6 @@
 from typing import Any
 
+from core.settings import payred_config
 from core.settings.kassa2328_config import KASSA2328_INVOICE_CURRENCY
 from hooks.hooks import run_hooks
 
@@ -194,6 +195,13 @@ PROVIDERS_BASE: dict[str, dict[str, Any]] = {
         "module": "payhot",
         "order": 24,
     },
+    "PAYRED": {
+        "currency": "RUB",
+        "menu_currency": "USD",
+        "value": "pay_payred",
+        "fast": "pay_checkout",
+        "order": 27,
+    },
 }
 
 WEB_LINK_PROVIDER_IDS = (
@@ -223,6 +231,7 @@ WEB_LINK_PROVIDER_IDS = (
     "PAYHOT_SBP",
     "PAYHOT_SBERPAY",
     "PAYHOT_AUTOPAY",
+    "PAYRED",
 )
 
 TELEGRAM_ONLY_PROVIDER_IDS = (
@@ -268,11 +277,16 @@ def get_provider_menu_currency(provider: dict[str, Any]) -> str:
     return str(provider.get("menu_currency") or provider.get("currency") or "").upper()
 
 
+def is_provider_enabled(name: str, flags: dict[str, bool]) -> bool:
+    """Проверяет доступность кассы по флагу и обязательным реквизитам."""
+    return bool(flags.get(name)) and (name != "PAYRED" or payred_config.configured())
+
+
 def get_providers(flags: dict[str, bool]) -> dict[str, dict[str, Any]]:
     providers: dict[str, dict[str, Any]] = {}
     for name, base in PROVIDERS_BASE.items():
         cfg = dict(base)
-        cfg["enabled"] = bool(flags.get(name))
+        cfg["enabled"] = is_provider_enabled(name, flags)
         providers[name] = cfg
     return providers
 

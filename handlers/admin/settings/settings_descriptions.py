@@ -124,6 +124,7 @@ SECTION_DESCRIPTIONS: Final[dict[str, str]] = {
 SETTING_HINTS: Final[dict[str, str]] = {
     **YOOKASSA_AUTOPAY_SETTING_HINTS,
     "KASSA2328": "Приём платежей через 2328. Настройте KASSA2328_PROJECT_UUID и KASSA2328_API_KEY на сервере.",
+    "PAYRED": "Оплата криптовалютой через PayRed. Укажите PAYRED_PROJECT_ID и PAYRED_KEY в настройках сервера.",
     "CHANNEL_BUTTON_ENABLE": "Кнопка перехода в ваш канал в меню бота",
     "DONATIONS_BUTTON_ENABLE": "Кнопка донатов в главном меню",
     "BALANCE_BUTTON_ENABLE": "Пополнение баланса и кнопка баланса в профиле. Оплата заказов остаётся доступной.",

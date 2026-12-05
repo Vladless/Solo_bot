@@ -33,6 +33,7 @@ from .paritypay import router as paritypay_router
 from .pay import router as pay_router
 from .payhot import router as payhot_router
 from .payhot_autopay import router as payhot_autopay_router
+from .payred import router as payred_router
 from .platega import router as platega_router
 from .robokassa import router as robokassa_router
 from .stars import router as stars_router
@@ -57,6 +58,7 @@ router.include_router(autopay_management_router)
 router.include_router(kassa2328_router)
 router.include_router(yookassa_router)
 router.include_router(payhot_router)
+router.include_router(payred_router)
 
 if PROVIDERS.get("YOOMONEY", {}).get("enabled"):
     router.include_router(yoomoney_router)

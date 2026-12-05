@@ -146,6 +146,7 @@ async def process_success_payment(
                     "paritypay",
                     "overpay",
                     "payhot",
+                    "payred",
                 }:
                     currency = str(parsed.currency).upper()
                     if currency not in {"RUB", "643"}:
@@ -172,6 +173,8 @@ async def process_success_payment(
                 if update_original_amount is not None:
                     row.original_amount = update_original_amount
             else:
+                if canonical_payment_provider(provider) == "payred":
+                    raise ValueError("PayRed invoice must exist before settlement")
                 if (
                     canonical_payment_provider(provider) in {"yookassa", "yookassa_autopay"}
                     and (parsed.metadata or {}).get("yookassa_invoice") == "frozen"

@@ -6,7 +6,7 @@ import { formatPeriodLabel } from "@/components/constructor/blockContent/cabinet
 import { useViewportIsMobile } from "@/lib/responsive";
 import type { TypedBlockViewProps } from "@/components/constructor/blockContent/viewTypes";
 import { useScreenFlip } from "@/components/constructor/blockContent/pageFlip";
-import { buildAppImportUrl } from "@/lib/platform-detect";
+import { isRemnawaveSubscription, remnawavePageOpenErrorText, remnawavePageUnavailableText, resolveSubscriptionConnect } from "../../../../_shared/subscriptionDestination";
 import { openSubscriptionImportLink } from "@/lib/telegram-webapp";
 import { useLocale } from "@/lib/i18n";
 import { useAppInfo } from "@/app/AppInfoProvider";
@@ -98,12 +98,19 @@ export function useTariffPanel({ block, context }: Pick<TypedBlockViewProps<"def
     }
     finally { setRenameBusy(false); }
   };
+  const destination = resolveSubscriptionConnect(activeKey, { connect: appInfo.connect });
+  const connectAllowed = activeKey?.actions?.can_connect_device !== false && !isPreview;
+  const canConnect = Boolean(destination) && connectAllowed;
+  const remna = isRemnawaveSubscription(activeKey);
+  const missingPage = connectAllowed && !destination && remna
+    ? remnawavePageUnavailableText(locale)
+    : "";
   const onConnect = () => {
-    if (!connectLink || isPreview) return;
-    const remna = activeKey?.remnawave_link?.trim() || "";
-    const target = remna || buildAppImportUrl(connectLink, appInfo.connect);
-    if (!openSubscriptionImportLink(target, remna ? "_blank" : "_self")) {
-      window.alert(locale === "en" ? "Could not open the app. Copy your subscription link and add it to your VPN client." : "Не удалось открыть приложение. Скопируйте ссылку на подписку и добавьте её в VPN-клиент.");
+    if (!destination || !canConnect) return;
+    if (!openSubscriptionImportLink(destination.href, destination.target)) {
+      window.alert(remna
+        ? remnawavePageOpenErrorText(locale)
+        : locale === "en" ? "Could not open the app. Copy your subscription link and add it to your VPN client." : "Не удалось открыть приложение. Скопируйте ссылку на подписку и добавьте её в VPN-клиент.");
     }
   };
   const onCopy = () => {
@@ -489,6 +496,8 @@ export function useTariffPanel({ block, context }: Pick<TypedBlockViewProps<"def
     renameBusy,
     renameError,
     connectLink,
+    canConnect,
+    missingPage,
     keyTitle,
     startRename,
     saveRename,

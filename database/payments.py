@@ -715,6 +715,7 @@ async def cancel_expired_pending_payments(session: AsyncSession) -> int:
                     "OVERPAY_AUTOPAY",
                     "PAYHOT_AUTOPAY",
                     "2328",
+                    "PAYRED",
                     "PAYHOT",
                     "PAYHOT_CARDS",
                     "PAYHOT_SBP",

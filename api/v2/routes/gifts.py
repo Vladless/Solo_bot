@@ -49,6 +49,7 @@ from services.gifts import (
 )
 from services.payments.payment_links import PaymentLinkRequest, create_payment_link, store_provider_checkout
 from services.tariffs import ConfigOptionRejected, calculate_config_price, ensure_allowed_config
+from settings import texts
 from settings.config import GIFT_BUTTON
 
 
@@ -259,12 +260,9 @@ async def create_gift_for_user(
     new_balance = float(await get_balance(session, billing_user_id))
     message = f"Подарок создан — {result.tariff_name} на {result.duration_text}"
     if result.cashback_rub:
-        message += f". Кэшбек за подарок зачислен на ваш баланс: {result.cashback_rub} ₽."
+        message += ". " + texts.CASHBACK_GIFT_CREDITED_PLAIN.format(reward=result.cashback_rub)
     if result.pending_cashback_rub:
-        message += (
-            f". Кэшбек {result.pending_cashback_rub} ₽ поступит на баланс, когда получатель впервые "
-            "зарегистрируется по ссылке этого подарка и активирует его."
-        )
+        message += ". " + texts.CASHBACK_GIFT_PENDING_PLAIN.format(reward=result.pending_cashback_rub)
     return GiftCreateResponse(
         ok=True,
         message=message,

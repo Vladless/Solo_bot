@@ -194,7 +194,9 @@ async def build_keys_response(
     return builder.as_markup(), response_message
 
 
-async def build_key_view_payload(session: AsyncSession, tg_id: int, key_ref_or_email: str):
+async def build_key_view_payload(
+    session: AsyncSession, tg_id: int, key_ref_or_email: str, *, include_panel_usage: bool = True
+):
     key_obj = await resolve_key(session, tg_id, key_ref_or_email)
     key_name = key_obj.email if key_obj else key_ref_or_email
     record = await get_key_details(session, key_name)
@@ -277,7 +279,7 @@ async def build_key_view_payload(session: AsyncSession, tg_id: int, key_ref_or_e
 
     hwid_count = None
     remna_used_gb = None
-    if is_full_remnawave and client_id:
+    if include_panel_usage and is_full_remnawave and client_id:
         profile = await get_remnawave_profile(
             session,
             str(server_name),

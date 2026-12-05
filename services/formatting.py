@@ -8,25 +8,15 @@ from settings.config import USERNAME_BOT
 
 def cashback_history_purpose(metadata: dict | None) -> str:
     """Описывает начисление по ставке и сумме, записанным при оплате."""
-    names = getattr(
-        texts,
-        "CASHBACK_HISTORY_OPERATIONS",
-        {
-            "balance_topup": "пополнение баланса",
-            "tariff_purchase": "покупку тарифа",
-            "key_renewal": "продление",
-            "gift_create": "покупку подарка",
-            "key_addons": "докупку опций",
-        },
-    )
     meta = metadata if isinstance(metadata, dict) else {}
     operation = meta.get("operation")
-    name = names.get(operation) if isinstance(operation, str) else None
+    name = texts.CASHBACK_HISTORY_OPERATIONS.get(operation) if isinstance(operation, str) else None
     if not name:
-        return "Кэшбек"
-    title = f"Кэшбек за {name}"
+        return texts.CASHBACK_HISTORY_LABEL
     if operation == "gift_create" and meta.get("new_recipient_only"):
-        title = getattr(texts, "CASHBACK_HISTORY_NEW_GIFT", "Кэшбек за активацию подарка новым получателем")
+        title = texts.CASHBACK_HISTORY_NEW_GIFT
+    else:
+        title = texts.CASHBACK_HISTORY_TITLE.format(operation=name)
     try:
         rate = float(meta["percent"])
         base = float(meta["base_rub"])
@@ -36,7 +26,7 @@ def cashback_history_purpose(metadata: dict | None) -> str:
         return title
     percent = str(rate).removesuffix(".0").replace(".", ",")
     amount = str(base).removesuffix(".0").replace(".", ",")
-    return f"{title} · {percent}% от {amount} ₽"
+    return texts.CASHBACK_HISTORY_DETAILS.format(title=title, percent=percent, amount=amount)
 
 
 def get_plural_form(num: int, form1: str, form2: str, form3: str) -> str:

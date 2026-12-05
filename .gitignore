@@ -71,6 +71,7 @@ storage/
 /data/
 static/
 packs/*
+!packs/tsconfig.json
 !packs/default/
 !packs/_shared/
 packs/_shared/**

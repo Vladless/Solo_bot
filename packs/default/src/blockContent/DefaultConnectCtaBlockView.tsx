@@ -33,7 +33,6 @@ import {
   parseApps,
   parseSteps,
   platformLabels,
-  resolveImportUrl,
   type AppItem,
   type AppStep,
 } from "@/components/constructor/blockContent/appCatalog";
@@ -41,6 +40,7 @@ import { useAppInstallFlow } from "@/components/constructor/blockContent/useAppI
 import { useAppInfo } from "@/app/AppInfoProvider";
 import { useToast } from "@/components/ui/Toast";
 import { useLocale } from "@/lib/i18n";
+import { isRemnawaveSubscription, remnawavePageOpenErrorText, remnawavePageUnavailableText, resolveSubscriptionConnect } from "../../../_shared/subscriptionDestination";
 import { openSubscriptionImportLink } from "@/lib/telegram-webapp";
 import { slugToPath } from "@/lib/web-page-registry";
 
@@ -158,18 +158,26 @@ export function DefaultConnectCtaBlockView({ block, context }: TypedBlockViewPro
     finally { setRenameBusy(false); }
   };
 
-  const connectHref =
-    link && !isPreview
-      ? !flow.selected && remnawaveLink
-        ? remnawaveLink
-        : resolveImportUrl(link, flow.selected, flow.platform, appInfo.connect)
-      : "";
-  const connectExternal = /^https?:/i.test(connectHref);
+  const connectAllowed = !isPreview && activeKey?.actions?.can_connect_device !== false;
+  const destination = connectAllowed ? resolveSubscriptionConnect(activeKey, {
+    app: flow.selected, platform: flow.platform, connect: appInfo.connect,
+  }) : null;
+  const connectHref = destination?.href ?? "";
+  const remna = isRemnawaveSubscription(activeKey);
+  const missingPage = !destination && remna;
+  const incompatibleAppHint = cfg.showConnect && cfg.connectLabel && connectAllowed && !destination && (missingPage || (link && flow.selected))
+    ? <p role="status">{missingPage
+      ? remnawavePageUnavailableText(locale)
+      : locale === "en" ? "Select the VPN app this subscription link was issued for." : "Выберите приложение, для которого выдана ссылка на подписку."}</p>
+    : null;
+  const connectExternal = destination?.target === "_blank";
   const onConnect = (event: MouseEvent<HTMLAnchorElement>) => {
     event.preventDefault();
-    if (isPreview || !connectHref) return;
-    if (!openSubscriptionImportLink(connectHref, connectExternal ? "_blank" : "_self")) {
-      toast.error(locale === "en" ? "Could not open the app. Copy your subscription link and add it to your VPN client." : "Не удалось открыть приложение. Скопируйте ссылку на подписку и добавьте её в VPN-клиент.");
+    if (!destination) return;
+    if (!openSubscriptionImportLink(destination.href, destination.target)) {
+      toast.error(remna
+        ? remnawavePageOpenErrorText(locale)
+        : locale === "en" ? "Could not open the app. Copy your subscription link and add it to your VPN client." : "Не удалось открыть приложение. Скопируйте ссылку на подписку и добавьте её в VPN-клиент.");
     }
   };
 
@@ -290,7 +298,7 @@ export function DefaultConnectCtaBlockView({ block, context }: TypedBlockViewPro
                   href={connectHref || undefined}
                   {...(connectExternal ? { target: "_blank", rel: "noopener noreferrer" } : {})}
                   onClick={onConnect}
-                  aria-disabled={!link}
+                  aria-disabled={!connectHref}
                   style={{
                     ...btnSolid(t),
                     minHeight: t.px(CONTROL_H),
@@ -302,13 +310,14 @@ export function DefaultConnectCtaBlockView({ block, context }: TypedBlockViewPro
                     alignItems: "center",
                     justifyContent: "center",
                     textDecoration: "none",
-                    opacity: link ? 1 : 0.5,
-                    cursor: link ? "pointer" : "default",
+                    opacity: connectHref ? 1 : 0.5,
+                    cursor: connectHref ? "pointer" : "default",
                   }}
                 >
                   {cfg.connectLabel}
                 </a>
               ) : null}
+              {incompatibleAppHint}
 
               {flow.steps.length > 0 ? (
                 <div style={{ display: "flex", flexDirection: "column", gap: t.space.sm }}>
@@ -505,7 +514,7 @@ export function DefaultConnectCtaBlockView({ block, context }: TypedBlockViewPro
 
           <div style={{ display: "flex", gap: t.space.smPlus, flexWrap: "nowrap" }}>
             {cfg.showConnect && cfg.connectLabel ? (
-              <a href={connectHref || undefined} {...(connectExternal ? { target: "_blank", rel: "noopener noreferrer" } : {})} onClick={onConnect} aria-disabled={!link} style={{ ...heroBtn(onAccent, t.accent), flex: "1 1 0", minWidth: 0, padding: "0 12px", whiteSpace: "nowrap", textDecoration: "none", opacity: link ? 1 : 0.5, cursor: link ? "pointer" : "default" }}>
+              <a href={connectHref || undefined} {...(connectExternal ? { target: "_blank", rel: "noopener noreferrer" } : {})} onClick={onConnect} aria-disabled={!connectHref} style={{ ...heroBtn(onAccent, t.accent), flex: "1 1 0", minWidth: 0, padding: "0 12px", whiteSpace: "nowrap", textDecoration: "none", opacity: connectHref ? 1 : 0.5, cursor: connectHref ? "pointer" : "default" }}>
                 {cfg.connectLabel}
               </a>
             ) : null}
@@ -520,6 +529,7 @@ export function DefaultConnectCtaBlockView({ block, context }: TypedBlockViewPro
               </button>
             ) : null}
           </div>
+          {incompatibleAppHint}
       </div>
       {qrModal}
     </div>,

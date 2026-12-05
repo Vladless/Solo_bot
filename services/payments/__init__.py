@@ -17,6 +17,7 @@ from database.referrals import get_referral_by_referred_id, mark_referral_reward
 from database.users import update_balance
 from logger import logger
 from services.payments.cashback_basis import roll_cashback_basis
+from settings import texts
 from settings.config import (
     CHECK_REFERRAL_REWARD_ISSUED,
     REFERRAL_BONUS_PERCENTAGES,
@@ -113,10 +114,10 @@ async def credit_cashback(session: AsyncSession, user_id: int, reward: int, meta
     """Зачисляет рассчитанную сумму и записывает её в историю операций."""
     owner = await resolve_user_optional(session, user_id)
     if owner is None:
-        raise ValueError("Пользователь для начисления кэшбэка не найден")
+        raise ValueError(texts.CASHBACK_USER_NOT_FOUND)
     uid = UserId(owner.id)
     if await update_balance(session, uid, reward) is None:
-        raise ValueError("Не удалось начислить кэшбэк")
+        raise ValueError(texts.CASHBACK_CREDIT_FAILED)
     await add_payment(
         session,
         user_id=uid,

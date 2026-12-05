@@ -75,6 +75,8 @@ async def store_provider_checkout(
         "KASSA2328",
     }:
         await create_temporary_data(session, user_ref, state, data)
+        if str(provider_id).strip().upper() == "PAYRED":
+            session.info["payred_expected_checkout"] = {"state": state, "data": data}
     await session.commit()
 
 
@@ -111,6 +113,10 @@ async def create_payment_link(
     """Формирует платёжную ссылку через зарегистрированную кассу."""
     await merge_creators_from_hooks()
     provider_key = request.provider_id.strip().upper()
+    if provider_key == "PAYRED":
+        from services.payments.payred.service import create_link
+
+        register_payment_creator("PAYRED", create_link)
     if provider_key == "KASSAI_AUTOPAY":
         from services.payments.kassai_autopay.service import create_link
 
@@ -161,6 +167,7 @@ async def create_payment_link(
             "OVERPAY_AUTOPAY",
             "PAYHOT_AUTOPAY",
             "KASSA2328",
+            "PAYRED",
         }:
             metadata = await capture_payment_checkout(session, request.legacy_user_ref, metadata)
         url, payment_id = await creator(

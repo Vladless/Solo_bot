@@ -33,6 +33,12 @@ async def reconcile_pending_payment(payment: dict) -> str:
     if not payment_id or _throttled(payment_id):
         return ""
 
+    if provider == "payred":
+        from services.payments.payred.service import reconcile_payment
+
+        status = await reconcile_payment(payment)
+        return "success" if status == "success" else "canceled" if status == "cancelled" else ""
+
     if provider == "2328":
         status = str(await reconcile_kassa2328_payment(payment_id) or "").lower()
         if status in {"paid", "overpaid"}:

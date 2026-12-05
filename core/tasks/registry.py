@@ -56,6 +56,7 @@ from core.tasks.loop_tasks import (
 from core.tasks.module_tasks import discover_module_loop_tasks
 from core.tasks.periodic_manager import periodic_task_manager
 from services.key_panel_cleanup import key_panel_cleanup_loop
+from services.payments.payred.worker import reconcile_loop as payred_reconcile_loop
 
 
 _TASKS_REGISTERED = False
@@ -103,6 +104,7 @@ def register_periodic_tasks() -> None:
     periodic_task_manager.register_loop_task("kassai_autopay", kassai_autopay_loop)
     periodic_task_manager.register_loop_task("overpay_autopay", overpay_autopay_loop)
     periodic_task_manager.register_loop_task("payhot_autopay", payhot_autopay_loop)
+    periodic_task_manager.register_loop_task("payred_reconcile", payred_reconcile_loop)
     periodic_task_manager.register_loop_task("yookassa_refunds", yookassa_refunds_loop)
     for task_id, runner in discover_module_loop_tasks():
         periodic_task_manager.register_loop_task(task_id, runner)

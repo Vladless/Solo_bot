@@ -50,6 +50,7 @@ from database.referrals import get_referral_stats
 from database.web_notifications import count_unread_for_identity
 from logger import logger
 from services.formatting import cashback_history_purpose
+from settings import texts
 from utils.referral_codes import encode_referral_code
 
 
@@ -446,8 +447,8 @@ async def get_my_payment_invoice(
     )
     provider = str(payment.payment_system or "").upper() or "—"
     if payment.payment_system == "cashback" and status_norm in {"completed", "success", "paid"}:
-        status_label = "ЗАЧИСЛЕН"
-        provider = "Бонус на баланс"
+        status_label = texts.CASHBACK_RECEIPT_STATUS
+        provider = texts.CASHBACK_RECEIPT_PROVIDER
     user_label = identity.email or (f"tg · {identity.tg_id}" if identity.tg_id else identity.id)
     payment_identifier = str(payment.payment_id).strip() if payment.payment_id else ""
     title_suffix = payment_identifier if payment_identifier else f"#{payment.id}"

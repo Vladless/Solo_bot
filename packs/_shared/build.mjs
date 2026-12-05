@@ -1,9 +1,12 @@
-import { build } from "esbuild";
+import { createRequire } from "node:module";
 import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { rolesFromSource } from "./roles.mjs";
+
+const requireFromApp = createRequire(join(import.meta.dirname, "..", "..", "web-app", "package.json"));
+const { build } = requireFromApp("esbuild");
 
 /** Файл набора рядом с импортёром: локальные модули не уходят на мост хоста. */
 function resolveLocal(dir, spec) {
@@ -43,24 +46,28 @@ module.exports = host.require(${JSON.stringify(args.path)});`,
 }
 
 /** Собирает набор: бандл через мост хоста, манифест с ролями, сид и файлы рядом. */
-export async function buildPack(metaUrl) {
+export async function buildPack(metaUrl, plugins = []) {
   const root = dirname(fileURLToPath(metaUrl));
   const src = join(root, "src");
   const dist = join(root, "dist");
   mkdirSync(dist, { recursive: true });
 
-  await build({
+  const result = await build({
+    absWorkingDir: join(root, "..", ".."),
+    tsconfig: join(root, "..", "tsconfig.json"),
     entryPoints: [join(src, "entry.ts")],
     outfile: join(dist, "bundle.js"),
     bundle: true,
     format: "iife",
     target: "es2020",
+    supported: { nesting: false },
+    metafile: true,
     minify: true,
     jsx: "transform",
     jsxFactory: "h",
     jsxFragment: "Fragment",
     inject: [join(src, "jsx-shim.ts")],
-    plugins: [hostBridge(src)],
+    plugins: [...plugins, hostBridge(src)],
     logLevel: "info",
   });
 
@@ -68,10 +75,18 @@ export async function buildPack(metaUrl) {
   const roles = rolesFromSource(src);
   manifest.elements = (manifest.elements ?? []).map((item) => (roles[item.type] ? { ...item, roles: roles[item.type] } : item));
   /** Отпечаток сборки: версию между правками не поднимают, а браузер кеширует бандл по адресу. */
-  manifest.buildId = createHash("sha256").update(readFileSync(join(dist, "bundle.js"))).digest("hex").slice(0, 12);
+  const hasBundledCss = Object.values(result.metafile.outputs).some((output) => output.cssBundle);
+  const hash = createHash("sha256").update(readFileSync(join(dist, "bundle.js")));
+  if (hasBundledCss) hash.update(readFileSync(join(dist, "bundle.css")));
+  manifest.buildId = hash.digest("hex").slice(0, 12);
   writeFileSync(join(dist, "manifest.json"), JSON.stringify(manifest, null, 2), "utf8");
   if (manifest.seed) copyFileSync(join(root, manifest.seed), join(dist, manifest.seed));
-  for (const asset of manifest.assets ?? []) copyFileSync(join(root, asset), join(dist, asset));
+  for (const asset of manifest.assets ?? []) {
+    if (asset === "bundle.css" && hasBundledCss) continue;
+    const destination = join(dist, asset);
+    mkdirSync(dirname(destination), { recursive: true });
+    copyFileSync(join(root, asset), destination);
+  }
 
   const bundle = readFileSync(join(dist, "bundle.js"), "utf8");
   /** Своей копии React в наборе быть не должно: и ядро, и jsx-runtime приходят через мост хоста. */

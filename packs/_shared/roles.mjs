@@ -1,6 +1,8 @@
 import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
-import ts from "typescript";
+import { createRequire } from "node:module";
+
+const ts = createRequire(join(import.meta.dirname, "..", "..", "web-app", "package.json"))("typescript");
 
 /** Роли блоков объявлены в наборе один раз: манифест забирает их из того же файла. */
 export function rolesFromSource(src) {
