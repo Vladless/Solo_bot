@@ -9,9 +9,12 @@ from fastapi import APIRouter, Depends, Query
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from api.depends import get_session
+from api.shared.partners import partner_feature_enabled as _partner_feature_enabled
 from core.bootstrap import BUTTONS_CONFIG, MODES_CONFIG, MONEY_CONFIG, PAYMENTS_CONFIG
 from core.defaults import DEFAULT_WEB_CONFIG
+from core.executor import run_io
 from core.settings.bonus_config import is_daily_bonus_enabled
+from core.settings.buttons_config import referral_button_enabled
 from core.settings.money_config import CASHBACK_RATE_FIELDS, cashback_rate, get_currency_mode
 from core.settings.payhot_autopay_config import available_payment_methods, is_payhot_autopay_enabled
 from core.settings.web_config import (
@@ -52,7 +55,6 @@ from settings.config import (
     INSTRUCTIONS_BUTTON,
     PROJECT_NAME,
     REDIS_URL,
-    REFERRAL_BUTTON,
     REFERRAL_QR,
     REMNAWAVE_WEBAPP,
     REMNAWAVE_WEBAPP_OPEN_IN_BROWSER,
@@ -82,18 +84,6 @@ def _telegram_web_app_return_base() -> str | None:
     if bot:
         return f"https://telegram.me/{bot}"
     return None
-
-
-def _partner_feature_enabled() -> bool:
-    try:
-        from modules.partner_program import settings as partner_settings
-    except Exception:
-        return False
-    for key in ("PARTNER_PROGRAM_ENABLED", "PARTNER_BUTTON_ENABLED", "PARTNER_ENABLED"):
-        value = getattr(partner_settings, key, None)
-        if isinstance(value, bool):
-            return value
-    return True
 
 
 @router.get("/api", include_in_schema=False)
@@ -178,7 +168,7 @@ async def site_config(session: AsyncSession = Depends(get_session)):
     from api.v2.routes.partners import partners_table_exists
     from services.web_notify_rules import load_rules as load_notify_rules
 
-    partner_enabled = bool(_partner_feature_enabled()) and await partners_table_exists(session)
+    partner_enabled = await run_io(_partner_feature_enabled) and await partners_table_exists(session)
 
     from sqlalchemy import select
 
@@ -246,7 +236,7 @@ async def site_config(session: AsyncSession = Depends(get_session)):
             "referral_qr_enabled": bool(BUTTONS_CONFIG.get("REFERRAL_QR_BUTTON_ENABLE", REFERRAL_QR)),
             "instructions_enabled": bool(BUTTONS_CONFIG.get("INSTRUCTIONS_BUTTON_ENABLE", INSTRUCTIONS_BUTTON)),
             "gift_enabled": bool(BUTTONS_CONFIG.get("GIFT_BUTTON_ENABLE", GIFT_BUTTON)),
-            "referral_enabled": bool(BUTTONS_CONFIG.get("REFERRAL_BUTTON_ENABLED", REFERRAL_BUTTON)),
+            "referral_enabled": referral_button_enabled(),
             "top_referral_enabled": bool(BUTTONS_CONFIG.get("TOP_REFERRAL_BUTTON_ENABLE", TOP_REFERRAL_BUTTON)),
             "coupon_enabled": bool(BUTTONS_CONFIG.get("COUPON_BUTTON_ENABLE", True)),
             "qr_subscription_enabled": bool(MODES_CONFIG.get("HAPP_CRYPTOLINK_ENABLED", HAPP_CRYPTOLINK)),

@@ -10,6 +10,7 @@ from ..panel.keyboard import AdminPanelCallback, build_admin_back_btn
 from .settings_config import (
     ADMIN_NOTIFICATION_TITLES,
     BUTTON_TITLES,
+    GIFT_CASHBACK_RULE_TITLES,
     MODES_TITLES,
     MONEY_FIELDS,
     NOTIFICATION_TIME_FIELDS,
@@ -17,6 +18,8 @@ from .settings_config import (
     PAYMENT_CASHBOX_GROUPS,
     PAYMENT_CASHBOX_TITLES,
     PAYMENT_PROVIDER_TITLES,
+    REFERRAL_NEW_CLIENT_SOURCE_TITLES,
+    REFERRAL_RATE_TITLES,
     SINGLE_SUBSCRIPTION_TITLES,
 )
 
@@ -322,11 +325,19 @@ def build_settings_money_kb(money_state: dict[str, object], *, cashback: bool = 
                 value_text = str(value)
         elif key == "CASHBACK_MODE":
             value_text = "за покупки" if value == "purchases" else "за пополнения"
-        elif key in ("CASHBACK_GIFT_NEW_ONLY", "REFERRAL_REWARD_NEW_ONLY"):
-            if key == "CASHBACK_GIFT_NEW_ONLY" and money_state.get("CASHBACK_MODE") != "purchases":
+        elif key == "CASHBACK_GIFT_RULE":
+            if money_state.get("CASHBACK_MODE") != "purchases":
                 continue
-            title = "Получатели подарка" if key == "CASHBACK_GIFT_NEW_ONLY" else "Реферальные бонусы"
+            value_text = GIFT_CASHBACK_RULE_TITLES[str(value or "purchase")].lower()
+        elif key == "REFERRAL_REWARD_NEW_ONLY":
+            title = "Реферальные бонусы"
             value_text = "только новые" if value is True else "все"
+        elif key == "REFERRAL_NEW_CLIENT_SOURCE":
+            if money_state.get("REFERRAL_REWARD_NEW_ONLY") is not True:
+                continue
+            value_text = REFERRAL_NEW_CLIENT_SOURCE_TITLES[str(value or "link_or_gift")].lower()
+        elif key in REFERRAL_RATE_TITLES:
+            value_text = "свои" if value else "общие"
         elif key in CASHBACK_RATE_FIELDS.values():
             purchases = money_state.get("CASHBACK_MODE") == "purchases"
             if purchases == (key == "CASHBACK"):

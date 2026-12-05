@@ -16,21 +16,29 @@ from settings.buttons import BACK
 from ..panel.headers import menu_text, note, quote, section
 from ..panel.keyboard import AdminPanelCallback
 from .keyboard import MONEY_FIELDS, build_settings_money_kb
-from .settings_descriptions import SETTING_HINTS
+from .settings_config import GIFT_CASHBACK_RULE_TITLES, REFERRAL_NEW_CLIENT_SOURCE_TITLES, REFERRAL_RATE_TITLES
+from .settings_descriptions import (
+    GIFT_CASHBACK_RULE_HINTS,
+    MONEY_SETTINGS_DESCRIPTION,
+    REFERRAL_NEW_CLIENT_SOURCE_HINTS,
+    REFERRAL_RATE_FORMAT_HINT,
+    REFERRAL_RATE_PRIORITY_HINT,
+    SETTING_HINTS,
+)
 
 
-MONEY_SETTINGS_DESCRIPTION = "Валюты, курс, кэшбэк и наценка на конвертацию."
 _MOSCOW = ZoneInfo("Europe/Moscow")
-_AUDIENCE_SETTINGS = {
-    "settings_gift_audience": "CASHBACK_GIFT_NEW_ONLY",
-    "settings_referral_audience": "REFERRAL_REWARD_NEW_ONLY",
+_REWARD_SETTINGS = {
+    "settings_gift_rule": ("CASHBACK_GIFT_RULE", GIFT_CASHBACK_RULE_TITLES),
+    "settings_referral_audience": ("REFERRAL_REWARD_NEW_ONLY", {False: "Все", True: "Только новые"}),
+    "settings_referral_source": ("REFERRAL_NEW_CLIENT_SOURCE", REFERRAL_NEW_CLIENT_SOURCE_TITLES),
 }
 
 _CASHBACK_OPERATIONS = {
     "balance_topup": "за пополнение баланса",
     "tariff_purchase": "за покупку тарифа",
     "key_renewal": "за продление и автопродление",
-    "gift_create": "за покупку подарка",
+    "gift_create": "за подарок",
     "key_addons": "за докупку опций",
 }
 
@@ -63,11 +71,9 @@ def cashback_summary(config: dict, *, at: datetime | None = None) -> str:
         rule = cashback_quote(operation, 0, config=config, at=at)
         if rule.status == "disabled":
             continue
-        recipient = "отправителю" if operation == "gift_create" else "плательщику"
+        recipient = GIFT_CASHBACK_RULE_HINTS[rule.gift_rule].lower() if operation == "gift_create" else "плательщику"
         percent = str(rule.configured_rate).removesuffix(".0").replace(".", ",")
         detail = f"{label} — {percent} % {recipient}"
-        if rule.new_recipient_only:
-            detail += " после принятия подарка новым клиентом"
         if rule.starts_at or rule.ends_at:
             status = {"active": "Действует", "upcoming": "Запланировано", "expired": "Завершено"}[rule.status]
             detail += f"\n{status} · {cashback_span(rule.starts_at, rule.ends_at)}"
@@ -130,21 +136,33 @@ async def edit_money_field_start(
     key = keys[index - 1]
     back_action = "settings_cashback" if key.startswith("CASHBACK") else "settings_money"
     back_button = InlineKeyboardButton(text=BACK, callback_data=AdminPanelCallback(action=back_action).pack())
-    if key in _AUDIENCE_SETTINGS.values():
+    for action, (field, choices) in _REWARD_SETTINGS.items():
+        if key != field:
+            continue
         await state.clear()
-        action = next(action for action, field in _AUDIENCE_SETTINGS.items() if field == key)
+        current = MONEY_CONFIG.get(key, next(iter(choices)))
         rows = [
             [
                 InlineKeyboardButton(
-                    text=f"✅ {label}" if (MONEY_CONFIG.get(key) is True) == enabled else label,
+                    text=f"✅ {label}" if value == current else label,
                     callback_data=AdminPanelCallback(action=action, page=page).pack(),
                 )
             ]
-            for page, (enabled, label) in enumerate(((False, "Все"), (True, "Только новые")), 1)
+            for page, (value, label) in enumerate(choices.items(), 1)
         ]
         rows.append([back_button])
+        paragraphs = []
+        if key == "CASHBACK_GIFT_RULE":
+            paragraphs.extend(f"<b>{label}</b>\n{GIFT_CASHBACK_RULE_HINTS[value]}" for value, label in choices.items())
+            if not cashback_quote("gift_create", 0).configured_rate:
+                paragraphs.append("Ставка за подарок — 0 %. Чтобы начислять кэшбэк за новые покупки, задайте процент.")
+        elif key == "REFERRAL_NEW_CLIENT_SOURCE":
+            paragraphs.extend(
+                f"<b>{label}</b>\n{REFERRAL_NEW_CLIENT_SOURCE_HINTS[value]}" for value, label in choices.items()
+            )
+        paragraphs.append(SETTING_HINTS[key])
         await callback.message.edit_text(
-            menu_text(MONEY_FIELDS[key], SETTING_HINTS[key]), reply_markup=InlineKeyboardMarkup(inline_keyboard=rows)
+            menu_text(MONEY_FIELDS[key], *paragraphs), reply_markup=InlineKeyboardMarkup(inline_keyboard=rows)
         )
         await callback.answer()
         return
@@ -176,6 +194,15 @@ async def edit_money_field_start(
         text = menu_text("Наценка FX", "Пришлите процент.", quote("Например: 0, 3.5, 10"))
     elif key == "RUB_TO_USD":
         text = menu_text("Курс USD/RUB", "Пришлите число.", quote("Например: 100\n<code>0</code> — брать курс ЦБ РФ."))
+    elif key in REFERRAL_RATE_TITLES:
+        text = menu_text(
+            MONEY_FIELDS[key],
+            SETTING_HINTS[key],
+            note("Текущие ставки", escape(str(MONEY_CONFIG.get(key) or "Общие ставки"))),
+            REFERRAL_RATE_FORMAT_HINT,
+            REFERRAL_RATE_PRIORITY_HINT,
+            "Чтобы вернуть общие ставки на всех уровнях, пришлите <code>*</code>.",
+        )
     elif key in CASHBACK_RATE_FIELDS.values():
         operation = next(name for name, field in CASHBACK_RATE_FIELDS.items() if field == key)
         rule = cashback_quote(operation, 0)
@@ -270,17 +297,18 @@ async def save_cashback_window(message: Message, state: FSMContext, session: Asy
     )
 
 
-@router.callback_query(AdminPanelCallback.filter(F.action.in_(tuple(_AUDIENCE_SETTINGS))))
-async def set_reward_audience(
+@router.callback_query(AdminPanelCallback.filter(F.action.in_(tuple(_REWARD_SETTINGS))))
+async def set_reward_rule(
     callback: CallbackQuery, callback_data: AdminPanelCallback, state: FSMContext, session: AsyncSession
 ) -> None:
-    """Сохраняет выбранную аудиторию начисления."""
-    if callback_data.page not in (1, 2):
-        await callback.answer("Некорректная аудитория", show_alert=True)
+    """Сохраняет правило для подарка или аудиторию реферального бонуса."""
+    key, choices = _REWARD_SETTINGS[callback_data.action]
+    page = callback_data.page or 0
+    if not 1 <= page <= len(choices):
+        await callback.answer("Некорректный выбор", show_alert=True)
         return
-    key = _AUDIENCE_SETTINGS[callback_data.action]
-    await update_money_config(session, {key: callback_data.page == 2})
-    if key == "CASHBACK_GIFT_NEW_ONLY":
+    await update_money_config(session, {key: list(choices)[page - 1]})
+    if key == "CASHBACK_GIFT_RULE":
         await open_settings_cashback(callback, state)
     else:
         await open_settings_money(callback, state)
@@ -315,13 +343,18 @@ async def edit_money_field_save(
         )
         return
 
-    raw = (message.text or "").strip().replace(",", ".")
+    raw = (message.text or "").strip()
 
-    if key in CASHBACK_RATE_FIELDS.values():
-        value = raw
+    if key in REFERRAL_RATE_TITLES:
+        if not raw:
+            await message.answer("Пришлите ставки текстом или * для возврата к общим ставкам.")
+            return
+        value = "" if raw == "*" else raw
+    elif key in CASHBACK_RATE_FIELDS.values():
+        value = raw.replace(",", ".")
     elif key == "FX_MARKUP":
         try:
-            value_float = float(raw)
+            value_float = float(raw.replace(",", "."))
         except ValueError:
             await message.answer(menu_text("Деньги", "Некорректное число. Введите, например, 0, 3.5 или 10."))
             return
@@ -329,7 +362,7 @@ async def edit_money_field_save(
         value = value_float
     elif key == "RUB_TO_USD":
         try:
-            value_float = float(raw)
+            value_float = float(raw.replace(",", "."))
         except ValueError:
             await message.answer(menu_text("Деньги", "Некорректное число. Введите, например, 90 или 100."))
             return
@@ -344,7 +377,7 @@ async def edit_money_field_save(
     try:
         await update_money_config(session, {key: value})
     except ValueError as exc:
-        await message.answer(menu_text("Кэшбэк" if key.startswith("CASHBACK") else "Деньги", str(exc)))
+        await message.answer(menu_text("Кэшбэк" if key.startswith("CASHBACK") else "Деньги", escape(str(exc))))
         return
     await state.clear()
 

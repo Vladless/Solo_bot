@@ -4,6 +4,7 @@ from typing import Literal
 from pydantic import BaseModel
 
 from core.settings.money_config import cashback_quote
+from database.models.gifts import GiftCashbackRule
 
 
 class CheckoutCashbackPreview(BaseModel):
@@ -11,6 +12,7 @@ class CheckoutCashbackPreview(BaseModel):
     base_rub: float
     percent: float
     reward_rub: int
+    gift_rule: GiftCashbackRule = "purchase"
     new_recipient_only: bool = False
     eligible_gift_new_only: bool = False
     eligible_rates: dict[str, float] | None = None
@@ -45,6 +47,7 @@ class CheckoutCashbackPreview(BaseModel):
             base_rub=base,
             percent=quote.rate,
             reward_rub=quote.reward_rub,
+            gift_rule=quote.gift_rule,
             new_recipient_only=quote.new_recipient_only,
             status=quote.status,
             starts_at=quote.starts_at,

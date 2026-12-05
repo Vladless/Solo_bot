@@ -1,11 +1,15 @@
 import uuid
 
 from datetime import datetime
+from typing import Literal
 
 from sqlalchemy import JSON, BigInteger, Boolean, Column, DateTime, ForeignKey, Integer, String
 from sqlalchemy.orm import Mapped, mapped_column
 
 from ._base import Base, DictLikeMixin
+
+
+GiftCashbackRule = Literal["purchase", "activation", "new_activation"]
 
 
 class Gift(DictLikeMixin, Base):
@@ -29,6 +33,13 @@ class Gift(DictLikeMixin, Base):
     selected_traffic_gb = Column(Integer, nullable=True)
     selected_price_rub = Column(Integer, nullable=True)
     cashback_offer: Mapped[dict | None] = mapped_column(JSON(none_as_null=True))
+
+    @property
+    def gift_rule(self) -> GiftCashbackRule:
+        """Возвращает условие кэшбэка, зафиксированное при покупке."""
+        if self.cashback_offer is None:
+            return "purchase"
+        return self.cashback_offer.get("gift_rule", "new_activation")
 
 
 class GiftUsage(DictLikeMixin, Base):

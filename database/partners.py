@@ -2,8 +2,9 @@ from sqlalchemy import func, inspect, literal_column, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from database.access.resolution import TelegramId, UserId, resolve_user_optional
+from database.invitations import lock_invitation_users
 from database.migrations.partners import PARTNER_OWNER_COLUMNS
-from database.models import User
+from database.models import Referral, User
 from utils.referral_codes import decode_partner_code, encode_partner_code
 
 
@@ -142,13 +143,14 @@ async def create_partner_link(session: AsyncSession, partner_user_id: int, joine
     """Привязывает приглашённого к партнёру с блокировкой клиента."""
     if int(partner_user_id) == int(joined_user_id):
         raise ValueError("self")
-    profiles = {}
-    for user_id in sorted({int(partner_user_id), int(joined_user_id)}):
-        profiles[user_id] = await get_partner_profile(session, user_id, lock=True)
-    partner, joined = profiles[int(partner_user_id)], profiles[int(joined_user_id)]
+    await lock_invitation_users(session, partner_user_id, joined_user_id)
+    partner = await get_partner_profile(session, partner_user_id)
+    joined = await get_partner_profile(session, joined_user_id)
     if not partner or not joined:
         raise ValueError("missing")
-    if await get_partner_link(session, joined_user_id):
+    if await get_partner_link(session, joined_user_id) or await session.scalar(
+        select(Referral.referrer_user_id).where(Referral.referred_user_id == joined_user_id)
+    ):
         raise ValueError("already")
     params = {
         "partner_user_id": int(partner_user_id),

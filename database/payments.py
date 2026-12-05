@@ -646,6 +646,7 @@ async def gift_cashback_for_invoice(session: AsyncSession, owner_id: int, invoic
             "gift_id": pending.gift_id,
             "amount_rub": 0,
             "pending_cashback_rub": pending.cashback_offer["reward_rub"],
+            "gift_rule": pending.gift_rule,
         }
     return None
 

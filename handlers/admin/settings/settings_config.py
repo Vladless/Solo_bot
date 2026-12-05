@@ -165,6 +165,11 @@ SINGLE_SUBSCRIPTION_TITLES: Final[dict[str, str]] = {
     key: MODES_TITLES[key] for key in ("SINGLE_SUBSCRIPTION_MODE", "SINGLE_SUBSCRIPTION_OPEN_PROFILE")
 }
 
+REFERRAL_RATE_TITLES: Final[dict[str, str]] = {
+    "REFERRAL_LINK_REWARD_RATES": "Ставки по реферальной ссылке",
+    "REFERRAL_GIFT_REWARD_RATES": "Ставки по подарочной ссылке",
+}
+
 MONEY_FIELDS: Final[dict[str, str]] = {
     "FX_MARKUP": "Наценка FX (%)",
     "RUB_TO_USD": "Курс USD/RUB",
@@ -174,8 +179,22 @@ MONEY_FIELDS: Final[dict[str, str]] = {
     "CASHBACK_RENEWAL_PERCENT": "Продление (%)",
     "CASHBACK_GIFT_PERCENT": "Покупка подарка (%)",
     "CASHBACK_ADDONS_PERCENT": "Докупка опций (%)",
-    "CASHBACK_GIFT_NEW_ONLY": "Кэшбэк только за новых получателей подарка",
+    "CASHBACK_GIFT_RULE": "Начисление за подарок",
     "REFERRAL_REWARD_NEW_ONLY": "Реферальный бонус только за новых клиентов",
+    "REFERRAL_NEW_CLIENT_SOURCE": "Как пришёл новый реферал",
+    **REFERRAL_RATE_TITLES,
+}
+
+REFERRAL_NEW_CLIENT_SOURCE_TITLES: Final[dict[str, str]] = {
+    "link_or_gift": "Ссылка или подарок",
+    "link": "Только реферальная ссылка",
+    "gift": "Только подарочная ссылка",
+}
+
+GIFT_CASHBACK_RULE_TITLES: Final[dict[str, str]] = {
+    "purchase": "При покупке",
+    "activation": "При активации любым получателем",
+    "new_activation": "При активации новым клиентом",
 }
 
 TARIFFS_TITLES: Final[dict[str, str]] = {

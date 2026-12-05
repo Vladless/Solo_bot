@@ -21,12 +21,12 @@ from api.v2.schemas.identities import (
 )
 from core.client_origin import INVITE_REFERRAL, set_client_invite
 from database import (
-    add_referral,
-    get_referral_by_referred_id,
     identities as idb,
     identity_sessions as idsess,
 )
 from database.access.resolution import UserId, resolve_user_optional
+from database.models import User
+from database.web_notifications import notify_inviter_joined
 from logger import logger
 from mail import (
     send_email_verify_code_email,
@@ -34,6 +34,7 @@ from mail import (
     send_password_reset_code_email,
     smtp_configured,
 )
+from services.invitation_registration import register_invited_user
 from utils.disposable_emails import is_disposable_email
 from utils.referral_codes import decode_referral_code, encode_referral_code
 from utils.turnstile import turnstile_enabled, verify_turnstile_token
@@ -118,21 +119,10 @@ async def register_by_email(
     )
     await bind_identity_actor(request, session, identity)
     billing_user_id = await idb.ensure_billing_user_for_identity(session, identity)
-    if referrer_user is not None and not await get_referral_by_referred_id(session, billing_user_id):
-        await add_referral(session, billing_user_id, UserId(referrer_user.id))
-        try:
-            from database.web_notifications import notify_web
-
-            await notify_web(
-                session,
-                user_ref=UserId(referrer_user.id),
-                type="referral_joined",
-                title="Ваш реферал присоединился",
-                message="Новый пользователь зарегистрировался по вашей реферальной ссылке.",
-                data={"referred_user_id": int(billing_user_id)},
-            )
-        except Exception:
-            pass
+    if referrer_user is not None:
+        invitee = await session.get(User, billing_user_id)
+        registration = await register_invited_user(session, referrer_user, invitee, context="referral")
+        await notify_inviter_joined(session, referrer_user, invitee, registration)
     if smtp_configured():
         try:
             code = f"{secrets.randbelow(900000) + 100000}"

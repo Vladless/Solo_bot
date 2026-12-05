@@ -9,12 +9,9 @@ from typing import TYPE_CHECKING, Any
 
 from sqlalchemy import select
 
-from core.client_origin import registering_gift_referral
 from core.settings.money_config import cashback_quote
 from database import (
-    add_referral,
     get_balance,
-    get_referral_by_referred_id,
     store_gift_link,
     update_balance,
     update_trial,
@@ -28,10 +25,12 @@ from database.gifts import (
     record_gift_usage,
 )
 from database.models import Gift, GiftUsage, Identity, User
+from database.models.gifts import GiftCashbackRule
 from database.tariffs import get_tariff_by_id
 from database.web_notifications import notify_web
 from logger import logger
 from services.formatting import format_days, format_months, get_gift_link, get_plural_form, get_site_gift_link
+from services.invitation_registration import register_invited_user
 from services.payments import cashback_metadata, credit_cashback, record_paid_purchase
 
 from .errors import InsufficientFundsError, NotFoundError, ValidationError
@@ -61,6 +60,7 @@ class GiftCreateResult:
     price_charged: int
     cashback_rub: int = 0
     pending_cashback_rub: int = 0
+    gift_rule: GiftCashbackRule = "purchase"
 
 
 def normalize_gift_code(raw: str) -> str:
@@ -264,18 +264,24 @@ async def mark_gift_redeemed_if_complete(
 
     if not gift.sender_user_id or gift.sender_user_id == recipient_user_id:
         return
+    rule = gift.gift_rule
     is_new = await record_gift_invitation(
         session,
         gift_id=gift.gift_id,
         sender_user_id=gift.sender_user_id,
         recipient_user_id=recipient_user_id,
-        new_only=bool(gift.cashback_offer),
+        new_only=rule == "new_activation",
     )
+    if is_new:
+        sender = await session.get(User, gift.sender_user_id)
+        recipient = await session.get(User, recipient_user_id)
+        if sender is not None and recipient is not None:
+            await register_invited_user(session, sender, recipient, context="gift", gift_id=gift.gift_id)
     offer = gift.cashback_offer
     if not offer or offer["status"] != "pending":
         return
-    if is_new:
-        metadata = {**offer["metadata"], "new_recipient_only": True, "recipient_user_id": recipient_user_id}
+    if rule == "activation" or (rule == "new_activation" and is_new):
+        metadata = {**offer["metadata"], "gift_rule": rule, "recipient_user_id": recipient_user_id}
         await credit_cashback(session, UserId(gift.sender_user_id), offer["reward_rub"], metadata)
         gift.cashback_offer = {**offer, "status": "credited"}
     elif exhausted:
@@ -310,33 +316,6 @@ async def redeem_gift(
     error = await gift_claim_error(session, gift_info, wu.id)
     if error:
         raise ValidationError(error)
-
-    existing_referral = await get_referral_by_referred_id(session, UserId(wu.id))
-    if not existing_referral and gift_info.sender_user_id:
-        created_at = getattr(wu, "created_at", None)
-        if created_at is not None:
-            if created_at.tzinfo is None:
-                created_at = created_at.replace(tzinfo=timezone.utc)
-            is_fresh_user = (datetime.now(timezone.utc) - created_at) <= timedelta(minutes=5)
-        else:
-            is_fresh_user = False
-        trial_value = int(getattr(wu, "trial", 0) or 0)
-        if is_fresh_user and trial_value == 0:
-            from hooks.hooks import run_hooks
-
-            sender = await resolve_user_optional(session, UserId(gift_info.sender_user_id))
-            with registering_gift_referral():
-                results = await run_hooks(
-                    "referral_register",
-                    referrer=sender.tg_id if sender is not None else None,
-                    referred=wu.tg_id,
-                    referrer_user_id=UserId(gift_info.sender_user_id),
-                    referred_user_id=UserId(wu.id),
-                    context="gift_web",
-                    session=session,
-                )
-                if not (results and "HANDLED" in results):
-                    await add_referral(session, UserId(wu.id), UserId(gift_info.sender_user_id))
 
     tariff = await get_tariff_by_id(session, int(gift_info.tariff_id)) if gift_info.tariff_id else None
     if not tariff:
@@ -427,12 +406,12 @@ async def create_gift(
     site_gift_link = get_site_gift_link(gift_id)
 
     quote = cashback_quote("gift_create", price_to_charge)
-    pending = quote.reward_rub if quote.new_recipient_only else 0
     offer = None
-    if quote.new_recipient_only and quote.status == "active":
+    if quote.gift_rule != "purchase" and quote.status == "active":
         offer = {
-            "status": "pending" if pending else "zero",
-            "reward_rub": pending,
+            "status": "pending" if quote.reward_rub else "zero",
+            "reward_rub": quote.reward_rub,
+            "gift_rule": quote.gift_rule,
             "metadata": cashback_metadata(session, "gift_create", gift_id, price_to_charge, quote),
         }
 
@@ -465,5 +444,6 @@ async def create_gift(
         expiry_time=expiry_time,
         price_charged=price_to_charge,
         cashback_rub=cashback_rub,
-        pending_cashback_rub=pending,
+        pending_cashback_rub=offer["reward_rub"] if offer else 0,
+        gift_rule=quote.gift_rule,
     )

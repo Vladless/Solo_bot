@@ -153,10 +153,12 @@ async def upsert_setting(
     admin=Depends(verify_admin_token),
     session: AsyncSession = Depends(get_session),
 ):
-    if key == "YOOKASSA_CONFIG":
+    if key in {"MONEY_CONFIG", "YOOKASSA_CONFIG"}:
         if not isinstance(payload.value, dict):
             raise HTTPException(status_code=400, detail=SETTING_INVALID_VALUE)
         try:
+            if key == "MONEY_CONFIG":
+                return await update_money_config(session, payload.value, replace=True, description=payload.description)
             await update_yookassa_config(session, payload.value)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc

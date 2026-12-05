@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from math import isfinite
 
+from core.referral_rates import ReferralRate, effective_referral_rates
 from settings import texts
 from settings.config import USERNAME_BOT
 
@@ -13,7 +14,10 @@ def cashback_history_purpose(metadata: dict | None) -> str:
     name = texts.CASHBACK_HISTORY_OPERATIONS.get(operation) if isinstance(operation, str) else None
     if not name:
         return texts.CASHBACK_HISTORY_LABEL
-    if operation == "gift_create" and meta.get("new_recipient_only"):
+    gift_rule = meta.get("gift_rule", "new_activation" if meta.get("new_recipient_only") else "purchase")
+    if operation == "gift_create" and gift_rule == "activation":
+        title = texts.CASHBACK_HISTORY_ACTIVATED_GIFT
+    elif operation == "gift_create" and gift_rule == "new_activation":
         title = texts.CASHBACK_HISTORY_NEW_GIFT
     else:
         title = texts.CASHBACK_HISTORY_TITLE.format(operation=name)
@@ -68,12 +72,75 @@ def get_referral_link(user_id: int) -> str:
     return f"https://t.me/{USERNAME_BOT}?start=referral_{user_id}"
 
 
+def referral_rate_groups(base: dict[int, float | int]) -> list[tuple[str, dict[int, ReferralRate]]]:
+    """Группирует действующие ставки для показа условий в боте и кабинете."""
+    from core.settings.money_config import MONEY_CONFIG, get_referral_new_client_source
+
+    strict = MONEY_CONFIG.get("REFERRAL_REWARD_NEW_ONLY") is True
+    source = get_referral_new_client_source() if strict else "link_or_gift"
+    groups = []
+    if source in ("link", "link_or_gift"):
+        groups.append((
+            getattr(texts, "REFERRAL_SOURCE_LINK_LABEL", "Регистрация по реферальной ссылке"),
+            effective_referral_rates(base, MONEY_CONFIG.get("REFERRAL_LINK_REWARD_RATES", "")),
+        ))
+    if source in ("gift", "link_or_gift"):
+        groups.append((
+            getattr(texts, "REFERRAL_SOURCE_GIFT_LABEL", "Регистрация по подарку с активацией"),
+            effective_referral_rates(base, MONEY_CONFIG.get("REFERRAL_GIFT_REWARD_RATES", "")),
+        ))
+    if not strict:
+        groups.append((
+            getattr(texts, "REFERRAL_SOURCE_OTHER_LABEL", "Остальные приглашённые"),
+            effective_referral_rates(base, ""),
+        ))
+    if len(groups) > 1 and all(rates == groups[0][1] for _, rates in groups[1:]):
+        label = getattr(texts, "REFERRAL_SOURCE_BOTH_LABEL", "По ссылке или активированному подарку") if strict else ""
+        return [(label, groups[0][1])]
+    return groups
+
+
+def referral_rate_label(rate: ReferralRate) -> str:
+    """Форматирует ставку, сохраняя дробные проценты и копейки."""
+    mode, value = rate
+    if mode == "fixed" and value != value.to_integral_value():
+        return f"{value:.2f} ₽".replace(".", ",")
+    number = format(value.normalize(), "f").replace(".", ",")
+    return f"{number}%" if mode == "percent" else f"{number} ₽"
+
+
+def referral_gift_priority_rule() -> str:
+    """Объясняет выбор ставки при совпадении двух источников."""
+    return getattr(
+        texts,
+        "REFERRAL_GIFT_PRIORITY_RULE",
+        "Если оба способа приглашения подтверждены, применяется ставка за регистрацию по подарку.",
+    )
+
+
 def referral_new_client_rule() -> str:
-    """Возвращает условие начисления для новых рефералов."""
+    """Возвращает условия начисления с учётом выбранного источника регистрации."""
+    from core.settings.money_config import get_referral_new_client_source
+
+    source = get_referral_new_client_source()
+    if source == "link_or_gift":
+        return getattr(
+            texts,
+            "REFERRAL_NEW_CLIENT_LINK_OR_GIFT_RULE",
+            "Бонус начисляется с оплат клиентов, которые впервые зарегистрировались по реферальной ссылке пригласившего. "
+            "Если клиент впервые зарегистрировался по его подарочной ссылке, для бонуса также нужна активация этого подарка.",
+        )
+    if source == "gift":
+        return getattr(
+            texts,
+            "REFERRAL_NEW_CLIENT_GIFT_RULE",
+            "Бонус начисляется только с оплат клиентов, которые впервые зарегистрировались по подарочной ссылке пригласившего "
+            "и активировали именно этот подарок.",
+        )
     return getattr(
         texts,
         "REFERRAL_NEW_CLIENT_RULE",
-        "Бонус начисляется только с оплат клиентов, которые впервые зарегистрировались по ссылке своего прямого реферера.",
+        "Бонус начисляется только с оплат клиентов, которые впервые зарегистрировались по реферальной ссылке пригласившего.",
     )
 
 

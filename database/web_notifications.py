@@ -8,7 +8,7 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.redis_cache import cache_delete, cache_delete_pattern, cache_get, cache_key, cache_set
-from database.access.resolution import resolve_user_optional
+from database.access.resolution import UserId, public_tg_id, resolve_user_optional
 from database.models import User, WebNotification, WebPushSubscription
 from logger import logger
 
@@ -267,6 +267,28 @@ def _push_url(data: dict | None) -> str:
     if href.startswith("/") and not href.startswith("//"):
         return href
     return "/dashboard/notifications"
+
+
+async def notify_inviter_joined(session: AsyncSession, inviter: User, invitee: User, registration: str) -> None:
+    """Уведомляет пригласившего с учётом программы, в которой сохранена связь."""
+    if registration == "partner":
+        await notify_web(
+            session,
+            user_ref=UserId(inviter.id),
+            type="partner_joined",
+            title="У вас новый приглашённый",
+            message="Пользователь присоединился по вашей ссылке и появился в списке приглашённых партнёрской программы.",
+            data={"joined_user_id": invitee.id, "joined_tg_id": public_tg_id(invitee.tg_id)},
+        )
+    elif registration == "referral":
+        await notify_web(
+            session,
+            user_ref=UserId(inviter.id),
+            type="referral_joined",
+            title="Ваш реферал присоединился",
+            message="Пользователь присоединился по вашей реферальной ссылке.",
+            data={"referred_user_id": invitee.id, "referred_tg_id": public_tg_id(invitee.tg_id)},
+        )
 
 
 async def notify_web(

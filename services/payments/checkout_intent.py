@@ -612,6 +612,7 @@ async def apply_checkout_intent(
                 "expiry_time": gift.expiry_time.isoformat(),
                 "cashback_rub": gift.cashback_rub,
                 "pending_cashback_rub": gift.pending_cashback_rub,
+                "gift_rule": gift.gift_rule,
             }
     elif state == "waiting_for_payment":
         result = await create_vpn_key_headless(

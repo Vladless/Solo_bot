@@ -2,6 +2,8 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
+from database.models.gifts import GiftCashbackRule
+
 from .cashback import CheckoutCashbackPreview
 
 
@@ -45,6 +47,7 @@ class GiftCashbackReceipt(BaseModel):
     gift_id: str
     amount_rub: int
     pending_cashback_rub: int = 0
+    gift_rule: GiftCashbackRule | None = None
 
 
 class PaymentLinkStatusResponse(BaseModel):

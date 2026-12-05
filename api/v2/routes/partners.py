@@ -12,7 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from api.depends import get_request_actor, get_session, verify_identity_admin, verify_identity_token
 from api.shared.http import resolve_public_base_url
-from api.shared.partners import default_partner_percent, parse_percent, row_dt_iso
+from api.shared.partners import default_partner_percent, parse_percent, partner_feature_enabled, row_dt_iso
 from api.v2.schemas.web_public import (
     PartnerApplyRequest,
     PartnerApplyResponse,
@@ -30,6 +30,7 @@ from api.v2.schemas.web_public import (
     PartnerTopEntryResponse,
     PartnerTopResponse,
 )
+from core.executor import run_io
 from database import (
     identities as idb,
     partners as pdb,
@@ -95,7 +96,13 @@ def _invited_entry(row: dict, *, admin: bool = False) -> dict:
     }
 
 
-@router.post("/apply", response_model=PartnerApplyResponse)
+async def require_active_partner_program() -> None:
+    """Разрешает новую привязку только в действующей программе."""
+    if not await run_io(partner_feature_enabled):
+        raise HTTPException(status_code=404, detail="Партнёрская программа недоступна")
+
+
+@router.post("/apply", response_model=PartnerApplyResponse, dependencies=[Depends(require_active_partner_program)])
 async def partner_apply(
     body: PartnerApplyRequest,
     request: Request,

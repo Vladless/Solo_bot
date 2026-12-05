@@ -3,11 +3,38 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.redis_cache import cache_delete, cache_delete_pattern, cache_get, cache_key, cache_set
 from database.access.resolution import resolve_uid_cached, resolve_user_optional
+from database.cache_purge import defer_purge, is_purge_pending
 from database.invite_attribution import record_relationship_invitation
 from database.models import Payment, Referral
 from logger import logger
 from settings.cache_config import REFERRAL_STATS_CACHE_TTL_SEC
-from settings.config import REFERRAL_BONUS_PERCENTAGES
+
+
+async def _invalidate_referral_stats(session: AsyncSession, referrer_id: int) -> None:
+    """Сбрасывает статистику пригласившего и вышестоящих участников его цепочки."""
+    from core.settings.money_config import referral_stats_depth
+
+    depth = referral_stats_depth()
+    owners = {referrer_id}
+    if depth > 1:
+        ancestors = await session.execute(
+            text("""
+            WITH RECURSIVE ancestors(owner_id, level) AS (
+                SELECT referrer_user_id, 2 FROM referrals WHERE referred_user_id = :referrer_id
+                UNION
+                SELECT r.referrer_user_id, a.level + 1
+                FROM ancestors a JOIN referrals r ON r.referred_user_id = a.owner_id
+                WHERE a.level < :depth
+            )
+            SELECT DISTINCT owner_id FROM ancestors
+            """),
+            {"referrer_id": referrer_id, "depth": depth},
+        )
+        owners.update(ancestors.scalars())
+    keys = [cache_key("referral_stats", owner) for owner in owners]
+    if not defer_purge(session, *keys):
+        for key in keys:
+            await cache_delete(key)
 
 
 async def add_referral(session: AsyncSession, referred_legacy: int, referrer_legacy: int):
@@ -36,7 +63,7 @@ async def add_referral(session: AsyncSession, referred_legacy: int, referrer_leg
         inviter_tg_id=rf.tg_id,
         new_only=MONEY_CONFIG.get("REFERRAL_REWARD_NEW_ONLY") is True,
     )
-    await cache_delete(cache_key("referral_stats", rf.id))
+    await _invalidate_referral_stats(session, rf.id)
     await cache_delete_pattern("referral_top:*")
     await cache_delete_pattern("referral_rank:*")
     logger.info(f"✅ Добавлена реферальная связь: {ru.id} → {rf.id}")
@@ -83,12 +110,14 @@ async def mark_referral_reward_issued(session: AsyncSession, referred_legacy: in
     ru = await resolve_user_optional(session, referred_legacy)
     if ru is None:
         return
-    referrer_ids = list(
-        (await session.execute(select(Referral.referrer_user_id).where(Referral.referred_user_id == ru.id))).scalars()
+    referrer_ids = await session.execute(
+        update(Referral)
+        .where(Referral.referred_user_id == ru.id)
+        .values(reward_issued=True)
+        .returning(Referral.referrer_user_id)
     )
-    await session.execute(update(Referral).where(Referral.referred_user_id == ru.id).values(reward_issued=True))
-    for rid in referrer_ids:
-        await cache_delete(cache_key("referral_stats", rid))
+    for rid in referrer_ids.scalars():
+        await _invalidate_referral_stats(session, rid)
 
 
 async def get_total_referral_bonus(session: AsyncSession, referrer_legacy: int, max_levels: int) -> float:
@@ -142,10 +171,16 @@ async def get_referrals_by_level(session: AsyncSession, referrer_legacy: int, ma
 
 
 async def get_referral_stats(session: AsyncSession, referrer_legacy: int):
+    from core.settings.money_config import referral_stats_depth
+
     uid = await resolve_uid_cached(session, referrer_legacy)
+    max_levels = referral_stats_depth()
     ckey = cache_key("referral_stats", uid) if uid is not None else None
+    if ckey is not None and is_purge_pending(session, ckey):
+        ckey = None
     if ckey is not None:
-        cached = await cache_get(ckey)
+        entry = await cache_get(ckey)
+        cached = entry.get("stats") if isinstance(entry, dict) and entry.get("depth") == max_levels else None
         if isinstance(cached, dict):
             levels = cached.get("referrals_by_level")
             if isinstance(levels, dict):
@@ -157,7 +192,6 @@ async def get_referral_stats(session: AsyncSession, referrer_legacy: int):
 
     total_referrals = await get_total_referrals(session, referrer_legacy)
     active_referrals = await get_active_referrals(session, referrer_legacy)
-    max_levels = len(REFERRAL_BONUS_PERCENTAGES)
     referrals_by_level = await get_referrals_by_level(session, referrer_legacy, max_levels)
     total_referral_bonus = await get_total_referral_bonus(session, referrer_legacy, max_levels)
 
@@ -168,7 +202,7 @@ async def get_referral_stats(session: AsyncSession, referrer_legacy: int):
         "total_referral_bonus": total_referral_bonus,
     }
     if ckey is not None:
-        await cache_set(ckey, stats, REFERRAL_STATS_CACHE_TTL_SEC)
+        await cache_set(ckey, {"depth": max_levels, "stats": stats}, REFERRAL_STATS_CACHE_TTL_SEC)
     return stats
 
 

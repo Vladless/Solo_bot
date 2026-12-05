@@ -64,6 +64,7 @@ from database.settings_cache import settings_cache
 from handlers.admin.settings.settings_config import (
     ADMIN_NOTIFICATION_TITLES,
     BUTTON_TITLES,
+    GIFT_CASHBACK_RULE_TITLES,
     KASSAI_AUTOPAY_TITLES,
     MANAGEMENT_TITLES,
     MODES_TITLES,
@@ -75,6 +76,7 @@ from handlers.admin.settings.settings_config import (
     PAYMENT_CASHBOX_GROUPS,
     PAYMENT_CASHBOX_TITLES,
     PAYMENT_PROVIDER_TITLES,
+    REFERRAL_NEW_CLIENT_SOURCE_TITLES,
     REMNAWAVE_TITLES,
     SINGLE_SUBSCRIPTION_TITLES,
     TARIFFS_TITLES,
@@ -83,9 +85,11 @@ from handlers.admin.settings.settings_config import (
     YOOKASSA_TITLES,
 )
 from handlers.admin.settings.settings_descriptions import (
+    GIFT_CASHBACK_RULE_HINTS,
     KASSAI_AUTOPAY_SETTING_HINTS,
     OVERPAY_AUTOPAY_SETTING_HINTS,
     PAYHOT_AUTOPAY_SETTING_HINTS,
+    REFERRAL_NEW_CLIENT_SOURCE_HINTS,
     SECTION_DESCRIPTIONS,
     SETTING_HINTS,
 )
@@ -173,6 +177,13 @@ _FIELD_LABELS: dict[str, str] = {
     "CURRENCY_MODE": "Режим валют",
 }
 
+_FIELD_ENGLISH_LABELS = {
+    "CASHBACK_GIFT_RULE": "Gift cashback timing",
+    "REFERRAL_NEW_CLIENT_SOURCE": "How the new referral signed up",
+    "REFERRAL_LINK_REWARD_RATES": "Rewards for referral links",
+    "REFERRAL_GIFT_REWARD_RATES": "Rewards for gift links",
+}
+
 _FIELD_OPTIONS: dict[str, list[dict[str, str]]] = {
     "KEY_ADDONS_PACK_MODE": [
         {"value": "", "label": "Выключено"},
@@ -183,6 +194,47 @@ _FIELD_OPTIONS: dict[str, list[dict[str, str]]] = {
     "CASHBACK_MODE": [
         {"value": "payments", "label": "За пополнение баланса"},
         {"value": "purchases", "label": "За выбранные виды покупок"},
+    ],
+    "CASHBACK_GIFT_RULE": [
+        {
+            "value": rule,
+            "label": GIFT_CASHBACK_RULE_TITLES[rule],
+            "label_en": title,
+            "description": GIFT_CASHBACK_RULE_HINTS[rule],
+            "description_en": description,
+        }
+        for rule, title, description in (
+            ("purchase", "At purchase", "To the sender as soon as the gift is paid for"),
+            ("activation", "On redemption", "To the sender when any recipient redeems the gift"),
+            (
+                "new_activation",
+                "On redemption by a new customer",
+                "To the sender when a new customer signs up through this gift link and redeems the gift",
+            ),
+        )
+    ],
+    "REFERRAL_NEW_CLIENT_SOURCE": [
+        {
+            "value": source,
+            "label": REFERRAL_NEW_CLIENT_SOURCE_TITLES[source],
+            "label_en": title,
+            "description": REFERRAL_NEW_CLIENT_SOURCE_HINTS[source],
+            "description_en": description,
+        }
+        for source, title, description in (
+            (
+                "link_or_gift",
+                "Referral or gift link",
+                "The customer first signs up through the inviter’s referral or gift link. "
+                "For a gift link, they must also redeem that gift.",
+            ),
+            ("link", "Referral link only", "The customer first signs up through the inviter’s referral link."),
+            (
+                "gift",
+                "Gift link only",
+                "The customer first signs up through the inviter’s gift link and redeems that gift.",
+            ),
+        )
     ],
     "CURRENCY_MODE": [
         {"value": "RUB", "label": "Только рубли"},
@@ -271,6 +323,8 @@ def _schema_fields(config: dict, titles: dict, scope: str | None = None) -> list
             hint = PAYHOT_AUTOPAY_SETTING_HINTS.get(key)
         if hint:
             field["hint"] = hint
+        if key in _FIELD_ENGLISH_LABELS:
+            field["label_en"] = _FIELD_ENGLISH_LABELS[key]
         if options:
             field["options"] = options
         fields.append(field)
@@ -527,10 +581,12 @@ async def upsert_setting(
     session: AsyncSession = Depends(get_session),
 ):
     """Создание или обновление настройки по ключу."""
-    if key == "YOOKASSA_CONFIG":
+    if key in {"MONEY_CONFIG", "YOOKASSA_CONFIG"}:
         if not isinstance(payload.value, dict):
             raise HTTPException(status_code=400, detail=SETTING_INVALID_VALUE)
         try:
+            if key == "MONEY_CONFIG":
+                return await update_money_config(session, payload.value, replace=True, description=payload.description)
             await update_yookassa_config(session, payload.value)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc

@@ -1,16 +1,18 @@
 from __future__ import annotations
 
+from math import isfinite
 from time import time
 from typing import TYPE_CHECKING
 
 from sqlalchemy import select, update
 
 from core.redis_cache import cache_key
-from core.settings.money_config import MONEY_CONFIG, CashbackQuote, cashback_quote
+from core.referral_rates import parse_referral_rates, referral_bonus
+from core.settings.money_config import MONEY_CONFIG, CashbackQuote, cashback_quote, get_referral_new_client_source
 from database import add_payment
 from database.access.resolution import UserId, resolve_user_optional
 from database.cache_purge import defer_purge
-from database.invite_attribution import is_new_invitation
+from database.invite_attribution import confirmed_signup_kind
 from database.keys import invalidate_key_details
 from database.models import Key
 from database.referrals import get_referral_by_referred_id, mark_referral_reward_issued
@@ -28,8 +30,17 @@ if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession
 
 
+_REFERRAL_SIGNUP_EVENTS = {
+    "link": ("referral",),
+    "gift": ("gift",),
+    "link_or_gift": ("referral", "gift"),
+}
+
+
 async def process_referrals(session: AsyncSession, user_id: int, amount: float) -> dict[int, float]:
     """Начисляет реферальные бонусы по цепочке."""
+    if not isfinite(amount) or amount <= 0:
+        return {}
     u = await resolve_user_optional(session, user_id)
     if u is None:
         return {}
@@ -37,16 +48,31 @@ async def process_referrals(session: AsyncSession, user_id: int, amount: float) 
     first_level_referral = await get_referral_by_referred_id(session, UserId(u.id))
     if first_level_referral is None:
         return {}
-    if MONEY_CONFIG.get("REFERRAL_REWARD_NEW_ONLY") is True and not await is_new_invitation(
-        session, kind="referral", inviter_id=first_level_referral["referrer_user_id"], invitee_id=u.id
-    ):
-        return {}
-
     if CHECK_REFERRAL_REWARD_ISSUED and first_level_referral.get("reward_issued"):
         return {}
 
-    max_levels = len(REFERRAL_BONUS_PERCENTAGES)
+    new_only = MONEY_CONFIG.get("REFERRAL_REWARD_NEW_ONLY") is True
+    schedules = {
+        "referral": MONEY_CONFIG.get("REFERRAL_LINK_REWARD_RATES", ""),
+        "gift": MONEY_CONFIG.get("REFERRAL_GIFT_REWARD_RATES", ""),
+    }
+    overrides = {}
+    if new_only or any(schedules.values()):
+        source = get_referral_new_client_source() if new_only else "link_or_gift"
+        kind = await confirmed_signup_kind(
+            session,
+            kinds=_REFERRAL_SIGNUP_EVENTS[source],
+            inviter_id=first_level_referral["referrer_user_id"],
+            invitee_id=u.id,
+        )
+        if kind is None and new_only:
+            return {}
+        if kind is not None:
+            overrides = parse_referral_rates(schedules[kind])
+
+    max_levels = max(REFERRAL_BONUS_PERCENTAGES.keys() | overrides.keys(), default=0)
     current_id = UserId(u.id)
+    visited = {current_id}
     bonus_by_chain: dict[int, tuple[float, int]] = {}
 
     for level in range(1, max_levels + 1):
@@ -54,15 +80,13 @@ async def process_referrals(session: AsyncSession, user_id: int, amount: float) 
         if not referral:
             break
         referrer_id = UserId(referral["referrer_user_id"])
-        if referrer_id == current_id:
-            logger.warning(f"⚠️ Самореферал в цепочке пользователя {u.id}, бонус не начислен")
+        if referrer_id in visited:
+            logger.warning(f"Повторный участник в цепочке рефералов пользователя {u.id}")
             break
-        percent = REFERRAL_BONUS_PERCENTAGES.get(level)
-        if not percent:
-            current_id = referrer_id
-            continue
-        bonus = amount * percent if isinstance(percent, float) else percent
-        bonus_by_chain[referrer_id] = (bonus, level)
+        visited.add(referrer_id)
+        bonus = referral_bonus(amount, REFERRAL_BONUS_PERCENTAGES.get(level, 0), overrides.get(level))
+        if bonus > 0:
+            bonus_by_chain[referrer_id] = (bonus, level)
         current_id = referrer_id
 
     result_map: dict[int, float] = {}
@@ -91,7 +115,7 @@ async def process_cashback(
     """Зачисляет кэшбэк за операцию по действующей ставке."""
     quote = quote or cashback_quote(operation, amount)
     reward = quote.reward_rub
-    if reward <= 0 or quote.new_recipient_only:
+    if reward <= 0 or quote.gift_rule != "purchase":
         return 0.0
 
     metadata = cashback_metadata(session, operation, reference, amount, quote)
@@ -105,8 +129,10 @@ def cashback_metadata(session, operation: str, reference: str | None, amount: fl
         metadata["starts_at"] = quote.starts_at.isoformat()
     if quote.ends_at:
         metadata["ends_at"] = quote.ends_at.isoformat()
-    if operation == "gift_create" and session.info.get("cashback_invoice_id"):
-        metadata["invoice_id"] = session.info["cashback_invoice_id"]
+    if operation == "gift_create":
+        metadata["gift_rule"] = quote.gift_rule
+        if session.info.get("cashback_invoice_id"):
+            metadata["invoice_id"] = session.info["cashback_invoice_id"]
     return metadata
 
 

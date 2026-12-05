@@ -72,22 +72,13 @@ def _client_ip(request: Request) -> str:
 
 
 async def _resolve_partner_snapshot(session: AsyncSession, billing_user_id: int) -> dict[str, object]:
-    partner_feature_enabled = False
-    default_percent = 0.0
-    try:
-        from modules.partner_program import settings as partner_settings
+    from api.shared.partners import default_partner_percent, partner_feature_enabled
+    from core.executor import run_io
 
-        partner_feature_enabled = True
-        raw_percent = getattr(partner_settings, "PARTNER_BONUS_PERCENTAGES", {}).get(1, 0.0)
-        default_percent = float(raw_percent) * 100.0
-    except Exception:
-        partner_feature_enabled = False
-        default_percent = 0.0
-    partner_table_ok = await pdb.partner_schema_available(session)
-    if not partner_table_ok:
-        partner_feature_enabled = False
+    enabled = await run_io(partner_feature_enabled) and await pdb.partner_schema_available(session)
+    default_percent = default_partner_percent() if enabled else 0.0
     payload: dict[str, object] = {
-        "partner_enabled": partner_feature_enabled,
+        "partner_enabled": enabled,
         "partner_code": "",
         "partner_balance": 0.0,
         "partner_percent": default_percent,
@@ -96,7 +87,7 @@ async def _resolve_partner_snapshot(session: AsyncSession, billing_user_id: int)
         "partner_referred_paid": 0,
         "partner_payout_method": None,
     }
-    if not partner_table_ok:
+    if not enabled:
         return payload
     try:
         async with session.begin_nested():
@@ -127,9 +118,6 @@ async def _resolve_partner_snapshot(session: AsyncSession, billing_user_id: int)
     except Exception as e:
         logger.warning("[Site:Partner] Не удалось посчитать приглашённых: {}", e)
     payload.update({
-        "partner_enabled": bool(
-            partner_table_ok and (partner_feature_enabled or code or referred_total > 0 or balance > 0)
-        ),
         "partner_code": code,
         "partner_balance": balance,
         "partner_percent": percent_value,

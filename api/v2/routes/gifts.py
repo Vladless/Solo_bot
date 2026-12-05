@@ -262,7 +262,12 @@ async def create_gift_for_user(
     if result.cashback_rub:
         message += ". " + texts.CASHBACK_GIFT_CREDITED_PLAIN.format(reward=result.cashback_rub)
     if result.pending_cashback_rub:
-        message += ". " + texts.CASHBACK_GIFT_PENDING_PLAIN.format(reward=result.pending_cashback_rub)
+        pending_text = (
+            texts.CASHBACK_GIFT_ACTIVATION_PENDING_PLAIN
+            if result.gift_rule == "activation"
+            else texts.CASHBACK_GIFT_PENDING_PLAIN
+        )
+        message += ". " + pending_text.format(reward=result.pending_cashback_rub)
     return GiftCreateResponse(
         ok=True,
         message=message,
@@ -273,6 +278,7 @@ async def create_gift_for_user(
         price_charged=result.price_charged,
         cashback_rub=result.cashback_rub,
         pending_cashback_rub=result.pending_cashback_rub,
+        gift_rule=result.gift_rule,
         balance_rub=new_balance,
     )
 
@@ -345,6 +351,7 @@ async def get_my_gifts(
                 cashback_rub=int(gift_rewards.get(g.gift_id, 0)),
                 cashback_offer_rub=(g.cashback_offer or {}).get("reward_rub", 0),
                 cashback_status=gift_cashback_status(g),
+                gift_rule=g.gift_rule,
                 created_at=g.created_at.isoformat() if g.created_at else None,
                 expiry_time=g.expiry_time.isoformat() if g.expiry_time else None,
                 is_used=bool(g.is_used),

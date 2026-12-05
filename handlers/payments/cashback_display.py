@@ -2,6 +2,7 @@ from datetime import datetime
 from zoneinfo import ZoneInfo
 
 from core.settings.money_config import CASHBACK_RATE_FIELDS, CashbackQuote, cashback_quote
+from database.models.gifts import GiftCashbackRule
 from settings import texts
 
 
@@ -34,6 +35,17 @@ def _schedule(quote: CashbackQuote) -> str:
     return texts.CASHBACK_OFFER_ACTIVE.format(schedule=" ".join(terms))
 
 
+def _gift_condition(operation: str, quote: CashbackQuote) -> str:
+    """Возвращает условие начисления отправителю оплаченного подарка."""
+    if operation != "gift_create" or quote.status == "expired":
+        return ""
+    if quote.gift_rule == "activation":
+        return texts.CASHBACK_GIFT_ACTIVATION_RULE
+    if quote.gift_rule == "new_activation":
+        return texts.CASHBACK_GIFT_NEW_RULE
+    return getattr(texts, "CASHBACK_GIFT_PURCHASE_RULE", "")
+
+
 def cashback_rules(operation: str) -> str:
     """Показывает условия выбранной операции до ввода суммы."""
     quote = cashback_quote(operation, 0)
@@ -48,8 +60,8 @@ def cashback_rules(operation: str) -> str:
         line += " " + schedule
     if quote.status in {"upcoming", "expired"}:
         line += " " + texts.CASHBACK_INACTIVE_NOW
-    if quote.new_recipient_only:
-        line += " " + texts.CASHBACK_GIFT_NEW_RULE
+    if condition := _gift_condition(operation, quote):
+        line += " " + condition
     return texts.CASHBACK_ACTIVE_RULES.format(rules=line)
 
 
@@ -77,18 +89,19 @@ def cashback_preview(operation: str, amount: float, *, topup_rub: float | None =
     if label is None:
         return ""
     schedule = _schedule(quote)
+    condition = _gift_condition(operation, quote)
     if quote.status in {"upcoming", "expired"}:
         line = texts.CASHBACK_OUTSIDE_OFFER.format(
             operation=label, rate=_amount(quote.configured_rate), schedule=schedule
         )
-        return line + " " + texts.CASHBACK_GIFT_NEW_RULE if quote.new_recipient_only and quote.status == "upcoming" else line
+        return line + " " + condition if condition and quote.status == "upcoming" else line
     recipient = texts.CASHBACK_RECIPIENT_SENDER if operation == "gift_create" else texts.CASHBACK_RECIPIENT_BALANCE
     line = texts.CASHBACK_PURCHASE_PREVIEW.format(
         operation=label, recipient=recipient, base=_amount(max(0, amount)),
         rate=_amount(quote.rate), reward=_amount(quote.reward_rub),
     )
-    if quote.new_recipient_only:
-        line += " " + texts.CASHBACK_GIFT_NEW_RULE
+    if condition and quote.reward_rub > 0:
+        line += " " + condition
     if amount > 0 and quote.reward_rub == 0:
         line += " " + texts.CASHBACK_ROUNDING
     if schedule:
@@ -107,21 +120,23 @@ def with_cashback(
     return f"{text}\n\n{preview}" if preview else text
 
 
-def gift_cashback_label(status: str, reward: int) -> str:
+def gift_cashback_label(status: str, reward: int, gift_rule: GiftCashbackRule | None = None) -> str:
     """Показывает обещанный кэшбэк либо результат активации."""
     labels = {
         "credited": "CASHBACK_GIFT_RECEIPT",
-        "pending": "CASHBACK_GIFT_PENDING",
+        "pending": "CASHBACK_GIFT_ACTIVATION_PENDING" if gift_rule == "activation" else "CASHBACK_GIFT_PENDING",
         "ineligible": "CASHBACK_GIFT_INELIGIBLE",
         "expired": "CASHBACK_GIFT_EXPIRED",
     }
     return getattr(texts, labels[status]).format(reward=_amount(reward))
 
 
-def gift_cashback_receipt(text: str, reward: int | None, pending: int | None = None) -> str:
+def gift_cashback_receipt(
+    text: str, reward: int | None, pending: int | None = None, gift_rule: GiftCashbackRule | None = None,
+) -> str:
     """Добавляет в карточку подарка результат расчёта бонуса."""
     if pending and pending > 0:
-        label = gift_cashback_label("pending", pending)
+        label = gift_cashback_label("pending", pending, gift_rule)
     elif reward is None:
         return text
     elif reward > 0:

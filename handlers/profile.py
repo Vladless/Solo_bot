@@ -7,9 +7,11 @@ from aiogram.utils.keyboard import InlineKeyboardBuilder
 
 from core.bootstrap import BUTTONS_CONFIG, MODES_CONFIG
 from core.redis_cache import cache_get, cache_set
+from core.settings.buttons_config import referral_button_enabled
 from database import get_balance_trial_key_count
 from database.access.resolution import TelegramId, UserId, resolve_uid_cached, user_ref_cache_key
 from database.cache_purge import is_purge_pending
+from database.invitation_contests import has_client_contests
 from handlers.email_binding_context import clear_email_binding_context
 from hooks.hook_buttons import insert_hook_buttons
 from hooks.hooks import run_hooks
@@ -36,7 +38,6 @@ from settings.config import (
     GIFT_BUTTON,
     INSTRUCTIONS_BUTTON,
     NEWS_MESSAGE,
-    REFERRAL_BUTTON,
     SHOW_START_MENU_ONCE,
     TRIAL_TIME_DISABLE,
 )
@@ -208,10 +209,10 @@ async def process_callback_view_profile(
         "gifts": InlineKeyboardButton(text=GIFTS, callback_data="gifts")
         if BUTTONS_CONFIG.get("GIFT_BUTTON_ENABLE", GIFT_BUTTON)
         else None,
-        "invite": InlineKeyboardButton(text=INVITE, callback_data="invite")
-        if BUTTONS_CONFIG.get("REFERRAL_BUTTON_ENABLE", REFERRAL_BUTTON)
+        "invite": InlineKeyboardButton(text=INVITE, callback_data="invite") if referral_button_enabled() else None,
+        "contests": InlineKeyboardButton(text=contest_title(), callback_data=ContestPageCallback(page=0).pack())
+        if await has_client_contests(session)
         else None,
-        "contests": InlineKeyboardButton(text=contest_title(), callback_data=ContestPageCallback(page=0).pack()),
         "instructions": InlineKeyboardButton(text=INSTRUCTIONS, callback_data="instructions")
         if BUTTONS_CONFIG.get("INSTRUCTIONS_BUTTON_ENABLE", INSTRUCTIONS_BUTTON)
         else None,

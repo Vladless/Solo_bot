@@ -253,6 +253,12 @@ async def contest_standings(
     return result
 
 
+async def has_client_contests(session: AsyncSession) -> bool:
+    """Проверяет, есть ли розыгрыш в клиентском списке."""
+    contests = select(InvitationContest.id).where(InvitationContest.cancelled_at.is_(None))
+    return bool(await session.scalar(select(contests.exists())))
+
+
 async def client_contest_page(
     session: AsyncSession,
     user_id: int | None,

@@ -2,7 +2,7 @@ from sqlalchemy import BigInteger, cast, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import load_only
 
-from core.client_origin import is_gift_referral, signup_invites
+from core.client_origin import is_gift_referral, referral_gift_id, signup_invites
 from database.access.resolution import UserId
 from database.invitations import InvitationKind, record_invitation
 from database.models import Identity, InvitationEvent, TrackingSource, User
@@ -87,6 +87,10 @@ async def record_relationship_invitation(
             ref = decode_referral_code(registration.get("referral"))
             matched = ref is not None and ref == (inviter_id if isinstance(ref, UserId) else inviter_tg_id)
     implicit_gift_link = is_gift_referral() and not matched
+    gift_id = referral_gift_id()
+    if kind == "partner" and gift_id and registration and registration.get("gift") == gift_id:
+        matched = True
+        implicit_gift_link = True
     await record_invitation(
         session,
         kind=kind,
@@ -104,20 +108,26 @@ async def invitation_new_only(session: AsyncSession, *, kind: InvitationKind) ->
     return await get_setting(session, f"INVITATION_NEW_ONLY:{kind}", False) is True
 
 
+async def confirmed_signup_kind(
+    session: AsyncSession, *, kinds: tuple[str, ...], inviter_id: int, invitee_id: int
+) -> str | None:
+    """Находит подтверждённый источник регистрации, отдавая приоритет активированному подарку."""
+    return await session.scalar(
+        select(InvitationEvent.kind)
+        .where(
+            InvitationEvent.kind.in_(kinds),
+            InvitationEvent.inviter_id == inviter_id,
+            InvitationEvent.invitee_id == invitee_id,
+            InvitationEvent.is_new.is_(True),
+        )
+        .order_by((InvitationEvent.kind == "gift").desc())
+        .limit(1)
+    )
+
+
 async def is_new_invitation(session: AsyncSession, *, kind: str, inviter_id: int, invitee_id: int) -> bool:
     """Проверяет подтверждённое приглашение указанного клиента."""
-    return bool(
-        await session.scalar(
-            select(InvitationEvent.id)
-            .where(
-                InvitationEvent.kind == kind,
-                InvitationEvent.inviter_id == inviter_id,
-                InvitationEvent.invitee_id == invitee_id,
-                InvitationEvent.is_new.is_(True),
-            )
-            .limit(1)
-        )
-    )
+    return await confirmed_signup_kind(session, kinds=(kind,), inviter_id=inviter_id, invitee_id=invitee_id) is not None
 
 
 async def record_source_invitation(session: AsyncSession, user_id: int, code: str, *, on_signup: bool) -> None:

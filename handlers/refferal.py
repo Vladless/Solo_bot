@@ -17,17 +17,26 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from bot import bot
 from core.bootstrap import BUTTONS_CONFIG, MODES_CONFIG, MONEY_CONFIG
 from database import (
-    add_referral,
     add_user,
     get_referral_by_referred_id,
     get_referral_stats,
 )
 from database.access.resolution import TelegramId, UserId, resolve_user_optional
+from database.models import User
 from database.tariffs import get_tariffs
 from logger import logger
-from services.formatting import format_days, get_referral_link, referral_new_client_rule
-from services.payments.currency_rates import format_for_user
+from services.formatting import (
+    format_days,
+    get_referral_link,
+    referral_gift_priority_rule,
+    referral_new_client_rule,
+    referral_rate_groups,
+    referral_rate_label,
+)
+from services.invitation_registration import register_invited_user
+from services.payments.currency_rates import format_for_user, money_for_user
 from services.tariffs.trial import select_trial_tariff
+from settings import texts
 from settings.buttons import BACK, INVITE, MAIN_MENU, QR, TOP_FIVE
 from settings.config import (
     ADMIN_ID,
@@ -74,12 +83,19 @@ async def invite_handler(callback_query_or_message: Message | CallbackQuery, ses
     referral_stats = await get_referral_stats(session, chat_id)
 
     bonus_rows = []
-    for level, value in REFERRAL_BONUS_PERCENTAGES.items():
-        if isinstance(value, float):
-            bonus_value = f"{int(value * 100)}%"
-        else:
-            bonus_value = await format_for_user(session, chat_id, value, language_code)
-        bonus_rows.append(INVITE_ROW_BONUS.format(level=level, value=bonus_value))
+    converted = {}
+    groups = referral_rate_groups(REFERRAL_BONUS_PERCENTAGES)
+    for source, rates in groups:
+        if source and rates:
+            bonus_rows.append(source)
+        for level, rate in sorted(rates.items()):
+            bonus_value = referral_rate_label(rate)
+            if rate[0] == "fixed" and MONEY_CONFIG.get("CURRENCY_MODE") in {"USD", "RUB+USD"}:
+                if rate not in converted:
+                    display, currency, _ = await money_for_user(session, chat_id, rate[1], language_code)
+                    converted[rate] = f" ({display})" if currency == "USD" else ""
+                bonus_value += converted[rate]
+            bonus_rows.append(INVITE_ROW_BONUS.format(level=level, value=bonus_value))
 
     level_rows = [
         INVITE_ROW_LEVEL.format(level=level, value=stats["total"])
@@ -95,9 +111,11 @@ async def invite_handler(callback_query_or_message: Message | CallbackQuery, ses
         total=referral_stats["total_referrals"],
         bonus=total_bonus_text,
     )
-    image_path = os.path.join("img", "pic_invite.jpg")
     if MONEY_CONFIG.get("REFERRAL_REWARD_NEW_ONLY") is True:
         invite_message += f"\n\n<i>{referral_new_client_rule()}</i>"
+    if len(groups) > 1:
+        invite_message += f"\n\n<i>{referral_gift_priority_rule()}</i>"
+    fits_caption = len(invite_message.encode("utf-16-le")) // 2 <= 1024
 
     inline_mode_enabled = bool(MODES_CONFIG.get("INLINE_MODE_ENABLED", INLINE_MODE))
 
@@ -118,7 +136,8 @@ async def invite_handler(callback_query_or_message: Message | CallbackQuery, ses
         target_message=target_message,
         text=invite_message,
         reply_markup=builder.as_markup(),
-        media_path=image_path,
+        media_path=os.path.join("img", "pic_invite.jpg") if fits_caption else None,
+        force_text=not fits_caption,
         disable_web_page_preview=False,
     )
 
@@ -281,20 +300,40 @@ async def handle_referral_link(
             await message.answer("❌ Вы уже зарегистрированы и не можете стать рефералом.")
             return
 
-        await add_referral(session, UserId(inserted), UserId(referrer.id))
+        invitee = await session.get(User, inserted)
+        registration = await register_invited_user(session, referrer, invitee, context="referral")
+        if registration == "exists":
+            await message.answer("❌ Вы уже использовали ссылку-приглашение.")
+            return
 
+        referrer_label = referrer.tg_id if referrer.tg_id is not None else referrer.id
+        if registration == "partner":
+            notification = getattr(
+                texts,
+                "PARTNER_INVITATION_JOINED",
+                "Пользователь {referred_id} появился в списке приглашённых вашей партнёрской программы.",
+            )
+            confirmation = getattr(
+                texts, "PARTNER_INVITATION_ACCEPTED", "Вы зарегистрировались по приглашению партнёра."
+            )
+        else:
+            notification = NEW_REFERRAL_NOTIFICATION
+            confirmation = REFERRAL_SUCCESS_MSG.format(referrer_tg_id=referrer_label)
         try:
             if referrer.tg_id is not None and referrer.tg_id > 0:
                 await bot.send_message(
                     int(referrer.tg_id),
-                    NEW_REFERRAL_NOTIFICATION.format(referred_id=user_id),
+                    notification.format(referred_id=user_id),
                 )
         except Exception as error:
             logger.error(f"Не удалось отправить уведомление пригласившему (id={referrer.id}): {error}")
 
-        referrer_label = referrer.tg_id if referrer.tg_id is not None else referrer.id
-        await message.answer(REFERRAL_SUCCESS_MSG.format(referrer_tg_id=referrer_label))
+        try:
+            await message.answer(confirmation)
+        except Exception as error:
+            logger.warning(f"Не удалось подтвердить регистрацию приглашённому (id={invitee.id}): {error}")
 
     except Exception as error:
         logger.error(f"Ошибка при обработке реферальной ссылки {referral_code}: {error}")
         await message.answer("❌ Произошла ошибка при обработке реферальной ссылки.")
+        raise

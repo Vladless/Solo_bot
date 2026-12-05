@@ -230,7 +230,8 @@ async def process_start_logic(
                 gift_detected = await handle_gift(part, message, state, session, user_data)
                 break
             if "referral" in part:
-                await handle_referral_link_safe(part, message, state, session, user_data)
+                if not await handle_referral_link_safe(part, message, state, session, user_data):
+                    return
                 continue
 
     text = "-".join(parts) if parts else (text or "")
@@ -389,13 +390,13 @@ def _split_start_payload(text: str | None) -> list[str]:
     return parts
 
 
-async def handle_referral_link_safe(part, message, state, session, user_data):
+async def handle_referral_link_safe(part, message, state, session, user_data) -> bool:
     try:
         referrer_ref = decode_referral_code(part.removeprefix("referral").lstrip("_"))
         referrer = await resolve_user_optional(session, referrer_ref) if referrer_ref is not None else None
         if referrer is None:
             await message.answer("❌ Код приглашения недействителен.")
-            return
+            return True
         invite_ref = encode_referral_code(referrer.id) if isinstance(referrer_ref, UserId) else referrer.tg_id
         set_client_invite(INVITE_REFERRAL, invite_ref)
         if referrer.tg_id is not None:
@@ -408,10 +409,13 @@ async def handle_referral_link_safe(part, message, state, session, user_data):
                 user_data=user_data,
             )
             if results and "HANDLED" in results:
-                return
+                return True
         await handle_referral_link(referrer_ref, message, state, session, user_data)
+        return True
     except Exception as e:
         logger.warning("[Referral] Ошибка обработки реферальной ссылки '{}': {}", part, e)
+        await session.rollback()
+        return False
 
 
 async def prompt_subscription(callback: CallbackQuery):

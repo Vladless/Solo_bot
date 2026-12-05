@@ -28,6 +28,13 @@ class InvitationFilters:
     as_of: datetime | None = None
 
 
+async def lock_invitation_users(session: AsyncSession, inviter_id: int, invitee_id: int) -> None:
+    """Защищает выбор владельца получателя и разрешает одновременные приглашения одного отправителя."""
+    for user_id in sorted({inviter_id, invitee_id}):
+        query = select(User.id).where(User.id == user_id)
+        await session.execute(query.with_for_update(key_share=True, read=user_id != invitee_id))
+
+
 async def record_invitation(
     session: AsyncSession,
     *,
