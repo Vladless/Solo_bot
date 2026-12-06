@@ -224,7 +224,8 @@ def prepare_headers(
     subscription_info: str,
     subscription_userinfo: str,
 ) -> dict[str, str]:
-    if "Happ" in user_agent:
+    # DoDo читает те же заголовки, что и Happ: profile-title, announce, support-url, profile-web-page-url.
+    if "Happ" in user_agent or user_agent.startswith("DoDoApp/"):
         encoded_project_name = f"{project_name}"
         announce_str = HAPP_ANNOUNCE.format(subscription_info=subscription_info)
         return {
