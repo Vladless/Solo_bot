@@ -34,11 +34,15 @@ async def resolve_percent_coupon(
     billing_user_id: int,
     base_price_rub: int,
     coupon_code: str | None,
+    *,
+    cleanup_invalid_hold: bool = True,
 ) -> tuple[int, int, int | None, str | None]:
     """Рассчитывает скидку по введённому или закреплённому купону."""
     normalized = (coupon_code or "").strip()
     if not normalized:
-        return await _resolve_held_coupon(session, billing_user_id, base_price_rub)
+        return await _resolve_held_coupon(
+            session, billing_user_id, base_price_rub, cleanup_invalid_hold=cleanup_invalid_hold
+        )
 
     coupon = await get_coupon_by_code_ci(session, normalized)
     if coupon is None:
@@ -58,6 +62,8 @@ async def resolve_percent_coupon_soft(
     billing_user_id: int,
     base_price_rub: int,
     coupon_code: str | None,
+    *,
+    cleanup_invalid_hold: bool = True,
 ) -> tuple[int, int, int | None, str | None]:
     """Возвращает цену со скидкой, а при непригодном купоне — базовую цену."""
     try:
@@ -66,6 +72,7 @@ async def resolve_percent_coupon_soft(
             billing_user_id=billing_user_id,
             base_price_rub=base_price_rub,
             coupon_code=coupon_code,
+            cleanup_invalid_hold=cleanup_invalid_hold,
         )
     except ServiceError as e:
         logger.info("[Coupon] купон '{}' не применён ({}): {}", coupon_code, e.code, e.message)
@@ -76,6 +83,8 @@ async def _resolve_held_coupon(
     session: AsyncSession,
     billing_user_id: int,
     base_price_rub: int,
+    *,
+    cleanup_invalid_hold: bool,
 ) -> tuple[int, int, int | None, str | None]:
     """Применяет закреплённый купон или снимает непригодную скидку."""
     coupon = await get_coupon_hold(session, billing_user_id)
@@ -85,7 +94,8 @@ async def _resolve_held_coupon(
     try:
         await _check_percent_coupon(session, coupon, billing_user_id)
     except ServiceError:
-        await clear_coupon_hold(session, billing_user_id)
+        if cleanup_invalid_hold:
+            await clear_coupon_hold(session, billing_user_id)
         return int(base_price_rub), 0, None, None
 
     discounted_price, discount_rub = apply_percent_coupon(int(base_price_rub), coupon)

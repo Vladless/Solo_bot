@@ -30,12 +30,11 @@ from api.v2.schemas.web_public import (
     AccountSummaryResponse,
 )
 from database import (
-    get_balance,
-    get_keys,
-    get_trial,
+    get_balance_trial_key_count,
     identities as idb,
     identity_sessions as idsess,
 )
+from database.access.resolution import UserId
 from database.models import (
     CouponUsage,
     Gift,
@@ -206,12 +205,9 @@ async def auth_summary(
     actor = get_request_actor(request)
     billing_user_id = actor.billing_user_id if actor and actor.billing_user_id is not None else None
     if billing_user_id is None:
-        try:
-            async with session.begin_nested():
-                billing_user_id = await idb.ensure_billing_user_for_identity(session, identity)
-        except Exception as exc:
-            logger.warning("[Site:Account] Не удалось определить клиента для сводки: {}", exc)
-            billing_user_id = None
+        billing_user_id = await idb.ensure_billing_user_for_identity(session, identity)
+
+    balance, trial_status, keys_total = await get_balance_trial_key_count(session, UserId(billing_user_id))
 
     async def _safe(factory, default):
         try:
@@ -225,14 +221,10 @@ async def auth_summary(
         r = await session.execute(select(func.count()).select_from(model).where(*conds))
         return int(r.scalar_one() or 0)
 
-    balance = float(await _safe(lambda: get_balance(session, billing_user_id), 0.0) or 0.0)
-    trial_status = int(await _safe(lambda: get_trial(session, billing_user_id), 0) or 0)
-    keys = await _safe(lambda: get_keys(session, billing_user_id), None)
-    keys_total = len(keys) if keys else 0
     from core.redis_cache import cache_get, cache_key, cache_set
 
-    counters_key = cache_key("summary_counters", billing_user_id) if billing_user_id is not None else None
-    counters = await cache_get(counters_key) if counters_key else None
+    counters_key = cache_key("summary_counters", billing_user_id)
+    counters = await cache_get(counters_key)
     if not isinstance(counters, dict):
         gifts_sent = await _safe(lambda: _count(Gift, Gift.sender_user_id == billing_user_id), 0)
         gifts_claimed = await _safe(lambda: _count(GiftUsage, GiftUsage.user_id == billing_user_id), 0)
@@ -244,8 +236,7 @@ async def auth_summary(
             "coupons_used": int(coupons_used),
             "partner": partner,
         }
-        if counters_key:
-            await cache_set(counters_key, counters, 60)
+        await cache_set(counters_key, counters, 60)
     gifts_sent = counters["gifts_sent"]
     gifts_claimed = counters["gifts_claimed"]
     coupons_used = counters["coupons_used"]
@@ -259,7 +250,7 @@ async def auth_summary(
         linked_telegram=identity.tg_id is not None,
         created_at=identity.created_at.isoformat() if identity.created_at else None,
         password_set=bool(identity.password_set),
-        referral_code=encode_referral_code(int(billing_user_id)) if billing_user_id is not None else "",
+        referral_code=encode_referral_code(int(billing_user_id)),
         balance=balance,
         trial_status=int(trial_status),
         keys_total=keys_total,

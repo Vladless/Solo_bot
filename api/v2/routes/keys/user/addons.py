@@ -17,6 +17,7 @@ from .._common import (
 )
 
 
+@user_router.get("/{client_id}/addons/preview", response_model=AccountKeyAddonsPreviewResponse)
 @user_router.get("/{client_id}/addons-preview", response_model=AccountKeyAddonsPreviewResponse)
 async def user_key_addons_preview(
     client_id: str,
@@ -191,6 +192,7 @@ async def user_key_addons_preview(
         billing_user_id=billing_user_id,
         base_price_rub=int(max(0, extra_price_rub)),
         coupon_code=coupon_code,
+        cleanup_invalid_hold=False,
     )
     balance = float(await get_balance(session, billing_user_id))
     return AccountKeyAddonsPreviewResponse(

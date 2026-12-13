@@ -12,6 +12,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from api.depends import get_session, validate_redirect_url, verify_identity_admin, verify_identity_token
+from api.shared.billing_actor import resolve_billing_user_id
 from api.shared.http import resolve_default_web_payment_provider, resolve_public_base_url
 from api.v2.base_crud import generate_crud_router
 from api.v2.schemas import TariffBase, TariffResponse, TariffUpdate
@@ -229,7 +230,11 @@ async def purchase_tariff_with_balance(
     session: AsyncSession = Depends(get_session),
     identity=Depends(verify_identity_token),
 ):
-    tg_id = await idb.ensure_billing_user_for_identity(session, identity)
+    tg_id = (
+        await resolve_billing_user_id(request, identity, session)
+        if preview
+        else await idb.ensure_billing_user_for_identity(session, identity)
+    )
     tariff = await get_tariff_by_id(session, body.tariff_id)
     if not tariff or not tariff.get("is_active", True):
         raise HTTPException(status_code=404, detail="Тариф не найден")
@@ -268,6 +273,7 @@ async def purchase_tariff_with_balance(
         billing_user_id=tg_id,
         base_price_rub=int(price),
         coupon_code=body.coupon_code,
+        cleanup_invalid_hold=not preview,
     )
     balance = float(await get_balance(session, tg_id))
     duration = int(tariff.get("duration_days") or 0)
@@ -415,6 +421,16 @@ async def purchase_tariff_with_balance(
         final_price_rub=int(final_price),
         applied_coupon_code=applied_coupon_code,
     )
+
+
+@user_tariff_router.post("/purchase/preview", response_model=TariffPurchaseResponse)
+async def preview_tariff_purchase(
+    body: TariffPurchaseRequest,
+    request: Request,
+    session: AsyncSession = Depends(get_session),
+    identity=Depends(verify_identity_token),
+):
+    return await purchase_tariff_with_balance(body, request, preview=True, session=session, identity=identity)
 
 
 @user_tariff_router.post("/trial", response_model=TariffPurchaseResponse)

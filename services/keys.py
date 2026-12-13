@@ -163,6 +163,8 @@ async def calculate_renewal_pricing(
     selected_device_limit: int | None = None,
     selected_traffic_limit: int | None = None,
     credit_rub: float = 0.0,
+    *,
+    cleanup_invalid_hold: bool = True,
 ) -> RenewalPricing:
     """Рассчитывает стоимость продления по выбранным лимитам."""
     from services.coupons import resolve_percent_coupon
@@ -279,6 +281,7 @@ async def calculate_renewal_pricing(
         billing_user_id=billing_user_id,
         base_price_rub=total_price_rub,
         coupon_code=coupon_code,
+        cleanup_invalid_hold=cleanup_invalid_hold,
     )
 
     if credit_rub and credit_rub > 0:
@@ -534,6 +537,7 @@ async def compute_renewal_quote(
     coupon_code: str | None = None,
     current_device_limit: int | None = None,
     current_traffic_limit: int | None = None,
+    cleanup_invalid_hold: bool = True,
 ) -> RenewalQuote:
     """Рассчитывает условия продления или смены тарифа."""
     pricing = await calculate_renewal_pricing(
@@ -545,6 +549,7 @@ async def compute_renewal_quote(
         selected_device_limit=new_selected_device,
         selected_traffic_limit=new_selected_traffic,
         credit_rub=0.0,
+        cleanup_invalid_hold=cleanup_invalid_hold,
     )
     duration_days = pricing.duration_days
     eff_dev = pricing.selected_device_limit

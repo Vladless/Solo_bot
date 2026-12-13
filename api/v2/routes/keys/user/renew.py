@@ -131,6 +131,7 @@ async def user_key_renew(
             key_email=key_email,
             tariff_id=effective_tariff_id,
             coupon_code=body.coupon_code,
+            cleanup_invalid_hold=not preview,
             selected_device_limit=body.selected_device_limit,
             selected_traffic_limit=body.selected_traffic_limit,
         )
@@ -155,6 +156,7 @@ async def user_key_renew(
             new_selected_device=body.selected_device_limit,
             new_selected_traffic=body.selected_traffic_limit,
             coupon_code=body.coupon_code,
+            cleanup_invalid_hold=not preview,
         )
     except ServiceError as e:
         raise HTTPException(status_code=400, detail=e.message) from None
@@ -368,4 +370,18 @@ async def user_key_renew(
         credit_value_rub=quote.credit_value_rub,
         new_device_limit=quote.selected_device_limit,
         new_traffic_gb=quote.total_gb,
+    )
+
+
+@user_router.post("/{client_id}/renew/preview", response_model=AccountKeyRenewResponse)
+async def preview_key_renewal(
+    client_id: str,
+    body: AccountKeyRenewRequest,
+    request: Request,
+    force_web: bool = Query(False),
+    session: AsyncSession = Depends(get_session),
+    identity=Depends(verify_identity_token),
+):
+    return await user_key_renew(
+        client_id, body, request, force_web=force_web, preview=True, session=session, identity=identity
     )
