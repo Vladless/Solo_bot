@@ -2698,9 +2698,20 @@ async def save_pack_settings(
         raise HTTPException(status_code=400, detail="Нужен объект values")
     if len(raw) > _PACK_SETTINGS_MAX_KEYS:
         raise HTTPException(status_code=400, detail=f"Не больше {_PACK_SETTINGS_MAX_KEYS} настроек у набора")
+    changed_keys = payload.get("changedKeys")
+    if changed_keys is not None and (
+        not isinstance(changed_keys, list)
+        or len(changed_keys) > _PACK_SETTINGS_MAX_KEYS
+        or any(not isinstance(key, str) or not key or len(key) > 64 for key in changed_keys)
+    ):
+        raise HTTPException(status_code=400, detail="Некорректный список изменённых настроек")
     values: dict[str, object] = {}
     for key, value in raw.items():
+        if changed_keys is not None and key not in changed_keys:
+            continue
         if not isinstance(value, str | int | float | bool) and value is not None:
+            if changed_keys is not None:
+                raise HTTPException(status_code=400, detail=f"Недопустимый тип значения настройки «{key}»")
             continue
         if isinstance(value, str) and len(value) > _PACK_SETTINGS_MAX_VALUE_LEN:
             raise HTTPException(
@@ -2709,15 +2720,26 @@ async def save_pack_settings(
             )
         values[str(key)[:64]] = value
     current, _ = await _resolve_variant(session, "landing", None)
+    await session.refresh(current, attribute_names=["theme_tokens"], with_for_update=True)
     tokens = dict(current.theme_tokens or {})
     bucket = dict(tokens.get("packSettings") or {}) if isinstance(tokens.get("packSettings"), dict) else {}
+    if changed_keys is not None:
+        merged = dict(bucket[pack]) if isinstance(bucket.get(pack), dict) else {}
+        for key in changed_keys:
+            if key in values:
+                merged[key] = values[key]
+            else:
+                merged.pop(key, None)
+        if len(merged) > _PACK_SETTINGS_MAX_KEYS:
+            raise HTTPException(status_code=400, detail=f"Не больше {_PACK_SETTINGS_MAX_KEYS} настроек у набора")
+        values = merged
     bucket[pack] = values
     tokens["packSettings"] = bucket
     current.theme_tokens = tokens
     await session.flush()
     await bump_site_revision(session)
     await _audit_web_admin(session, _identity, "design.pack_settings", entity_type="pack", entity_id=pack)
-    return {"ok": True, "pack": pack, "values": values}
+    return {"ok": True, "pack": pack, "values": values, "variant_key": current.variant_key}
 
 
 @router.get("/api/web/design/snapshot")

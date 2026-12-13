@@ -7,7 +7,7 @@ from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from database.invitations import InvitationFilters, InvitationKind, invitation_counts
-from database.models import InvitationContest, TrackingSource
+from database.models import InvitationContest, TrackingSource, User
 
 
 def _utc(value: datetime) -> datetime:
@@ -176,6 +176,12 @@ def _ranked_counts(c):
     ).subquery()
 
 
+def _with_username_prefix(query, inviter_id):
+    """Добавляет к готовому рейтингу только первые три символа логина."""
+    prefix = func.substr(func.ltrim(func.trim(User.username), "@"), 1, 3)
+    return query.outerjoin(User, User.id == inviter_id).add_columns(prefix.label("username_prefix"))
+
+
 async def client_contest_standings_page(
     session: AsyncSession,
     contest_id: int,
@@ -183,8 +189,9 @@ async def client_contest_standings_page(
     user_id: int | None,
     limit: int = 10,
     offset: int = 0,
+    include_username_prefix: bool = False,
 ) -> dict | None:
-    """Показывает страницу опубликованного рейтинга без имён и идентификаторов."""
+    """Показывает страницу опубликованного рейтинга без полных логинов и ID."""
     contest = await session.scalar(
         select(InvitationContest)
         .where(
@@ -200,18 +207,15 @@ async def client_contest_standings_page(
     if contest_status(contest, now=now) == "scheduled":
         return {"name": contest.name, "items": [], "has_more": False}
     standing = _ranked_counts(invitation_counts(contest_filters(contest, now=now)).c).c
-    rows = (
-        (
-            await session.execute(
-                select(standing.rank, standing.weight.label("count"), (standing.inviter_id == user_id).label("is_me"))
-                .order_by(standing.position)
-                .offset(offset)
-                .limit(limit + 1)
-            )
-        )
-        .mappings()
-        .all()
+    query = (
+        select(standing.rank, standing.weight.label("count"), (standing.inviter_id == user_id).label("is_me"))
+        .order_by(standing.position)
+        .offset(offset)
+        .limit(limit + 1)
     )
+    if include_username_prefix:
+        query = _with_username_prefix(query, standing.inviter_id)
+    rows = (await session.execute(query)).mappings().all()
     return {"name": contest.name, "items": [dict(row) for row in rows[:limit]], "has_more": len(rows) > limit}
 
 
@@ -222,6 +226,7 @@ async def contest_standings(
     user_id: int | None,
     now: datetime | None = None,
     limit: int = 10,
+    include_username_prefix: bool = False,
 ) -> dict:
     """Возвращает личный счётчик и разрешённую общую статистику."""
     at = now or datetime.now(UTC)
@@ -235,18 +240,24 @@ async def contest_standings(
             result["my_count"] = int(await session.scalar(select(c.weight).where(c.inviter_id == user_id)) or 0)
         return result
     standing = _ranked_counts(c)
-    rows = await session.execute(
+    query = (
         select(standing)
         .where(or_(standing.c.position <= limit, standing.c.inviter_id == user_id))
         .order_by(standing.c.position)
     )
+    if include_username_prefix:
+        query = _with_username_prefix(query, standing.c.inviter_id)
+    rows = await session.execute(query)
     board = result["leaderboard"]
     for row in rows.mappings():
         is_me = row.inviter_id == user_id
         board["total_invited"] = int(row.total_invited)
         board["participant_count"] = row.participant_count
         if row.position <= limit:
-            board["top"].append({"rank": row.rank, "count": row.weight, "is_me": is_me})
+            place = {"rank": row.rank, "count": row.weight, "is_me": is_me}
+            if include_username_prefix:
+                place["username_prefix"] = row.username_prefix
+            board["top"].append(place)
         if is_me:
             result["my_count"] = row.weight
             board["my_rank"] = row.rank
@@ -265,6 +276,7 @@ async def client_contest_page(
     *,
     limit: int = 10,
     offset: int = 0,
+    include_username_prefix: bool = False,
 ) -> dict:
     """Показывает страницу конкурсов с личным результатом на один момент."""
     at = datetime.now(UTC)
@@ -289,7 +301,9 @@ async def client_contest_page(
     )
     items = []
     for contest in rows[:limit]:
-        stats = await contest_standings(session, contest, user_id=user_id, now=at)
+        stats = await contest_standings(
+            session, contest, user_id=user_id, now=at, include_username_prefix=include_username_prefix
+        )
         items.append({
             "id": contest.id,
             "name": contest.name,

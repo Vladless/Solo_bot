@@ -2,7 +2,7 @@ from datetime import datetime
 from html import escape
 from zoneinfo import ZoneInfo
 
-from aiogram import Router
+from aiogram import Router, html
 from aiogram.enums import ChatType
 from aiogram.filters.callback_data import CallbackData
 from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
@@ -48,50 +48,55 @@ def _contest_time(value: datetime) -> str:
     return value.astimezone(_MOSCOW).strftime("%d.%m.%Y %H:%M:%S")
 
 
-def _rank_lines(rows: list[dict]) -> list[str]:
-    """Форматирует анонимные строки рейтинга."""
-    return [f"Место {row['rank']}{' (вы)' if row['is_me'] else ''} · {row['count']}" for row in rows]
+def _rank_block(rows: list[dict]) -> str:
+    """Оформляет рейтинг с замаскированными логинами."""
+    lines = []
+    for row in rows:
+        prefix = row.get("username_prefix")
+        login = f"@{escape(prefix[:3])}****" if prefix else "****"
+        marker = " (вы)" if row["is_me"] else ""
+        lines.append(f"Место {row['rank']} · {login}{marker} · {row['count']}")
+    return html.blockquote("\n".join(lines) or "На этой странице пока нет участников.")
 
 
 def contest_text(contest: dict | None) -> str:
     """Собирает личный результат и открытые условия конкурса."""
     if contest is None:
         return f"<b>{escape(contest_title())}</b>\n\nПока нет розыгрышей."
-    lines = [
-        f"<b>{escape(contest['name'])}</b>",
+    period = [
         _STATUS[contest["status"]],
-        "",
         f"Начало · {_contest_time(contest['starts_at'])} МСК",
     ]
     if contest["ends_at"] is not None:
-        lines.append(f"Окончание · {_contest_time(contest['ends_at'])} МСК")
+        period.append(f"Окончание · {_contest_time(contest['ends_at'])} МСК")
     else:
-        lines.append("Окончание пока не назначено.")
-    lines.append(_KINDS.get(contest["kind"], "Все виды приглашений"))
+        period.append("Окончание пока не назначено.")
+    period.append(_KINDS.get(contest["kind"], "Все виды приглашений"))
     if contest["source_code"]:
-        lines.append(f"UTM · <code>{escape(contest['source_code'])}</code>")
-    lines.extend(("", f"Вы пригласили новых людей · <b>{contest['my_count']}</b>"))
+        period.append(f"UTM · <code>{escape(contest['source_code'])}</code>")
+    stats = [f"Вы пригласили новых людей · <b>{contest['my_count']}</b>"]
     board = contest["leaderboard"]
     if board is not None:
-        lines.extend((
+        stats.extend((
             f"Всего новых приглашённых · {board['total_invited']}",
             f"Участников с билетами · {board['participant_count']}",
         ))
         if board["my_rank"] is not None:
-            lines.append(f"Ваше место · {board['my_rank']}")
-        if board["top"]:
-            lines.extend(("", "<b>Лидеры по приглашениям</b>"))
-            lines.extend(_rank_lines(board["top"]))
-    lines.extend((
-        "",
-        getattr(
-            texts,
-            "INVITATION_CONTESTS_RULE",
-            "Каждый новый человек даёт один билет. Регистрация по приглашению и его подтверждение должны пройти "
-            "во время конкурса. Для подарка подтверждение — это активация. Учёт начинается со старта автоматически.",
-        ),
-    ))
-    return "\n".join(lines)
+            stats.append(f"Ваше место · {board['my_rank']}")
+    blocks = [
+        f"<b>{escape(contest['name'])}</b>\n" + html.blockquote("\n".join(period)),
+        html.blockquote("\n".join(stats)),
+    ]
+    if board and board["top"]:
+        blocks.append("<b>Лидеры по приглашениям</b>\n" + _rank_block(board["top"]))
+    rule = getattr(
+        texts,
+        "INVITATION_CONTESTS_RULE",
+        "Каждый новый человек даёт один билет. Регистрация по приглашению и его подтверждение должны пройти "
+        "во время конкурса. Для подарка подтверждение — это активация. Учёт начинается со старта автоматически.",
+    )
+    blocks.append(html.blockquote(rule))
+    return "\n\n".join(blocks)
 
 
 def _contest_keyboard(page: int, has_more: bool, contest: dict | None) -> InlineKeyboardMarkup:
@@ -144,10 +149,10 @@ async def show_contest(callback: CallbackQuery, callback_data: ContestPageCallba
     if user_id is None:
         return
     page = max(0, min(callback_data.page, 2**31 - 1))
-    result = await client_contest_page(session, user_id, limit=1, offset=page)
+    result = await client_contest_page(session, user_id, limit=1, offset=page, include_username_prefix=True)
     if page and not result["items"]:
         page = 0
-        result = await client_contest_page(session, user_id, limit=1, offset=page)
+        result = await client_contest_page(session, user_id, limit=1, offset=page, include_username_prefix=True)
     contest = result["items"][0] if result["items"] else None
     await release_session_early(session)
     await edit_or_send_message(
@@ -174,14 +179,16 @@ async def show_standings(callback: CallbackQuery, callback_data: StandingsCallba
             user_id=user_id,
             limit=10,
             offset=page * 10,
+            include_username_prefix=True,
         )
     await release_session_early(session)
     kb = InlineKeyboardBuilder()
     if standings is None:
         body = "Общий рейтинг недоступен."
     else:
-        lines = _rank_lines(standings["items"]) or ["На этой странице пока нет участников."]
-        body = "\n".join([f"<b>{escape(standings['name'])}</b>", f"Участники · страница {page + 1}", "", *lines])
+        body = f"<b>{escape(standings['name'])}</b>\nУчастники · страница {page + 1}\n" + _rank_block(
+            standings["items"]
+        )
         controls = []
         for label, target, visible in (("‹ Назад", page - 1, page > 0), ("Далее ›", page + 1, standings["has_more"])):
             if visible:

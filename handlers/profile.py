@@ -52,6 +52,24 @@ from .utils import edit_or_send_message, get_username, join_blocks, render_text
 router = Router()
 
 
+def _position_contest_button(rows: list[list[InlineKeyboardButton]], contest_callback: str) -> None:
+    """Ставит розыгрыши перед «О сервисе» или «Назад» после обработки хуков."""
+    contest = next((button for row in rows for button in row if button.callback_data == contest_callback), None)
+    if contest is None:
+        return
+
+    remaining = []
+    for row in rows:
+        if buttons := [button for button in row if button.callback_data != contest_callback]:
+            remaining.append(buttons)
+    for target in ("about_vpn", "start"):
+        for index, row in enumerate(remaining):
+            if any(button.callback_data == target for button in row):
+                remaining.insert(index, [contest])
+                rows[:] = remaining
+                return
+
+
 @router.callback_query(F.data == "profile")
 @router.message(F.text == "/profile")
 async def process_callback_view_profile(
@@ -198,6 +216,7 @@ async def process_callback_view_profile(
     )
 
     module_buttons, module_directives = split_hook_buttons(profile_menu_buttons)
+    contest_callback = ContestPageCallback(page=0).pack()
 
     menu_buttons = {
         "bind_email": bind_email_button,
@@ -210,7 +229,7 @@ async def process_callback_view_profile(
         if BUTTONS_CONFIG.get("GIFT_BUTTON_ENABLE", GIFT_BUTTON)
         else None,
         "invite": InlineKeyboardButton(text=INVITE, callback_data="invite") if referral_button_enabled() else None,
-        "contests": InlineKeyboardButton(text=contest_title(), callback_data=ContestPageCallback(page=0).pack())
+        "contests": InlineKeyboardButton(text=contest_title(), callback_data=contest_callback)
         if await has_client_contests(session)
         else None,
         "instructions": InlineKeyboardButton(text=INSTRUCTIONS, callback_data="instructions")
@@ -233,6 +252,7 @@ async def process_callback_view_profile(
 
         markup = merge_management_buttons(markup)
 
+    _position_contest_button(markup.inline_keyboard, contest_callback)
     await release_session_early(session)
     await edit_or_send_message(
         target_message=message,
