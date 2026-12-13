@@ -21,7 +21,11 @@ from panels._3xui import _get_inbound_cached, _panel_request, get_inbound_node, 
 from services.cluster_access import is_server_configured, resolve_tariff_servers
 from services.operations import create_client_on_server
 from services.operations.aggregated_links import make_aggregated_link
-from services.subscription_links import preserve_saved_public_link
+from services.subscription_links import (
+    key_panel_subscription_url,
+    panel_subscription_short_uuid,
+    preserve_saved_public_link,
+)
 from settings.config import (
     PUBLIC_LINK,
     REMNAWAVE_LOGIN,
@@ -47,7 +51,7 @@ async def _fetch_all_panel_uuids(remna: "remnawave_panel.RemnawaveAPI", subscrip
     for key in subscriptions or []:
         client_id = str(key["client_id"])
         username = key.get("email")
-        remna.bind_subscription(client_id, username, key.get("remnawave_link"))
+        remna.bind_subscription(client_id, username, key_panel_subscription_url(key))
         if username:
             bound_subscriptions.setdefault(username, []).append(client_id)
     page_size = 1000
@@ -514,7 +518,7 @@ async def handle_sync_server(
                             continue
 
                         _ptg, _pemail = await panel_identity_fields(session, UserId(key["user_id"]))
-                        remna.bind_subscription(key["client_id"], key.get("email"), key.get("remnawave_link"))
+                        remna.bind_subscription(key["client_id"], key.get("email"), key_panel_subscription_url(key))
                         success = await remna.update_user(
                             uuid=key["client_id"],
                             lookup_username=key.get("email"),
@@ -864,9 +868,11 @@ async def handle_sync_cluster(
                                 payload["telegramId"] = _ptg
                             if _pemail:
                                 payload["email"] = _pemail
-                            stored_link = key.get("remnawave_link")
-                            if stored_link and "/" in stored_link:
-                                payload["shortUuid"] = stored_link.rstrip("/").split("/")[-1]
+                            short_uuid = panel_subscription_short_uuid(
+                                key_panel_subscription_url(key), key.get("email")
+                            )
+                            if short_uuid:
+                                payload["shortUuid"] = short_uuid
 
                             r = await remna._request("POST", "/users", json=remna._normalize_user_payload(payload))
                             if r.status_code not in (200, 201):
@@ -1070,7 +1076,8 @@ async def handle_sync_cluster(
                         try:
                             if not await remna.login(REMNAWAVE_LOGIN, REMNAWAVE_PASSWORD):
                                 raise ValueError("Не удалось авторизоваться в Remnawave")
-                            remna.bind_subscription(key["client_id"], key.get("email"), key.get("remnawave_link"))
+                            saved_panel_link = key_panel_subscription_url(key)
+                            remna.bind_subscription(key["client_id"], key.get("email"), saved_panel_link)
                             existing = await remna.get_user_by_uuid(key["client_id"], username=key["email"])
                             _ptg, _pemail = await panel_identity_fields(session, UserId(key["user_id"]))
                             if existing:
@@ -1105,8 +1112,9 @@ async def handle_sync_cluster(
                                     payload["telegramId"] = _ptg
                                 if _pemail:
                                     payload["email"] = _pemail
-                                if key.get("remnawave_link"):
-                                    payload["shortUuid"] = key["remnawave_link"].rstrip("/").split("/")[-1]
+                                short_uuid = panel_subscription_short_uuid(saved_panel_link, key.get("email"))
+                                if short_uuid:
+                                    payload["shortUuid"] = short_uuid
                                 created = await remna.create_user(payload)
                                 confirmed = bool(
                                     isinstance(created, dict)

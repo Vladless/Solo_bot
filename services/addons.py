@@ -2,23 +2,14 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from math import ceil
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 from core.bootstrap import TARIFFS_CONFIG
-from core.client_origin import client_origin
 from core.settings.tariffs_config import get_override_value, normalize_tariff_config
-from database import get_balance, get_key_details, get_tariff_by_id, save_key_config_with_mode
-from database.coupons import mark_coupon_used
-from database.users import update_balance
 from logger import logger
 
-from .errors import InsufficientFundsError, NotFoundError, ValidationError
-from .keys import resolve_cluster_name
 from .tariffs.renewal_groups import is_same_renewal_family
-
-
-if TYPE_CHECKING:
-    from sqlalchemy.ext.asyncio import AsyncSession
+from .tariffs.tariff_display import normalize_tariff_traffic_limit_gb
 
 
 def get_pack_flags() -> tuple[bool, bool, str]:
@@ -35,6 +26,42 @@ def get_pack_flags() -> tuple[bool, bool, str]:
 
     logger.warning(f"Некорректный KEY_ADDONS_PACK_MODE: {mode!r}")
     return False, False, mode
+
+
+def addon_tariff_config(
+    tariff: dict,
+    *,
+    pack_mode: bool,
+    current_devices: int | None = None,
+    current_traffic: int | None = None,
+    pack_flags: tuple[bool, bool, str] | None = None,
+) -> dict:
+    """Собирает варианты, доступные в меню докупки и при оплате."""
+    config = normalize_tariff_config(tariff)
+    if not tariff.get("configurable"):
+        config.update(device_options=[], traffic_options_gb=[])
+        return config
+    device_enabled, traffic_enabled, _ = (pack_flags or get_pack_flags()) if pack_mode else (True, True, "")
+    traffic_base = normalize_tariff_traffic_limit_gb(tariff.get("traffic_limit"))
+    for field, base, overrides, enabled, current in (
+        ("device_options", tariff.get("device_limit"), tariff.get("device_overrides"), device_enabled, current_devices),
+        ("traffic_options_gb", traffic_base, tariff.get("traffic_overrides"), traffic_enabled, current_traffic),
+    ):
+        if not enabled or (pack_mode and current == 0):
+            config[field] = []
+            continue
+        options = set(config.get(field) or ())
+        if any(str(value).strip() == "0" for value in (tariff.get(field) or ())):
+            options.add(0)
+        if pack_mode:
+            if base is not None:
+                base_limit = int(base)
+                if base_limit > 0 or (field == "device_options" and base_limit == 0):
+                    options.add(base_limit)
+            if get_override_value(overrides, 0) is not None:
+                options.add(0)
+        config[field] = sorted(options, key=lambda value: (value == 0, value))
+    return config
 
 
 def calc_pack_devices_price_rub(tariff: dict[str, Any], pack_devices: int | None) -> int:

@@ -5,11 +5,9 @@ from aiogram.types import CallbackQuery
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from filters.admin import IsAdminFilter
-from panels.remnawave_runtime import (
-    invalidate_remnawave_profile,
-    resolve_remnawave_api_url,
-    with_remnawave_api,
-)
+from panels.remnawave_runtime import invalidate_key_devices_cache, with_remnawave_api
+from services.renewal_access import key_panel_placement
+from services.subscription_links import key_panel_subscription_url
 from services.users_utils import resolve_admin_key
 from settings.texts import MY_DEVICES_UNAVAILABLE_TEXT
 
@@ -60,8 +58,8 @@ async def _render_admin_devices(
     key_email = key_obj.email
     server_id = str(key_obj.server_id or "")
 
-    remna_api_url = await resolve_remnawave_api_url(session, server_id)
-    if not remna_api_url:
+    _, _, api_url = await key_panel_placement(session, key_obj)
+    if not api_url:
         await callback_query.message.edit_text(
             menu_text("Устройства", "❌ Нет доступного сервера Remnawave."),
             reply_markup=build_editor_kb(user_id),
@@ -77,10 +75,11 @@ async def _render_admin_devices(
         session,
         server_id,
         _fetch,
+        api_url=api_url,
         timeout_sec=8.0,
         client_id=client_id,
         username=key_email,
-        subscription_url=key_obj.remnawave_link,
+        subscription_url=key_panel_subscription_url(key_obj, key_email),
     )
     if result is None:
         await callback_query.message.edit_text(menu_text("Устройства", "❌ Ошибка авторизации в Remnawave."))
@@ -123,20 +122,13 @@ async def _render_admin_devices(
         f"Устройств: {total}",
     )
 
-    if total == 0:
-        text = card(header, quote("Привязанных устройств нет"))
-        await callback_query.message.edit_text(
-            menu_text("Устройства", text),
-            reply_markup=build_hwid_menu_kb(key_ref, user_id, page=0, total_pages=0, devices_on_page=0),
-        )
-        return
-
     total_pages = (total + DEVICES_PER_PAGE - 1) // DEVICES_PER_PAGE
     page = max(0, min(page, total_pages - 1))
     start = page * DEVICES_PER_PAGE
     page_devices = devices[start : start + DEVICES_PER_PAGE]
 
-    text = card(header, *[_format_device_block(start + i + 1, dev) for i, dev in enumerate(page_devices)])
+    blocks = [_format_device_block(i, device) for i, device in enumerate(page_devices, start + 1)]
+    text = card(header, *(blocks or [quote("Привязанных устройств нет")]))
 
     await callback_query.message.edit_text(
         menu_text("Устройства", text),
@@ -221,21 +213,25 @@ async def handle_hwid_unbind(
             return False
         return await api.delete_user_hwid_device(client_id, target_hwid, username=key_email)
 
-    result = await with_remnawave_api(
-        session,
-        server_id,
-        _delete,
-        timeout_sec=10.0,
-        client_id=client_id,
-        username=key_email,
-        subscription_url=key_obj.remnawave_link,
-    )
+    _, _, api_url = await key_panel_placement(session, key_obj)
+    result = None
+    if api_url:
+        result = await with_remnawave_api(
+            session,
+            server_id,
+            _delete,
+            api_url=api_url,
+            timeout_sec=10.0,
+            client_id=client_id,
+            username=key_email,
+            subscription_url=key_panel_subscription_url(key_obj, key_email),
+        )
     if result is None:
         await callback_query.answer("Устройство не найдено", show_alert=True)
     elif result is False:
         await callback_query.answer("Не удалось отвязать устройство", show_alert=True)
     else:
-        await invalidate_remnawave_profile(session, server_id, str(client_id))
+        await invalidate_key_devices_cache(key_obj, api_url)
         await callback_query.answer(menu_text("Устройства", "✅ Устройство отвязано."))
 
     await _render_admin_devices(callback_query, session, key_ref, user_id, page)

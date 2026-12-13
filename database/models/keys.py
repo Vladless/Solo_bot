@@ -7,6 +7,7 @@ from sqlalchemy import (
     BigInteger,
     Boolean,
     Column,
+    ColumnElement,
     Date,
     DateTime,
     Float,
@@ -15,9 +16,11 @@ from sqlalchemy import (
     Integer,
     String,
     UniqueConstraint,
+    func,
     text,
 )
 from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.ext.hybrid import hybrid_property
 
 from ._base import Base, DictLikeMixin
 
@@ -51,6 +54,17 @@ class Key(DictLikeMixin, Base):
     current_traffic_limit = Column(BigInteger, nullable=True)
     last_tariff_change_at = Column(DateTime, nullable=True)
     cashback_basis = Column(JSONB(none_as_null=True), nullable=True)
+
+    @hybrid_property
+    def subscription_link(self) -> str | None:
+        """Возвращает выданную ссылку с резервом на ссылку панели."""
+        return self.key if self.key is not None else self.remnawave_link
+
+    @subscription_link.inplace.expression
+    @classmethod
+    def _subscription_link_expression(cls) -> ColumnElement[str | None]:
+        """Выбирает ту же ссылку при чтении через SQL."""
+        return func.coalesce(cls.key, cls.remnawave_link)
 
     @property
     def cashback_basis_revision(self) -> str | None:

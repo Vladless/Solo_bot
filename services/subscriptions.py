@@ -288,12 +288,17 @@ async def handle_subscription(request: web.Request) -> web.Response:
                     return web.Response(text="❌ Подписка не найдена. Получите свой ключ в боте.", status=404)
 
                 cached = await cache_get(cache_key_sub)
-                if isinstance(cached, dict) and "b" in cached and "h" in cached:
+                remnawave_link = key["remnawave_link"]
+                if (
+                    isinstance(cached, dict)
+                    and cached.get("remnawave_link") == remnawave_link
+                    and "b" in cached
+                    and "h" in cached
+                ):
                     return web.Response(text=cached["b"], headers=cached["h"])
 
                 expiry_time_ms = key["expiry_time"]
                 server_id = key["server_id"]
-                remnawave_link = key["remnawave_link"]
 
                 time_left = format_time_left(expiry_time_ms)
 
@@ -315,7 +320,7 @@ async def handle_subscription(request: web.Request) -> web.Response:
 
                 await cache_set(
                     cache_key_sub,
-                    {"b": base64_encoded, "h": dict(headers)},
+                    {"b": base64_encoded, "h": dict(headers), "remnawave_link": remnawave_link},
                     SUBSCRIPTION_RESPONSE_CACHE_TTL_SEC,
                 )
                 return web.Response(text=base64_encoded, headers=headers)

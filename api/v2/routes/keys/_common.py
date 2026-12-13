@@ -84,7 +84,6 @@ from services.operations.aggregated_links import make_aggregated_link
 from services.payments.payment_links import PaymentLinkRequest, create_payment_link, store_provider_checkout
 from services.payments.providers import get_web_link_provider_ids
 from services.tariffs import calculate_config_price
-from services.tariffs.renewal_window import is_renewal_available, renewal_available_from_ms
 from services.tariffs.tariff_display import GB, get_effective_limits_for_key, get_key_tariff_addons_state
 from settings.buttons import CONNECT_DEVICE, ROUTER_BUTTON, TV_BUTTON
 from settings.config import (
@@ -151,14 +150,6 @@ async def key_stats(
         "frozen_ratio_pct": round(100.0 * frozen / denom, 1) if denom else 0.0,
         "expiring": expiring,
     }
-
-
-def _renew_available_from_ms(expiry_time_ms: int) -> int:
-    return renewal_available_from_ms(expiry_time_ms)
-
-
-def _is_renew_available(expiry_time_ms: int) -> bool:
-    return is_renewal_available(expiry_time_ms)
 
 
 def _key_actions_config() -> AccountKeyActionsConfigResponse:

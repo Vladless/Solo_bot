@@ -1,15 +1,11 @@
-import os
-import urllib.parse
-
 from aiogram import F, Router, types
 from aiogram.types import CallbackQuery, InlineKeyboardButton
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.bootstrap import BUTTONS_CONFIG
-from database import get_key_details, get_subscription_link
-from handlers.keys.utils import build_key_callback, key_owned_by_user, resolve_key
-from handlers.utils import edit_or_send_message
+from handlers.keys.utils import build_device_import_url, build_key_callback, resolve_callback_key, resolve_key
+from handlers.utils import edit_or_send_message, send_qr_code
 from hooks.hook_buttons import insert_hook_buttons
 from hooks.processors import process_connect_device_menu
 from logger import logger
@@ -48,21 +44,12 @@ router = Router()
 @router.callback_query(F.data.startswith("connect_device|"), flags={"popup": True})
 async def handle_connect_device(callback_query: CallbackQuery, session: AsyncSession):
     try:
-        key_ref = callback_query.data.split("|", 1)[1]
-        key_obj = await resolve_key(session, callback_query.from_user.id, key_ref)
-        key_name = key_obj.email if key_obj else key_ref
-        record = await get_key_details(session, key_name)
-        if (
-            key_obj is None
-            or not key_owned_by_user(record, callback_query.from_user.id)
-            or record.get("user_id") != key_obj.user_id
-            or record.get("client_id") != key_obj.client_id
-        ):
-            await callback_query.answer("Доступ запрещён.", show_alert=True)
+        key = await resolve_callback_key(callback_query, session)
+        if key is None:
             return
 
         builder = InlineKeyboardBuilder()
-        client_id = record.get("client_id")
+        client_id, key_name = key.client_id, key.email
         builder.row(
             InlineKeyboardButton(text=IPHONE, callback_data=build_key_callback("connect_ios", client_id, key_name))
         )
@@ -73,21 +60,16 @@ async def handle_connect_device(callback_query: CallbackQuery, session: AsyncSes
         builder.row(InlineKeyboardButton(text=TV, callback_data=build_key_callback("connect_tv", client_id, key_name)))
         builder.row(InlineKeyboardButton(text=BACK, callback_data=build_key_callback("view_key", client_id, key_name)))
 
-        hook_builder = InlineKeyboardBuilder()
-        hook_builder.attach(builder)
-
         hook_commands = await process_connect_device_menu(
             chat_id=callback_query.from_user.id, admin=False, session=session
         )
         if hook_commands:
-            hook_builder = insert_hook_buttons(hook_builder, hook_commands)
-
-        final_markup = hook_builder.as_markup()
+            builder = insert_hook_buttons(builder, hook_commands)
 
         await edit_or_send_message(
             target_message=callback_query.message,
             text=CHOOSE_DEVICE_TEXT,
-            reply_markup=final_markup,
+            reply_markup=builder.as_markup(),
             media_path=None,
         )
     except Exception as e:
@@ -95,170 +77,50 @@ async def handle_connect_device(callback_query: CallbackQuery, session: AsyncSes
         logger.error(f"Ошибка в handle_connect_device: {e}")
 
 
-@router.callback_query(F.data.startswith("connect_phone|"), flags={"popup": True})
+@router.callback_query(F.data.startswith(("connect_phone|", "connect_ios|", "connect_android|")), flags={"popup": True})
 async def process_callback_connect_phone(callback_query: CallbackQuery, session: AsyncSession):
-    key_ref = callback_query.data.split("|", 1)[1]
-    key_obj = await resolve_key(session, callback_query.from_user.id, key_ref)
-    email = key_obj.email if key_obj else key_ref
-
+    """Показывает инструкции для выбранной мобильной платформы."""
+    action = callback_query.data.partition("|")[0]
     try:
-        record = await get_key_details(session, email)
-        if (
-            key_obj is None
-            or not key_owned_by_user(record, callback_query.from_user.id)
-            or record.get("user_id") != key_obj.user_id
-            or record.get("client_id") != key_obj.client_id
-        ):
-            await callback_query.answer("Доступ запрещён.", show_alert=True)
+        key = await resolve_callback_key(callback_query, session)
+        if key is None:
             return
-        key_link = await get_subscription_link(session, email)
-        if not key_link:
+        link = key.subscription_link
+        if not link:
             await callback_query.message.answer("❌ Ошибка: ключ не найден.")
             return
-    except Exception as e:
-        logger.error(f"Ошибка при получении ссылки для {email}: {e}")
+    except Exception as error:
+        logger.error("Ошибка при получении ссылки подписки для {}: {}", action, error)
         await callback_query.message.answer("❌ Произошла ошибка. Попробуйте позже.")
         return
 
-    description = SUBSCRIPTION_DESCRIPTION.format(key_link=key_link)
-
-    builder = InlineKeyboardBuilder()
-    builder.row(
-        InlineKeyboardButton(text=DOWNLOAD_IOS_BUTTON, url=DOWNLOAD_IOS),
-        InlineKeyboardButton(text=DOWNLOAD_ANDROID_BUTTON, url=DOWNLOAD_ANDROID),
-    )
-    if key_link and "happ://crypt" in key_link:
-        processed_link = urllib.parse.quote(key_link, safe="")
-        crypto_url = f"{APP_URL}/?url={processed_link}"
-        builder.row(
-            InlineKeyboardButton(text=IMPORT_IOS, url=crypto_url),
-            InlineKeyboardButton(text=IMPORT_ANDROID, url=crypto_url),
-        )
+    ios = (DOWNLOAD_IOS_BUTTON, DOWNLOAD_IOS, IMPORT_IOS, CONNECT_IOS)
+    android = (DOWNLOAD_ANDROID_BUTTON, DOWNLOAD_ANDROID, IMPORT_ANDROID, CONNECT_ANDROID)
+    if action == "connect_ios":
+        platforms, template = (ios,), IOS_DESCRIPTION_TEMPLATE
+    elif action == "connect_android":
+        platforms, template = (android,), ANDROID_DESCRIPTION_TEMPLATE
     else:
-        processed_link = key_link
-        builder.row(
-            InlineKeyboardButton(text=IMPORT_IOS, url=f"{CONNECT_IOS}{processed_link}"),
-            InlineKeyboardButton(text=IMPORT_ANDROID, url=f"{CONNECT_ANDROID}{processed_link}"),
-        )
+        platforms, template = (ios, android), SUBSCRIPTION_DESCRIPTION
+
+    downloads = []
+    imports = []
+    for download_label, download_url, import_label, prefix in platforms:
+        downloads.append(InlineKeyboardButton(text=download_label, url=download_url))
+        imports.append(InlineKeyboardButton(text=import_label, url=build_device_import_url(link, prefix, APP_URL)))
+    builder = InlineKeyboardBuilder()
+    builder.row(*downloads)
+    builder.row(*imports)
     if BUTTONS_CONFIG.get("INSTRUCTIONS_BUTTON_ENABLE", INSTRUCTIONS_BUTTON):
         builder.row(InlineKeyboardButton(text=MANUAL_INSTRUCTIONS, callback_data="instructions"))
-    builder.row(
-        InlineKeyboardButton(text=BACK, callback_data=build_key_callback("view_key", record.get("client_id"), email))
-    )
+    back = "view_key" if action == "connect_phone" else "connect_device"
+    builder.row(InlineKeyboardButton(text=BACK, callback_data=build_key_callback(back, key.client_id, key.email)))
+    if action != "connect_phone":
+        builder.row(InlineKeyboardButton(text=MAIN_MENU, callback_data="profile"))
 
     await edit_or_send_message(
         target_message=callback_query.message,
-        text=description,
-        reply_markup=builder.as_markup(),
-        media_path=None,
-    )
-
-
-@router.callback_query(F.data.startswith("connect_ios|"), flags={"popup": True})
-async def process_callback_connect_ios(callback_query: CallbackQuery, session: AsyncSession):
-    key_ref = callback_query.data.split("|", 1)[1]
-    key_obj = await resolve_key(session, callback_query.from_user.id, key_ref)
-    email = key_obj.email if key_obj else key_ref
-
-    try:
-        record = await get_key_details(session, email)
-        if (
-            key_obj is None
-            or not key_owned_by_user(record, callback_query.from_user.id)
-            or record.get("user_id") != key_obj.user_id
-            or record.get("client_id") != key_obj.client_id
-        ):
-            await callback_query.answer("Доступ запрещён.", show_alert=True)
-            return
-        key_link = await get_subscription_link(session, email)
-        if not key_link:
-            await callback_query.message.answer("❌ Ошибка: ключ не найден.")
-            return
-    except Exception as e:
-        logger.error(f"Ошибка при получении ссылки для {email} (iOS): {e}")
-        await callback_query.message.answer("❌ Произошла ошибка. Попробуйте позже.")
-        return
-
-    description = IOS_DESCRIPTION_TEMPLATE.format(key_link=key_link)
-
-    builder = InlineKeyboardBuilder()
-    builder.row(InlineKeyboardButton(text=DOWNLOAD_IOS_BUTTON, url=DOWNLOAD_IOS))
-
-    if key_link and "happ://crypt" in key_link:
-        processed_link = urllib.parse.quote(key_link, safe="")
-        ios_url = f"{APP_URL}/?url={processed_link}"
-    else:
-        processed_link = key_link
-        ios_url = f"{CONNECT_IOS}{processed_link}"
-
-    builder.row(InlineKeyboardButton(text=IMPORT_IOS, url=ios_url))
-    if BUTTONS_CONFIG.get("INSTRUCTIONS_BUTTON_ENABLE", INSTRUCTIONS_BUTTON):
-        builder.row(InlineKeyboardButton(text=MANUAL_INSTRUCTIONS, callback_data="instructions"))
-    builder.row(
-        InlineKeyboardButton(
-            text=BACK, callback_data=build_key_callback("connect_device", record.get("client_id"), email)
-        )
-    )
-    builder.row(InlineKeyboardButton(text=MAIN_MENU, callback_data="profile"))
-
-    await edit_or_send_message(
-        target_message=callback_query.message,
-        text=description,
-        reply_markup=builder.as_markup(),
-        media_path=None,
-    )
-
-
-@router.callback_query(F.data.startswith("connect_android|"), flags={"popup": True})
-async def process_callback_connect_android(callback_query: CallbackQuery, session: AsyncSession):
-    key_ref = callback_query.data.split("|", 1)[1]
-    key_obj = await resolve_key(session, callback_query.from_user.id, key_ref)
-    email = key_obj.email if key_obj else key_ref
-
-    try:
-        record = await get_key_details(session, email)
-        if (
-            key_obj is None
-            or not key_owned_by_user(record, callback_query.from_user.id)
-            or record.get("user_id") != key_obj.user_id
-            or record.get("client_id") != key_obj.client_id
-        ):
-            await callback_query.answer("Доступ запрещён.", show_alert=True)
-            return
-        key_link = await get_subscription_link(session, email)
-        if not key_link:
-            await callback_query.message.answer("❌ Ошибка: ключ не найден.")
-            return
-    except Exception as e:
-        logger.error(f"Ошибка при получении ссылки для {email} (Android): {e}")
-        await callback_query.message.answer("❌ Произошла ошибка. Попробуйте позже.")
-        return
-
-    description = ANDROID_DESCRIPTION_TEMPLATE.format(key_link=key_link)
-
-    builder = InlineKeyboardBuilder()
-    builder.row(InlineKeyboardButton(text=DOWNLOAD_ANDROID_BUTTON, url=DOWNLOAD_ANDROID))
-
-    if key_link and "happ://crypt" in key_link:
-        processed_link = urllib.parse.quote(key_link, safe="")
-        android_url = f"{APP_URL}/?url={processed_link}"
-    else:
-        processed_link = key_link
-        android_url = f"{CONNECT_ANDROID}{processed_link}"
-
-    builder.row(InlineKeyboardButton(text=IMPORT_ANDROID, url=android_url))
-    if BUTTONS_CONFIG.get("INSTRUCTIONS_BUTTON_ENABLE", INSTRUCTIONS_BUTTON):
-        builder.row(InlineKeyboardButton(text=MANUAL_INSTRUCTIONS, callback_data="instructions"))
-    builder.row(
-        InlineKeyboardButton(
-            text=BACK, callback_data=build_key_callback("connect_device", record.get("client_id"), email)
-        )
-    )
-    builder.row(InlineKeyboardButton(text=MAIN_MENU, callback_data="profile"))
-
-    await edit_or_send_message(
-        target_message=callback_query.message,
-        text=description,
+        text=template.format(key_link=link),
         reply_markup=builder.as_markup(),
         media_path=None,
     )
@@ -282,11 +144,6 @@ async def show_qr_code(callback_query: types.CallbackQuery, session: AsyncSessio
             await callback_query.message.answer("❌ У этой подписки отсутствует ссылка для подключения.")
             return
 
-        from core.executor import run_cpu
-        from utils.cpu_tasks import generate_qr_file
-
-        qr_path = await run_cpu(generate_qr_file, qr_data, f"/tmp/qrcode_{record.email}.png")
-
         builder = InlineKeyboardBuilder()
         builder.row(
             InlineKeyboardButton(
@@ -296,15 +153,12 @@ async def show_qr_code(callback_query: types.CallbackQuery, session: AsyncSessio
         )
         builder.row(InlineKeyboardButton(text=MAIN_MENU, callback_data="profile"))
 
-        await edit_or_send_message(
+        await send_qr_code(
             target_message=callback_query.message,
+            qr_data=qr_data,
             text="🔲 <b>Ваш QR-код для подключения</b>",
             reply_markup=builder.as_markup(),
-            media_path=qr_path,
-            disable_cache=True,
         )
-
-        os.remove(qr_path)
 
     except Exception as e:
         logger.error(f"Ошибка при генерации QR: {e}", exc_info=True)

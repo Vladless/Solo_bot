@@ -29,7 +29,7 @@ from database.models.gifts import GiftCashbackRule
 from database.tariffs import get_tariff_by_id
 from database.web_notifications import notify_web
 from logger import logger
-from services.formatting import format_days, format_months, get_gift_link, get_plural_form, get_site_gift_link
+from services.formatting import format_duration_days, get_gift_link, get_plural_form, get_site_gift_link
 from services.invitation_registration import register_invited_user
 from services.payments import cashback_metadata, credit_cashback, record_paid_purchase
 
@@ -78,10 +78,6 @@ def normalize_gift_code(raw: str) -> str:
             token = s[idx + len(prefix) :]
             return token.split("&")[0].split("?")[0].split("#")[0].strip()
     return s.split("?")[0].split("#")[0].strip()
-
-
-def _format_duration(days: int) -> str:
-    return format_months(days // 30) if days % 30 == 0 else format_days(days)
 
 
 def _format_devices_limit(value: int | None) -> str | None:
@@ -343,7 +339,7 @@ async def redeem_gift(
 
     await complete_gift_activation(session, gift_info, wu.id, wu.tg_id)
 
-    duration_text = _format_duration(duration_days)
+    duration_text = format_duration_days(duration_days)
 
     try:
         await notify_web(
@@ -440,7 +436,7 @@ async def create_gift(
         site_gift_link=site_gift_link,
         tariff_name=tariff["name"],
         duration_days=duration_days,
-        duration_text=_format_duration(duration_days),
+        duration_text=format_duration_days(duration_days),
         expiry_time=expiry_time,
         price_charged=price_to_charge,
         cashback_rub=cashback_rub,

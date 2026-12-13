@@ -7,7 +7,7 @@ from aiogram.types import CallbackQuery, InlineKeyboardButton
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from core.settings.tariffs_config import TARIFFS_CONFIG, normalize_tariff_config
+from core.settings.tariffs_config import TARIFFS_CONFIG
 from database import get_balance, get_key_details, get_tariff_by_id, save_key_config_with_mode, update_balance
 from database.access.resolution import TelegramId, UserId
 from database.keys import lock_owned_key_for_operation, resolve_key_operation_owner
@@ -18,12 +18,18 @@ from handlers.utils import edit_or_send_message
 from hooks.processors import process_addon_purchase_complete
 from logger import logger
 from middlewares.session import operation_session
+from services.addons import addon_tariff_config
 from services.errors import InsufficientFundsError, ValidationError
 from services.payments import record_paid_purchase
 from services.payments.checkout_intent import checkout_key_snapshot
 from services.payments.currency_rates import format_for_user
 from services.tariffs.pricing import calculate_config_price
-from services.tariffs.tariff_display import GB, get_effective_limits_for_key, resolve_key_traffic_limit_gb
+from services.tariffs.tariff_display import (
+    GB,
+    get_effective_limits_for_key,
+    resolve_effective_limit,
+    resolve_key_traffic_limit_gb,
+)
 from settings.buttons import (
     BACK,
     DOWNGRADE_CONFIRM_BUTTON_TEXT,
@@ -40,6 +46,7 @@ from settings.texts import (
 from ....keys.utils import build_key_callback, resolve_key
 from ..utils import (
     KeyAddonConfigState,
+    addon_selection_allowed,
     format_devices_label,
     format_traffic_label,
     is_not_downgrade,
@@ -88,26 +95,9 @@ async def start_key_addons(callback: CallbackQuery, state: FSMContext, session: 
         await callback.message.answer("❌ Для этого тарифа расширение через конфигуратор недоступно.")
         return
 
-    cfg = normalize_tariff_config(tariff)
-
-    raw_device_options = cfg.get("device_options") or tariff.get("device_options") or []
-    raw_traffic_options = cfg.get("traffic_options_gb") or tariff.get("traffic_options_gb") or []
-
-    try:
-        device_options = sorted(
-            raw_device_options,
-            key=lambda v: (int(v) == 0, int(v)),
-        )
-    except (TypeError, ValueError):
-        device_options = raw_device_options
-
-    try:
-        traffic_options = sorted(
-            raw_traffic_options,
-            key=lambda v: (int(v) == 0, int(v)),
-        )
-    except (TypeError, ValueError):
-        traffic_options = raw_traffic_options
+    cfg = addon_tariff_config(tariff, pack_mode=False)
+    device_options = cfg["device_options"]
+    traffic_options = cfg["traffic_options_gb"]
 
     logger.info(
         "[ADDONS] start_key_addons options: "
@@ -162,15 +152,13 @@ async def start_key_addons(callback: CallbackQuery, state: FSMContext, session: 
         f"original_price={original_price}"
     )
 
-    cfg_for_state = dict(cfg)
-    cfg_for_state["device_options"] = device_options
-    cfg_for_state["traffic_options_gb"] = traffic_options
-
     await state.update_data(
         addon_key_email=email,
         addon_key_client_id=record.get("client_id"),
         addon_tariff_id=int(tariff_id),
-        addon_tariff_config=cfg_for_state,
+        addon_tariff_config=cfg,
+        addon_pack_mode=False,
+        addon_key_snapshot=checkout_key_snapshot(SimpleNamespace(**record)),
         addon_current_device_limit=current_devices,
         addon_current_traffic_gb=current_traffic_gb,
         addon_original_price=original_price,
@@ -189,8 +177,10 @@ async def handle_addons_devices_choice(callback: CallbackQuery, state: FSMContex
         await callback.answer("Некорректные данные", show_alert=True)
         return
 
-    new_devices = int(parts[2])
     data = await state.get_data()
+    if not await addon_selection_allowed(callback, data.get("addon_tariff_config") or {}, devices=parts[2]):
+        return
+    new_devices = int(parts[2])
     current_devices = data.get("addon_current_device_limit")
     selected_devices = data.get("addon_selected_device_limit")
 
@@ -220,9 +210,10 @@ async def handle_addons_traffic_choice(callback: CallbackQuery, state: FSMContex
         await callback.answer("Некорректные данные", show_alert=True)
         return
 
-    new_traffic_gb = int(parts[2])
-
     data = await state.get_data()
+    if not await addon_selection_allowed(callback, data.get("addon_tariff_config") or {}, traffic=parts[2]):
+        return
+    new_traffic_gb = int(parts[2])
     current_traffic_gb = data.get("addon_current_traffic_gb")
     selected_traffic_gb = data.get("addon_selected_traffic_gb")
 
@@ -357,7 +348,8 @@ async def handle_addons_downgrade_apply(callback: CallbackQuery, state: FSMConte
         await state.clear()
         return
 
-    if await resolve_key(session, TelegramId(callback.from_user.id), email) is None:
+    owned_key = await resolve_key(session, TelegramId(callback.from_user.id), email)
+    if owned_key is None:
         await callback.answer("Доступ запрещён.", show_alert=True)
         await state.clear()
         return
@@ -369,7 +361,24 @@ async def handle_addons_downgrade_apply(callback: CallbackQuery, state: FSMConte
         await state.clear()
         return
 
-    cfg = data.get("addon_tariff_config") or {}
+    if (
+        data.get("addon_pack_mode") is not False
+        or tariff_id != owned_key.tariff_id
+        or checkout_key_snapshot(owned_key) != data.get("addon_key_snapshot")
+    ):
+        await callback.answer("Подписка изменилась. Обновите страницу.", show_alert=True)
+        await state.clear()
+        return
+    cfg = addon_tariff_config(tariff, pack_mode=False)
+    current_devices = data.get("addon_current_device_limit")
+    current_traffic_gb = data.get("addon_current_traffic_gb")
+    if not await addon_selection_allowed(
+        callback,
+        cfg,
+        devices=selected_devices if selected_devices != current_devices else None,
+        traffic=selected_traffic_gb if selected_traffic_gb != current_traffic_gb else None,
+    ):
+        return
     device_options = cfg.get("device_options") or []
     traffic_options = cfg.get("traffic_options_gb") or []
     has_device_option = bool(device_options)
@@ -391,16 +400,52 @@ async def handle_addons_downgrade_apply(callback: CallbackQuery, state: FSMConte
     )
 
     try:
-        await save_key_config_with_mode(
-            session=session,
-            email=email,
-            selected_devices=selected_devices,
-            selected_traffic_gb=selected_traffic_gb,
-            total_price=int(total_price),
-            has_device_choice=has_device_choice,
-            has_traffic_choice=has_traffic_choice,
-            config_mode="downgrade",
-        )
+        async with operation_session(session) as operation, operation.begin_nested():
+            locked = await lock_owned_key_for_operation(
+                operation, UserId(owned_key.user_id), owned_key.client_id, email
+            )
+            if locked is None or locked.is_frozen:
+                raise ValidationError("Подписка недоступна. Обновите страницу.")
+            paid_config = checkout_key_snapshot(locked)
+            if paid_config != data.get("addon_key_snapshot"):
+                raise ValidationError("Подписка изменилась. Откройте настройки заново.")
+            paid_devices = resolve_effective_limit(locked.current_device_limit, locked.selected_device_limit)
+            if paid_devices is None:
+                paid_devices = tariff.get("device_limit")
+            paid_traffic = resolve_key_traffic_limit_gb(paid_config, tariff)
+            choices = [
+                (paid, selected)
+                for enabled, paid, selected in (
+                    (has_device_choice, paid_devices, selected_devices),
+                    (has_traffic_choice, paid_traffic, selected_traffic_gb),
+                )
+                if enabled and selected is not None
+            ]
+            unchanged = choices and all(paid == selected for paid, selected in choices)
+            if not unchanged and not (
+                TARIFFS_CONFIG.get("ALLOW_DOWNGRADE", True)
+                and any(not is_not_downgrade(paid, selected) for paid, selected in choices)
+            ):
+                raise ValidationError("Выбранные параметры не соответствуют понижению.")
+            if locked.current_device_limit is None:
+                locked.current_device_limit = paid_devices
+            if locked.current_traffic_limit is None:
+                locked.current_traffic_limit = paid_traffic
+            await save_key_config_with_mode(
+                session=operation,
+                email=email,
+                selected_devices=selected_devices,
+                selected_traffic_gb=selected_traffic_gb,
+                total_price=int(total_price),
+                has_device_choice=has_device_choice,
+                has_traffic_choice=has_traffic_choice,
+                config_mode="downgrade",
+                user_id=locked.user_id,
+            )
+    except ValidationError as error:
+        await callback.answer(str(error), show_alert=True)
+        await state.clear()
+        return
     except Exception as error:
         logger.error(f"[ADDONS] Ошибка при сохранении будущих условий для {email}: {error}")
         await callback.message.answer("❌ Ошибка при сохранении новых условий. Попробуйте позже.")
@@ -447,6 +492,16 @@ async def handle_addons_confirm(callback: CallbackQuery, state: FSMContext, sess
         await state.clear()
         return
     original_uid = UserId(owned_key.user_id)
+    expected_key = data.get("addon_key_snapshot")
+    if (
+        data.get("addon_pack_mode") is not False
+        or tariff_id != record.get("tariff_id")
+        or expected_key != checkout_key_snapshot(owned_key)
+        or expected_key != checkout_key_snapshot(SimpleNamespace(**record))
+    ):
+        await callback.answer("Подписка изменилась. Обновите страницу.", show_alert=True)
+        await state.clear()
+        return
 
     tariff = await get_tariff_by_id(session, int(tariff_id))
     if not tariff:
@@ -455,12 +510,24 @@ async def handle_addons_confirm(callback: CallbackQuery, state: FSMContext, sess
         await state.clear()
         return
 
-    cfg = data.get("addon_tariff_config") or {}
+    cfg = addon_tariff_config(tariff, pack_mode=False)
+    if not await addon_selection_allowed(
+        callback,
+        cfg,
+        devices=selected_devices if selected_devices != current_devices else None,
+        traffic=selected_traffic_gb if selected_traffic_gb != current_traffic_gb else None,
+    ):
+        return
     device_options = cfg.get("device_options") or []
     traffic_options = cfg.get("traffic_options_gb") or []
-    has_device_option = bool(device_options)
+    keep_device_limit = (
+        selected_devices is not None
+        and selected_devices == current_devices
+        and selected_devices != tariff.get("device_limit")
+    )
+    has_device_option = bool(device_options) or keep_device_limit
     has_traffic_option = bool(traffic_options)
-    has_device_choice = len(device_options) > 1
+    has_device_choice = len(device_options) > 1 or keep_device_limit
     has_traffic_choice = len(traffic_options) > 1
 
     current_devices_for_price = int(current_devices) if current_devices is not None and has_device_option else None
@@ -491,15 +558,13 @@ async def handle_addons_confirm(callback: CallbackQuery, state: FSMContext, sess
 
     allow_downgrade = bool(TARIFFS_CONFIG.get("ALLOW_DOWNGRADE", True))
     devices_downgrade = (
-        allow_downgrade
-        and has_device_choice
+        has_device_option
         and current_devices is not None
         and selected_devices is not None
         and not is_not_downgrade(current_devices, selected_devices)
     )
     traffic_downgrade = (
-        allow_downgrade
-        and has_traffic_choice
+        has_traffic_option
         and current_traffic_gb is not None
         and selected_traffic_gb is not None
         and not is_not_downgrade(current_traffic_gb, selected_traffic_gb)
@@ -510,11 +575,24 @@ async def handle_addons_confirm(callback: CallbackQuery, state: FSMContext, sess
     )
 
     if devices_downgrade or traffic_downgrade:
+        if not allow_downgrade:
+            await callback.answer("Нельзя снижать лимит, только увеличивать.", show_alert=True)
+            return
         await handle_addons_downgrade(callback, state, session)
         return
 
     if extra_price <= 0:
         logger.info(f"[ADDONS] extra_price <= 0, доплата не требуется, email={email}")
+        if (
+            selected_devices == current_devices
+            and selected_traffic_gb == current_traffic_gb
+            and (
+                (has_device_choice and record.get("selected_device_limit") not in (None, selected_devices))
+                or (has_traffic_choice and record.get("selected_traffic_limit") not in (None, selected_traffic_gb))
+            )
+        ):
+            await handle_addons_downgrade_apply(callback, state, session)
+            return
         await state.clear()
         await render_key_info(callback.message, session, email, "img/pic_view.jpg")
         await callback.answer(NO_EXTRA_PAYMENT_TEXT, show_alert=True)
@@ -579,22 +657,12 @@ async def handle_addons_confirm(callback: CallbackQuery, state: FSMContext, sess
             else resolve_key_traffic_limit_gb(record, tariff)
         )
 
-        current_subgroup = None
-        try:
-            current_tariff_id = record.get("tariff_id")
-            if current_tariff_id:
-                current_tariff = await get_tariff_by_id(session, int(current_tariff_id))
-                if current_tariff:
-                    current_subgroup = current_tariff.get("subgroup_title")
-        except Exception as error:
-            logger.warning(f"[ADDONS] Не удалось определить текущую подгруппу: {error}")
-
         target_subgroup = tariff.get("subgroup_title")
-        old_subgroup = current_subgroup
 
         device_limit_effective_new, traffic_limit_bytes_effective_new = await get_effective_limits_for_key(
             session=session,
             tariff_id=int(tariff_id),
+            tariff=tariff,
             selected_device_limit=int(selected_devices) if selected_devices is not None and has_device_option else None,
             selected_traffic_gb=selected_traffic_gb_for_effective,
         )
@@ -607,8 +675,7 @@ async def handle_addons_confirm(callback: CallbackQuery, state: FSMContext, sess
         logger.debug(
             "[ADDONS] renew_key_in_cluster params: "
             f"server_id={server_id} email={email} client_id={client_id} total_gb={total_gb} "
-            f"hwid_device_limit_to_set={hwid_device_limit_to_set} target_subgroup={target_subgroup} "
-            f"old_subgroup={old_subgroup}"
+            f"hwid_device_limit_to_set={hwid_device_limit_to_set} subgroup={target_subgroup}"
         )
 
         async with operation_session(session) as billing_session:
@@ -616,7 +683,7 @@ async def handle_addons_confirm(callback: CallbackQuery, state: FSMContext, sess
                 locked_key = await lock_owned_key_for_operation(billing_session, original_uid, client_id, email)
                 if locked_key is None or locked_key.is_frozen:
                     raise ValidationError("Подписка недоступна. Обновите страницу.")
-                if checkout_key_snapshot(locked_key) != checkout_key_snapshot(SimpleNamespace(**record)):
+                if checkout_key_snapshot(locked_key) != data.get("addon_key_snapshot"):
                     raise ValidationError("Подписка изменилась. Обновите страницу.")
                 fresh_balance = await get_locked_balance(billing_session, UserId(original_uid))
                 if fresh_balance is None or fresh_balance < extra_price:
@@ -632,7 +699,7 @@ async def handle_addons_confirm(callback: CallbackQuery, state: FSMContext, sess
                     reset_traffic=False,
                     addons_only=True,
                     target_subgroup=target_subgroup,
-                    old_subgroup=old_subgroup,
+                    old_subgroup=target_subgroup,
                     plan=int(tariff_id),
                 )
 

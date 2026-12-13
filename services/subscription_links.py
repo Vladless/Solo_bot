@@ -1,6 +1,25 @@
 import re
 
-from urllib.parse import urlsplit
+from collections.abc import Mapping
+from urllib.parse import unquote, urlsplit
+
+
+def valid_subscription_page_url(value: object) -> str | None:
+    """Проверяет адрес страницы, сохраняя параметры ссылки."""
+    if not isinstance(value, str):
+        return None
+    value = value.strip()
+    if not value or "\\" in value or any(char.isspace() or ord(char) < 32 or ord(char) == 127 for char in value):
+        return None
+    try:
+        url = urlsplit(value)
+        if url.scheme in {"http", "https"} and url.hostname and url.username is None and url.password is None:
+            if url.port == 0:
+                return None
+            return value
+    except ValueError:
+        pass
+    return None
 
 
 def _numeric_tail(value: object) -> int | None:
@@ -13,6 +32,39 @@ def _numeric_tail(value: object) -> int | None:
         return int(text)
     except ValueError:
         return None
+
+
+def panel_subscription_short_uuid(link: str | None, username: str | None) -> str | None:
+    """Извлекает shortUuid из прямой ссылки Remnawave."""
+    if not isinstance(link, str):
+        return None
+    try:
+        parsed = urlsplit(link.strip())
+    except ValueError:
+        return None
+    if parsed.scheme not in ("http", "https") or not parsed.netloc or parsed.query or parsed.fragment:
+        return None
+    parts = parsed.path.rstrip("/").rsplit("/", 2)
+    token = parts[-1]
+    if not re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", token):
+        return None
+    if len(parts) >= 2 and unquote(parts[-2]) == username and _numeric_tail(token) is not None:
+        return None
+    return token
+
+
+def key_panel_subscription_url(key, email: str | None = None) -> str | None:
+    """Извлекает ссылку панели из записи БД или кэша."""
+    if isinstance(key, Mapping):
+        links = (key.get("remnawave_link"), key.get("key"))
+        username = email or key.get("email")
+    else:
+        links = (getattr(key, "remnawave_link", None), getattr(key, "key", None))
+        username = email or getattr(key, "email", None)
+    for link in links:
+        if panel_subscription_short_uuid(link, username):
+            return link.strip()
+    return None
 
 
 def saved_public_subscription_tail(link: str | None, email: str, public_link: str) -> int | None:

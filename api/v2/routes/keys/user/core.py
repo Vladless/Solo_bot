@@ -1,11 +1,14 @@
 import time
 
-from database.keys import lock_owned_key_for_operation
+from database.keys import get_key_by_client_id, lock_owned_key_for_operation
+from panels.remnawave_runtime import get_remnawave_profile
+from services.renewal_access import key_panel_placement
+from services.subscription_links import key_panel_subscription_url
+from services.tariffs.renewal_window import is_renewal_available
 
 from .._common import *
 from .._common import (
     _extract_key_actions_from_markup,
-    _is_renew_available,
     _key_actions_config,
     user_router,
 )
@@ -14,7 +17,7 @@ from .import_metadata import key_import_metadata
 
 async def _is_key_renew_available(session: AsyncSession, key) -> bool:
     """Разрешает переход с триала без ожидания окна продления."""
-    if _is_renew_available(int(getattr(key, "expiry_time", 0) or 0)):
+    if is_renewal_available(int(getattr(key, "expiry_time", 0) or 0)):
         return True
     tariff_id = getattr(key, "tariff_id", None)
     tariff = await get_tariff_by_id(session, int(tariff_id)) if tariff_id else None
@@ -26,18 +29,29 @@ async def user_keys(
     request: Request,
     session: AsyncSession = Depends(get_session),
     identity=Depends(verify_identity_token),
+    recover_import_pages: bool = True,
 ):
     from core.redis_cache import cache_get, cache_key, cache_set
 
     billing_user_id = await resolve_billing_user_id(request, identity, session)
     keys = await get_keys(session, billing_user_id)
-    metadata = await key_import_metadata(session, keys, billing_user_id)
+    pending_pages: set[str] = set()
+    metadata = await key_import_metadata(
+        session,
+        keys,
+        billing_user_id,
+        defer_pages_to=None if recover_import_pages else pending_pages,
+    )
     result: list[AccountKeyResponse] = []
     for key, (panel_type, subscription_page_url) in zip(keys, metadata, strict=True):
         key_actions = AccountKeyActionsAvailability()
-        key_ref = str(getattr(key, "client_id", "") or getattr(key, "email", "") or "")
+        client_id = str(getattr(key, "client_id", "") or "")
+        key_ref = client_id or str(getattr(key, "email", "") or "")
         actions_key = cache_key("key_actions", key_ref)
-        cached_actions = await cache_get(actions_key)
+        entry = await cache_get(actions_key)
+        cached_actions = (
+            entry.get("actions") if isinstance(entry, dict) and entry.get("user_id") == billing_user_id else None
+        )
         if isinstance(cached_actions, dict):
             try:
                 key_actions = AccountKeyActionsAvailability.model_validate(cached_actions)
@@ -49,8 +63,7 @@ async def user_keys(
                     session, billing_user_id, key_ref, include_panel_usage=False
                 )
                 key_actions = _extract_key_actions_from_markup(markup)
-                """Действия ключа меняются только вместе с самим ключом, а тот чистит кеш сам."""
-                await cache_set(actions_key, key_actions.model_dump(), 600)
+                await cache_set(actions_key, {"user_id": billing_user_id, "actions": key_actions.model_dump()}, 600)
             except Exception:
                 key_actions = AccountKeyActionsAvailability()
         if key_actions.can_renew and not await _is_key_renew_available(session, key):
@@ -59,7 +72,7 @@ async def user_keys(
             AccountKeyResponse(
                 email=str(getattr(key, "email", "") or ""),
                 alias=getattr(key, "alias", None),
-                client_id=str(getattr(key, "client_id", "") or ""),
+                client_id=client_id,
                 tariff_id=getattr(key, "tariff_id", None),
                 server_id=str(getattr(key, "server_id", "") or ""),
                 created_at=int(getattr(key, "created_at", 0) or 0),
@@ -68,6 +81,7 @@ async def user_keys(
                 remnawave_link=getattr(key, "remnawave_link", None),
                 panel_type=panel_type,
                 subscription_page_url=subscription_page_url,
+                import_page_pending=client_id in pending_pages,
                 is_frozen=bool(getattr(key, "is_frozen", False)),
                 actions=key_actions,
             )
@@ -92,27 +106,11 @@ async def user_key_connection(
 ):
     """Возвращает состояние подключения и текущей подписки."""
     billing_user_id = await resolve_billing_user_id(request, identity, session)
-    db_key = next(
-        (k for k in await get_keys(session, billing_user_id) if str(getattr(k, "client_id", "")) == client_id),
-        None,
-    )
+    db_key = await get_key_by_client_id(session, client_id, billing_user_id)
     if db_key is None:
         raise HTTPException(status_code=404, detail="Подписка не найдена")
-    server_name = str(getattr(db_key, "server_id", "") or "")
-    cluster_name = ""
-    panel_type = ""
-    if server_name:
-        from database.servers import get_servers
-
-        grouped = await get_servers(session, include_enabled=True)
-        for cl_name, servers in grouped.items():
-            for s in servers:
-                if s.get("server_name") == server_name:
-                    cluster_name = str(cl_name or "")
-                    panel_type = str(s.get("panel_type") or "").lower()
-                    break
-            if panel_type or cluster_name:
-                break
+    server_ref = str(getattr(db_key, "server_id", "") or "")
+    cluster_name, panel_type, api_url = await key_panel_placement(session, db_key)
     expiry_ms = int(getattr(db_key, "expiry_time", 0) or 0)
     is_frozen = bool(getattr(db_key, "is_frozen", False))
     now_ms = int(time.time() * 1000)
@@ -122,17 +120,15 @@ async def user_key_connection(
     is_online: bool | None = None
     online_at: str | None = None
     connected_devices: int | None = None
-    if panel_type == "remnawave" and not is_frozen:
+    if api_url and not is_frozen:
         try:
-            from panels.remnawave_runtime import get_remnawave_profile
-
             profile = await get_remnawave_profile(
                 session,
-                server_name,
+                server_ref,
                 client_id,
-                fallback_any=True,
+                api_url=api_url,
                 username=str(getattr(db_key, "email", "") or "") or None,
-                subscription_url=getattr(db_key, "remnawave_link", None) or getattr(db_key, "key", None),
+                subscription_url=key_panel_subscription_url(db_key),
             )
             if profile:
                 is_online = bool(profile.get("is_online"))
@@ -142,11 +138,7 @@ async def user_key_connection(
                 connected_devices = int(hwid) if isinstance(hwid, int) else None
         except Exception:
             pass
-    if panel_type == "remnawave":
-        protocol = "VLESS"
-    elif panel_type == "marzban":
-        protocol = "VLESS"
-    elif panel_type == "3x-ui":
+    if panel_type in {"remnawave", "marzban", "3x-ui"}:
         protocol = "VLESS"
     else:
         protocol = panel_type.upper() or "VLESS"
@@ -156,7 +148,7 @@ async def user_key_connection(
         is_frozen=is_frozen,
         expiry_time=expiry_ms,
         expires_in_days=expires_in_days,
-        server_name=server_name,
+        server_name=server_ref,
         cluster_name=cluster_name,
         panel_type=panel_type,
         protocol=protocol,
@@ -208,9 +200,7 @@ async def user_key_details(
     identity=Depends(verify_identity_token),
 ):
     billing_user_id = await resolve_billing_user_id(request, identity, session)
-    db_key = (
-        await session.execute(select(Key).where(Key.user_id == billing_user_id, Key.client_id == client_id).limit(1))
-    ).scalar_one_or_none()
+    db_key = await get_key_by_client_id(session, client_id, billing_user_id)
     if db_key is None:
         raise HTTPException(status_code=404, detail="Подписка не найдена")
     key_details = await get_key_details(session, str(getattr(db_key, "email", "") or ""))
@@ -240,14 +230,17 @@ async def user_key_details(
     connected_devices = 0
     used_traffic_gb = None
     try:
-        profile = await get_remnawave_profile(
-            session,
-            str(getattr(db_key, "server_id", "") or ""),
-            client_id,
-            fallback_any=True,
-            username=str(getattr(db_key, "email", "") or "") or None,
-            subscription_url=getattr(db_key, "remnawave_link", None) or getattr(db_key, "key", None),
-        )
+        _, _, api_url = await key_panel_placement(session, db_key)
+        profile = None
+        if api_url:
+            profile = await get_remnawave_profile(
+                session,
+                str(getattr(db_key, "server_id", "") or ""),
+                client_id,
+                api_url=api_url,
+                username=str(getattr(db_key, "email", "") or "") or None,
+                subscription_url=key_panel_subscription_url(db_key),
+            )
         if profile:
             connected_devices = int(profile.get("hwid_count") or 0)
             used_raw = profile.get("used_gb")
@@ -296,9 +289,7 @@ async def user_key_qr(
     if not force_web and not actions.qr_enabled:
         raise HTTPException(status_code=403, detail="QR для подписок отключен в настройках")
     billing_user_id = await resolve_billing_user_id(request, identity, session)
-    db_key = (
-        await session.execute(select(Key).where(Key.user_id == billing_user_id, Key.client_id == client_id).limit(1))
-    ).scalar_one_or_none()
+    db_key = await get_key_by_client_id(session, client_id, billing_user_id)
     if db_key is None:
         raise HTTPException(status_code=404, detail="Подписка не найдена")
     qr_data = str(getattr(db_key, "key", "") or "").strip() or str(getattr(db_key, "remnawave_link", "") or "").strip()
@@ -338,9 +329,7 @@ async def user_key_update_alias(
     if not re.match(r"^[a-zA-Zа-яА-ЯёЁ0-9@._-]+$", alias):
         raise HTTPException(status_code=400, detail="Alias содержит недопустимые символы")
     billing_user_id = await resolve_billing_user_id(request, identity, session)
-    db_key = (
-        await session.execute(select(Key).where(Key.user_id == billing_user_id, Key.client_id == client_id).limit(1))
-    ).scalar_one_or_none()
+    db_key = await get_key_by_client_id(session, client_id, billing_user_id)
     if db_key is None:
         raise HTTPException(status_code=404, detail="Подписка не найдена")
     [(panel_type, subscription_page_url)] = await key_import_metadata(session, [db_key], billing_user_id)
@@ -381,9 +370,7 @@ async def user_key_delete(
     if not force_web and not actions.delete_enabled:
         raise HTTPException(status_code=403, detail="Удаление подписки отключено в настройках")
     billing_user_id = await resolve_billing_user_id(request, identity, session)
-    db_key = (
-        await session.execute(select(Key).where(Key.user_id == billing_user_id, Key.client_id == client_id).limit(1))
-    ).scalar_one_or_none()
+    db_key = await get_key_by_client_id(session, client_id, billing_user_id)
     if db_key is None:
         raise HTTPException(status_code=404, detail="Подписка не найдена")
     db_key = await lock_owned_key_for_operation(session, billing_user_id, client_id, db_key.email)

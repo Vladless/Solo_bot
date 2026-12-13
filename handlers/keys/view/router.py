@@ -8,10 +8,10 @@ from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import CallbackQuery, InlineKeyboardButton, Message
 from aiogram.utils.keyboard import InlineKeyboardBuilder
-from sqlalchemy import select, update
+from sqlalchemy import update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from database import get_key_details, get_keys
+from database import get_key_by_client_id, get_key_details, get_keys
 from database.access.resolution import TelegramId, UserId, resolve_user_optional
 from database.models import Key
 from handlers.keys.utils import build_key_ref, key_owned_by_user, resolve_key
@@ -27,13 +27,16 @@ from handlers.utils import (
 )
 from logger import logger
 from panels.remnawave_runtime import (
-    invalidate_remnawave_profile,
+    invalidate_key_devices_cache,
     with_remnawave_api,
 )
+from services.renewal_access import key_panel_placement
+from services.subscription_links import key_panel_subscription_url
 from settings.buttons import (
     BACK,
 )
 from settings.texts import (
+    MY_DEVICES_UNAVAILABLE_TEXT,
     RENAME_KEY_PROMPT,
 )
 
@@ -95,12 +98,7 @@ async def process_callback_view_keys_paged(
 @router.callback_query(F.data.startswith("rename_key|"), flags={"popup": True})
 async def handle_rename_key(callback: CallbackQuery, state: FSMContext, session: AsyncSession):
     client_id = callback.data.split("|")[1]
-    owner = await resolve_user_optional(session, TelegramId(callback.from_user.id))
-    key_row = None
-    if owner is not None:
-        key_row = (
-            await session.execute(select(Key).where(Key.user_id == owner.id, Key.client_id == client_id))
-        ).scalar_one_or_none()
+    key_row = await get_key_by_client_id(session, client_id, TelegramId(callback.from_user.id))
     if key_row is None:
         await safe_answer_callback(callback, "Доступ запрещён.", show_alert=True)
         return
@@ -197,18 +195,11 @@ async def handle_unbind_device(callback_query: CallbackQuery, session: AsyncSess
         return
 
     key_obj = await resolve_key(session, TelegramId(callback_query.from_user.id), key_ref)
-    key_name = key_obj.email if key_obj else key_ref
-    record = await get_key_details(session, key_name)
-    if (
-        key_obj is None
-        or not key_owned_by_user(record, callback_query.from_user.id)
-        or record.get("user_id") != key_obj.user_id
-        or record.get("client_id") != key_obj.client_id
-    ):
+    if key_obj is None:
         await safe_answer_callback(callback_query, "❌ Ключ не найден.", show_alert=True)
         return
 
-    client_id = record.get("client_id")
+    client_id = key_obj.client_id
     if not client_id:
         await safe_answer_callback(callback_query, "❌ У ключа отсутствует client_id.", show_alert=True)
         return
@@ -224,8 +215,8 @@ async def handle_unbind_device(callback_query: CallbackQuery, session: AsyncSess
         )
         return
 
-    server_id = str(record.get("server_id") or "")
-    key_email = str(record.get("email") or "") or None
+    server_id = key_obj.server_id
+    key_email = key_obj.email
 
     async def _delete(api):
         devices = await api.get_user_hwid_devices(client_id, username=key_email)
@@ -239,21 +230,26 @@ async def handle_unbind_device(callback_query: CallbackQuery, session: AsyncSess
             return False
         return await api.delete_user_hwid_device(client_id, target_hwid, username=key_email)
 
+    _, _, api_url = await key_panel_placement(session, key_obj)
+    if not api_url:
+        await safe_answer_callback(callback_query, MY_DEVICES_UNAVAILABLE_TEXT, show_alert=True)
+        return
     result = await with_remnawave_api(
         session,
         server_id,
         _delete,
+        api_url=api_url,
         timeout_sec=10.0,
         client_id=client_id,
         username=key_email,
-        subscription_url=record.get("remnawave_link"),
+        subscription_url=key_panel_subscription_url(key_obj),
     )
     if result is None:
         await safe_answer_callback(callback_query, "❌ Устройство не найдено.", show_alert=True)
     elif result is False:
         await safe_answer_callback(callback_query, "❌ Не удалось отвязать устройство.", show_alert=True)
     else:
-        await invalidate_remnawave_profile(session, server_id, str(client_id))
+        await invalidate_key_devices_cache(key_obj, api_url)
         await register_deletion(client_id)
         await safe_answer_callback(callback_query, "✅ Устройство отвязано.")
 

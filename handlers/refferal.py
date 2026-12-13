@@ -61,7 +61,7 @@ from settings.texts import (
 )
 from utils.referral_codes import decode_referral_code
 
-from .utils import edit_or_send_message, render_text, safe_answer_inline_query
+from .utils import edit_or_send_message, render_text, safe_answer_inline_query, send_qr_code
 
 
 router = Router()
@@ -186,24 +186,19 @@ async def inline_referral_handler(inline_query: InlineQuery, session: AsyncSessi
 @router.callback_query(F.data.startswith("show_referral_qr|"))
 async def show_referral_qr(callback_query: CallbackQuery):
     try:
-        from core.executor import run_cpu
-        from utils.cpu_tasks import generate_qr_file
-
         chat_id = callback_query.data.split("|")[1]
         referral_link = get_referral_link(chat_id)
-        qr_path = await run_cpu(generate_qr_file, referral_link, f"/tmp/qrcode_referral_{chat_id}.png")
 
         builder = InlineKeyboardBuilder()
         builder.row(InlineKeyboardButton(text=BACK, callback_data="invite"))
         builder.row(InlineKeyboardButton(text=MAIN_MENU, callback_data="profile"))
 
-        await edit_or_send_message(
+        await send_qr_code(
             target_message=callback_query.message,
+            qr_data=referral_link,
             text="📷 <b>Ваш QR-код для реферальной ссылки.</b>",
             reply_markup=builder.as_markup(),
-            media_path=qr_path,
         )
-        os.remove(qr_path)
 
     except Exception as error:
         logger.error(f"Ошибка при генерации QR-кода для реферальной ссылки: {error}", exc_info=True)

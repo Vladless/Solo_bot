@@ -6,7 +6,7 @@ from database import identities as idb
 from database.access.resolution import UserId
 
 
-async def resolve_billing_user_id(request: Request, identity, session: AsyncSession) -> int:
+async def resolve_billing_user_id(request: Request, identity, session: AsyncSession) -> UserId:
     """Определяет ID клиента для расчётов по запросу или личности."""
     actor = get_request_actor(request)
     billing_user_id = actor.billing_user_id if actor and actor.billing_user_id is not None else None

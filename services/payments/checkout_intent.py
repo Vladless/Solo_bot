@@ -23,7 +23,7 @@ from database.keys import get_key_by_server, get_key_by_user_and_email, get_key_
 from database.tariffs import get_tariff_by_id
 from database.temporary_data import clear_temporary_data, get_temporary_data
 from database.users import get_balance, get_trial, update_balance
-from services.addons import calc_pack_full_price_rub
+from services.addons import addon_tariff_config, calc_pack_full_price_rub, get_pack_flags
 from services.clusters import select_cluster
 from services.coupons import resolve_percent_coupon_soft
 from services.errors import InsufficientFundsError, ValidationError
@@ -34,6 +34,7 @@ from services.payments import record_paid_purchase
 from services.renewal_access import resolve_key_renewal_scope
 from services.tariffs import calculate_config_price
 from services.tariffs.cooldown import get_tariff_cooldown_remaining
+from services.tariffs.pricing import ConfigOptionRejected, ensure_allowed_config
 from services.tariffs.renewal_groups import DEFAULT_RENEWAL_FORBIDDEN_GROUPS
 from services.tariffs.renewal_window import is_renewal_available
 from services.tariffs.tariff_display import GB, get_effective_limits_for_key, resolve_key_traffic_limit_gb
@@ -55,11 +56,8 @@ def checkout_flow(intent: dict) -> str:
     """Определяет вид исполненной операции по сохранённому состоянию."""
     state = intent.get("state")
     if state == "waiting_for_payment":
-        return (
-            "trial_purchase"
-            if (intent.get("data") or {}).get("payment_flow") == "trial_purchase"
-            else "tariff_purchase"
-        )
+        flow = str((intent.get("data") or {}).get("payment_flow") or "").strip().lower()
+        return flow if flow in {"trial_purchase", "gift_create"} else "tariff_purchase"
     return {
         "waiting_for_renewal_payment": "key_renewal",
         "waiting_for_addons_payment": "key_addons",
@@ -180,14 +178,12 @@ def _optional_int(value):
         raise ValidationError("Некорректное целое значение в условиях оплаты") from exc
 
 
-def _validate_choices(tariff: dict, devices: int | None, traffic: int | None, *, addons: bool = False):
+def _validate_choices(tariff: dict, devices: int | None, traffic: int | None):
     cfg = normalize_tariff_config(tariff)
     for value, field in ((devices, "device_options"), (traffic, "traffic_options_gb")):
         if value is None:
             continue
         options = cfg.get(field) or []
-        if addons:
-            options = cfg.get(f"addon_{field}") or options
         if value < 0 or (options and value not in [int(option) for option in options]):
             raise ValidationError("Выбранная конфигурация тарифа недоступна")
         if not options:
@@ -294,10 +290,8 @@ async def freeze_checkout_intent(
         raise ValidationError("Тариф не найден")
     devices = _optional_int(data.get("selected_device_limit"))
     traffic = _optional_int(data.get("selected_traffic_limit_gb"))
-    if not trusted_legacy:
-        if flow == "key_addons" and not tariff.get("configurable"):
-            raise ValidationError("Тариф не поддерживает изменение конфигурации")
-        _validate_choices(tariff, devices, traffic, addons=flow == "key_addons")
+    if not trusted_legacy and flow != "key_addons":
+        _validate_choices(tariff, devices, traffic)
     now_ms = int(datetime.now(UTC).timestamp() * 1000)
 
     key = None
@@ -350,7 +344,7 @@ async def freeze_checkout_intent(
         key = await get_key_for_checkout(session, user_id, client_id=data.get("client_id"), email=data.get("email"))
         if not key or key.is_frozen or int(key.tariff_id or 0) != int(tariff_id):
             raise ValidationError("Подписка не найдена")
-        await _freeze_addons(session, data, key, tariff, devices, traffic, now_ms)
+        await _freeze_addons(session, data, key, tariff, devices, traffic, now_ms, trusted_legacy=trusted_legacy)
     else:
         await validate_trial_checkout(session, user_id, tariff, flow, enforce_availability=enforce_trial_availability)
         if not trusted_legacy and not await is_tariff_visible_for(session, user_id, tariff):
@@ -472,20 +466,41 @@ async def normalize_legacy_checkout_intent(
     )
 
 
-async def _freeze_addons(session, data, key, tariff, devices, traffic, now_ms):
-    cfg = normalize_tariff_config(tariff)
-    pack_mode = str(TARIFFS_CONFIG.get("KEY_ADDONS_PACK_MODE") or "")
-    has_device = bool(cfg.get("device_options")) and (not pack_mode or pack_mode in {"devices", "all"})
-    has_traffic = bool(cfg.get("traffic_options_gb")) and (not pack_mode or pack_mode in {"traffic", "all"})
+async def _freeze_addons(session, data, key, tariff, devices, traffic, now_ms, *, trusted_legacy=False):
+    pack_flags = get_pack_flags()
+    pack_devices, pack_traffic, pack_mode = pack_flags
     cur_devices = key.current_device_limit if key.current_device_limit is not None else key.selected_device_limit
     cur_traffic = resolve_key_traffic_limit_gb(checkout_key_snapshot(key), tariff)
+    if trusted_legacy:
+        cfg = normalize_tariff_config(tariff)
+        has_device = bool(cfg.get("device_options")) and (not pack_mode or pack_devices)
+        has_traffic = bool(cfg.get("traffic_options_gb")) and (not pack_mode or pack_traffic)
+    else:
+        if not tariff.get("configurable"):
+            raise ValidationError("Тариф не поддерживает изменение конфигурации")
+        active_devices = cur_devices if cur_devices is not None else tariff.get("device_limit")
+        cfg = addon_tariff_config(
+            tariff,
+            pack_mode=bool(pack_mode),
+            current_devices=active_devices,
+            current_traffic=cur_traffic,
+            pack_flags=pack_flags,
+        )
+        try:
+            ensure_allowed_config(
+                cfg,
+                devices if pack_mode or devices != active_devices else None,
+                traffic if pack_mode or traffic != cur_traffic else None,
+                exact_options=True,
+            )
+        except ConfigOptionRejected as exc:
+            raise ValidationError(str(exc)) from exc
+        keep_existing_devices = not pack_mode and devices is not None and devices == cur_devices
+        has_device = bool(cfg["device_options"]) or (keep_existing_devices and devices != tariff.get("device_limit"))
+        has_traffic = bool(cfg["traffic_options_gb"])
     base = int(calculate_config_price(tariff, cur_devices, cur_traffic))
     if pack_mode:
-        extra = int(
-            calc_pack_full_price_rub(
-                tariff, has_device and devices is not None, has_traffic and traffic is not None, devices, traffic
-            )
-        )
+        extra = calc_pack_full_price_rub(tariff, has_device, has_traffic, devices, traffic)
         total = base + extra
         if MODES_CONFIG.get("KEY_ADDONS_RECALC_PRICE", TARIFFS_CONFIG.get("KEY_ADDONS_RECALC_PRICE", False)):
             duration_ms = max(1, int(tariff.get("duration_days") or 30) * 86400000)

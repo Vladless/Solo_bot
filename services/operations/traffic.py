@@ -7,8 +7,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from database import get_key_details, get_servers
 from database.access.resolution import UserId, resolve_user_optional
 from database.keys import (
-    get_key_client_id_by_email_and_server,
-    get_user_keys_with_servers_by_email,
+    get_key_by_user_and_email,
     lock_owned_key_for_operation,
     resolve_key_operation_owner,
 )
@@ -17,9 +16,12 @@ from logger import logger
 from panels._3xui import get_client_traffic, get_xui_instance, reset_client_traffic
 from panels.remnawave_runtime import (
     get_remnawave_profile,
-    invalidate_remnawave_profile,
+    invalidate_remnawave_profile_cache,
     with_remnawave_api,
 )
+from services.errors import ValidationError
+from services.renewal_access import key_panel_placement, remnawave_api_urls, resolve_key_server_scope
+from services.subscription_links import key_panel_subscription_url
 from settings.config import SUPERNODE
 from utils.traffic_resources import traffic_resource_id
 
@@ -29,70 +31,40 @@ TRAFFIC_RESET_FAILED = "Не удалось сбросить трафик: па�
 
 async def get_user_traffic(session: AsyncSession, tg_id: int, email: str) -> dict[str, Any]:
     """Получает трафик клиента на серверах его ключей."""
-    u = await resolve_user_optional(session, tg_id)
-    if u is None:
+    user = await resolve_user_optional(session, tg_id)
+    key = await get_key_by_user_and_email(session, user.id, email) if user is not None else None
+    if key is None:
         return {"status": "error", "message": "У пользователя нет активных ключей."}
-    rows = await get_user_keys_with_servers_by_email(session, u.id, email)
-    if not rows:
+    try:
+        scope = await resolve_key_server_scope(session, key)
+    except ValidationError:
+        return {"status": "error", "message": "У пользователя нет активных ключей."}
+    servers = [server for server in scope.servers if server.get("enabled")]
+    if not servers:
         return {"status": "error", "message": "У пользователя нет активных ключей."}
 
-    seen_pairs = set()
-    unique_rows = []
-    servers_map = {}
-    for client_id, server_id, server_info in rows:
-        if (client_id, server_id) not in seen_pairs:
-            seen_pairs.add((client_id, server_id))
-            unique_rows.append((client_id, server_id))
-        if server_info["server_name"] not in servers_map:
-            servers_map[server_info["server_name"]] = server_info
+    async def fetch_traffic(server: dict) -> tuple[str, Any, str | None]:
+        server_name = server["server_name"]
+        try:
+            api_url = server["api_url"]
+            xui = await get_xui_instance(api_url)
+            unique_email = f"{email}_{server_name.lower()}" if SUPERNODE else email
+            info = await get_client_traffic(xui, key.client_id, unique_email)
+            if info["status"] != "success":
+                return server_name, "Ошибка получения трафика", None
+            used_gb = int(info.get("used_bytes") or 0) / 1073741824
+            resource_id = traffic_resource_id(
+                "3x-ui",
+                api_url,
+                None if info.get("scope") == "client" else server.get("inbound_id"),
+                unique_email,
+            )
+            return server_name, round(used_gb, 2), resource_id
+        except Exception as error:
+            return server_name, f"Ошибка: {error}", None
 
     user_traffic_data = {}
-    tasks = []
-
-    remnawave_client_id = None
-    remnawave_checked = False
-    remnawave_server_ref = None
-
-    async def fetch_traffic(server_info: dict, client_id: str) -> tuple[str, Any, str | None]:
-        server_name = server_info["server_name"]
-        api_url = server_info["api_url"]
-        panel_type = server_info.get("panel_type", "3x-ui").lower()
-
-        try:
-            if panel_type == "3x-ui":
-                xui = await get_xui_instance(api_url)
-                unique_email = f"{email}_{server_name.lower()}" if SUPERNODE else email
-                traffic_info = await get_client_traffic(xui, client_id, unique_email)
-                if traffic_info["status"] == "success":
-                    used_gb = int(traffic_info.get("used_bytes") or 0) / 1073741824
-                    resource_id = traffic_resource_id(
-                        panel_type,
-                        api_url,
-                        None if traffic_info.get("scope") == "client" else server_info.get("inbound_id"),
-                        unique_email,
-                    )
-                    return server_name, round(used_gb, 2), resource_id
-                else:
-                    return server_name, "Ошибка получения трафика", None
-            else:
-                return server_name, f"Неизвестная панель: {panel_type}", None
-        except Exception as e:
-            return server_name, f"Ошибка: {e}", None
-
-    for client_id, server_id in unique_rows:
-        matched_servers = [
-            s for s in servers_map.values() if s["server_name"] == server_id or s["cluster_name"] == server_id
-        ]
-        for server_info in matched_servers:
-            panel_type = server_info.get("panel_type", "3x-ui").lower()
-
-            if panel_type == "remnawave" and not remnawave_checked:
-                remnawave_client_id = client_id
-                remnawave_server_ref = server_info.get("server_name") or server_info.get("cluster_name")
-                remnawave_checked = True
-            elif panel_type == "3x-ui":
-                tasks.append(fetch_traffic(server_info, client_id))
-
+    tasks = [fetch_traffic(server) for server in servers if str(server.get("panel_type") or "").lower() == "3x-ui"]
     results = await asyncio.gather(*tasks, return_exceptions=True)
     counters = {}
     for entry in results:
@@ -110,24 +82,22 @@ async def get_user_traffic(session: AsyncSession, tg_id: int, email: str) -> dic
         label = ", ".join(names) + " (общий)" if len(names) > 1 else names[0]
         user_traffic_data[label] = used_gb
 
-    if remnawave_client_id and remnawave_server_ref:
-        key = await get_key_details(session, email)
-        subscription_url = None
-        if key and key.get("user_id") == u.id and key.get("client_id") == remnawave_client_id:
-            subscription_url = key.get("remnawave_link")
-        profile = await get_remnawave_profile(
-            session,
-            str(remnawave_server_ref),
-            remnawave_client_id,
-            fallback_any=True,
-            username=email,
-            subscription_url=subscription_url,
+    if remnawave_api_urls(servers):
+        _, _, api_url = await key_panel_placement(session, key, scope=scope, require_enabled=True)
+        used_gb = None
+        if api_url:
+            profile = await get_remnawave_profile(
+                session,
+                key.server_id,
+                key.client_id,
+                api_url=api_url,
+                username=email,
+                subscription_url=key_panel_subscription_url(key, email),
+            )
+            used_gb = profile.get("used_gb") if profile else None
+        user_traffic_data["Remnawave (общий)"] = (
+            round(float(used_gb), 2) if used_gb is not None else "Данные недоступны"
         )
-        if not profile:
-            user_traffic_data["Remnawave (общий)"] = "Данные недоступны"
-        else:
-            used_gb = profile.get("used_gb")
-            user_traffic_data["Remnawave (общий)"] = round(float(used_gb), 2) if used_gb is not None else 0
 
     return {"status": "success", "traffic": user_traffic_data}
 
@@ -137,36 +107,36 @@ async def _reset_xui_traffic(api_url: str, inbound_id: int, email: str, client_i
     return await reset_client_traffic(api, inbound_id, email, client_id)
 
 
-async def reset_traffic_in_cluster(cluster_id: str, email: str, session: AsyncSession) -> dict:
+async def reset_traffic_in_cluster(
+    cluster_id: str, email: str, session: AsyncSession, *, expected_key: tuple[int, str] | None = None
+) -> dict:
     """Сбрасывает трафик и возвращает подтверждённые результаты панелей."""
     from middlewares.session import operation_session
 
     async with operation_session(session) as current:
         if current is not session:
-            return await reset_traffic_in_cluster(cluster_id, email, current)
+            return await reset_traffic_in_cluster(cluster_id, email, current, expected_key=expected_key)
     try:
-        key = await get_key_details(session, email)
-        if not key:
-            raise ValueError("Ключ для сброса трафика не найден")
-        if key.get("is_frozen"):
-            raise ValueError("Сначала разморозьте подписку для сброса трафика")
-        client_id = key["client_id"]
-        user_id = UserId(key["user_id"])
-        if await lock_owned_key_for_operation(session, user_id, client_id, email) is None:
+        if expected_key is None:
+            key = await get_key_details(session, email)
+            if not key:
+                raise ValueError("Ключ для сброса трафика не найден")
+            expected_key = key["user_id"], key["client_id"]
+        owner_id, client_id = expected_key
+        user_id = UserId(owner_id)
+        locked_key = await lock_owned_key_for_operation(session, user_id, client_id, email)
+        if locked_key is None:
             raise ValueError("Владелец ключа изменился перед сбросом трафика")
-        servers = await get_servers(session)
-        cluster = servers.get(cluster_id)
-
-        if not cluster:
-            found_servers = []
-            for _, server_list in servers.items():
-                for server_info in server_list:
-                    if server_info.get("server_name", "").lower() == cluster_id.lower():
-                        found_servers.append(server_info)
-            if found_servers:
-                cluster = found_servers
-            else:
-                raise ValueError(f"Кластер или сервер с ID/именем {cluster_id} не найден.")
+        if locked_key.is_frozen:
+            raise ValueError("Сначала разморозьте подписку для сброса трафика")
+        if locked_key.server_id != cluster_id:
+            raise ValueError("Размещение подписки изменилось перед сбросом трафика")
+        servers = await get_servers(session, include_enabled=True)
+        try:
+            scope = await resolve_key_server_scope(session, locked_key, servers_map=servers, case_insensitive_node=True)
+            cluster = scope.servers
+        except ValidationError as error:
+            raise ValueError(f"Кластер или сервер с ID/именем {cluster_id} не найден.") from error
 
         tasks = []
         resources = []
@@ -175,18 +145,19 @@ async def reset_traffic_in_cluster(cluster_id: str, email: str, session: AsyncSe
         skipped_servers = set()
 
         for server_info in cluster:
+            if not server_info.get("enabled"):
+                continue
             panel_type = server_info.get("panel_type", "3x-ui").lower()
             server_name = server_info.get("server_name", "unknown")
             api_url = server_info.get("api_url")
             inbound_id = server_info.get("inbound_id")
 
             if panel_type == "remnawave":
-                if api_url in remnawave_done:
-                    continue
-                scoped_client_id = await get_key_client_id_by_email_and_server(session, email, cluster_id)
-                if scoped_client_id != client_id:
-                    logger.warning(f"[Remnawave Reset] client_id не найден для {email} на {server_name}")
+                api_url = str(api_url or "").strip().rstrip("/")
+                if not api_url:
                     skipped_servers.add(server_name)
+                    continue
+                if api_url in remnawave_done:
                     continue
 
                 async def _reset(api):
@@ -198,12 +169,13 @@ async def reset_traffic_in_cluster(cluster_id: str, email: str, session: AsyncSe
                         server_name or cluster_id,
                         _reset,
                         fallback_any=False,
+                        api_url=api_url,
                         client_id=client_id,
                         username=email,
-                        subscription_url=key.get("remnawave_link"),
+                        subscription_url=key_panel_subscription_url(locked_key, email),
                     )
                 )
-                resources.append((panel_type, traffic_resource_id(panel_type, api_url or ""), server_name))
+                resources.append((api_url, traffic_resource_id(panel_type, api_url), server_name))
                 remnawave_done.add(api_url)
                 continue
 
@@ -216,29 +188,23 @@ async def reset_traffic_in_cluster(cluster_id: str, email: str, session: AsyncSe
                 unique_email = f"{email}_{server_name.lower()}" if SUPERNODE else email
                 tasks.append(_reset_xui_traffic(api_url, int(inbound_id), unique_email, client_id))
                 resource_id = traffic_resource_id(panel_type, api_url or "", inbound_id, unique_email)
-                resources.append((panel_type, resource_id, server_name))
+                resources.append((None, resource_id, server_name))
                 global_resources[resource_id] = traffic_resource_id(panel_type, api_url or "", None, unique_email)
             else:
                 logger.warning(f"[Reset Traffic] Неизвестный тип панели '{panel_type}' на {server_name}")
                 skipped_servers.add(server_name)
 
         results = await asyncio.gather(*tasks, return_exceptions=True)
-        for (panel, _resource_id, server_name), result in zip(resources, results, strict=True):
-            if panel == "remnawave" and result is True:
+        reset_resources = set()
+        for (remnawave_url, resource_id, _server_name), result in zip(resources, results, strict=True):
+            if result is not True:
+                continue
+            reset_resources.add(resource_id)
+            if remnawave_url:
                 try:
-                    await invalidate_remnawave_profile(
-                        session,
-                        str(server_name or cluster_id),
-                        str(client_id),
-                        fallback_any=True,
-                    )
+                    await invalidate_remnawave_profile_cache(api_url=remnawave_url, client_id=str(client_id))
                 except Exception as e:
                     logger.warning(f"[Remnawave Reset] Не удалось сбросить кэш профиля {client_id}: {e}")
-        reset_resources = {
-            resource_id
-            for (panel, resource_id, _server_name), result in zip(resources, results, strict=True)
-            if result is True
-        }
         reset_resources.update(
             global_resources[resource_id] for resource_id in tuple(reset_resources) if resource_id in global_resources
         )
@@ -248,9 +214,9 @@ async def reset_traffic_in_cluster(cluster_id: str, email: str, session: AsyncSe
         if owner is None:
             raise ValueError(TRAFFIC_RESET_FAILED)
         await reset_traffic_notification_state(session, owner, client_id, reset_resources)
-        succeeded = sorted({name for _panel, resource, name in resources if resource in reset_resources})
+        succeeded = sorted({name for _api_url, resource, name in resources if resource in reset_resources})
         failed = sorted(
-            skipped_servers | {name for _panel, resource, name in resources if resource not in reset_resources}
+            skipped_servers | {name for _api_url, resource, name in resources if resource not in reset_resources}
         )
         if failed:
             logger.warning("[Reset Traffic] Частичный сброс {}: успешно={}, отказ={}", email, succeeded, failed)

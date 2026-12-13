@@ -12,18 +12,16 @@ from services.renewal_access import (
     resolve_key_renewal_scope,
     resolve_key_renewal_tariff,
     resolve_key_server_scope,
+    trial_renewal_tariff_ids,
 )
 from services.tariffs import ConfigOptionRejected, ensure_allowed_config
 from services.tariffs.renewal_groups import DEFAULT_RENEWAL_FORBIDDEN_GROUPS, resolve_renewal_tariff_group
+from services.tariffs.renewal_window import is_renewal_available, renewal_available_from_ms
+from services.tariffs.visibility import is_tariff_visible_for
 from settings.texts import RENEWAL_AVAILABLE_FROM, RENEWAL_FROZEN_UNAVAILABLE, RENEWAL_TARIFF_UNAVAILABLE
 
 from .._common import *
-from .._common import (
-    _is_renew_available,
-    _key_actions_config,
-    _renew_available_from_ms,
-    user_router,
-)
+from .._common import _key_actions_config, user_router
 
 
 @user_router.post("/{client_id}/renew", response_model=AccountKeyRenewResponse)
@@ -38,11 +36,7 @@ async def user_key_renew(
 ):
     from api.ratelimit import enforce_rate_limit
     from services.errors import ServiceError
-    from services.keys import (
-        calculate_renewal_pricing,
-        execute_renewal,
-        normalize_expiry_ms as _svc_normalize_expiry,
-    )
+    from services.keys import calculate_renewal_pricing, execute_renewal
 
     if not preview:
         await enforce_rate_limit(request, session, bucket="key_renew", max_per_window=10, window_sec=60)
@@ -59,7 +53,7 @@ async def user_key_renew(
     if bool(getattr(db_key, "is_frozen", False)):
         raise HTTPException(status_code=400, detail=RENEWAL_FROZEN_UNAVAILABLE)
     tariff_id = getattr(db_key, "tariff_id", None)
-    key_expiry_ms = _svc_normalize_expiry(getattr(db_key, "expiry_time", None))
+    key_expiry_ms = normalize_expiry_ms(db_key.expiry_time)
     key_email = str(getattr(db_key, "email", "") or "")
     key_server_id = str(getattr(db_key, "server_id", "") or "").strip()
     quoted_key_snapshot = renewal_key_snapshot(db_key)
@@ -67,6 +61,7 @@ async def user_key_renew(
     key_tariff = await resolve_key_renewal_tariff(session, db_key)
     key_tariff_group = (key_tariff.get("group_code") or "").strip() if key_tariff else ""
     server_tariff_group = ""
+    available_tariff_ids = None
     if not key_tariff_group or key_tariff_group in DEFAULT_RENEWAL_FORBIDDEN_GROUPS:
         try:
             scope = await resolve_key_server_scope(session, db_key)
@@ -76,6 +71,8 @@ async def user_key_renew(
         groups.difference_update(DEFAULT_RENEWAL_FORBIDDEN_GROUPS | {""})
         if len(groups) == 1:
             server_tariff_group = groups.pop()
+        if key_tariff_group == "trial" and (preview or not body.tariff_id):
+            available_tariff_ids = await trial_renewal_tariff_ids(session, scope, billing_user_id)
     subscription_group = resolve_renewal_tariff_group(
         key_tariff_group,
         server_tariff_group,
@@ -83,18 +80,25 @@ async def user_key_renew(
     )
 
     if body.tariff_id:
-        chosen_tariff = await get_tariff_by_id(session, int(body.tariff_id))
-        if not chosen_tariff or not chosen_tariff.get("is_active", True):
+        effective_tariff_id = int(body.tariff_id)
+        renew_tariff = await get_tariff_by_id(session, effective_tariff_id)
+        if not renew_tariff or not renew_tariff.get("is_active", True):
             raise HTTPException(status_code=404, detail="Тариф не найден")
-        chosen_group_code = (chosen_tariff.get("group_code") or "").strip()
+        chosen_group_code = (renew_tariff.get("group_code") or "").strip()
         if (
             not chosen_group_code
             or chosen_group_code in DEFAULT_RENEWAL_FORBIDDEN_GROUPS
-            or not subscription_group
-            or chosen_group_code != subscription_group
+            or (key_tariff_group != "trial" and chosen_group_code != subscription_group)
         ):
             raise HTTPException(status_code=400, detail=RENEWAL_TARIFF_UNAVAILABLE)
-        effective_tariff_id = int(body.tariff_id)
+        if key_tariff_group == "trial":
+            allowed = (
+                effective_tariff_id in available_tariff_ids
+                if available_tariff_ids is not None
+                else await is_tariff_visible_for(session, billing_user_id, renew_tariff)
+            )
+            if not allowed:
+                raise HTTPException(status_code=400, detail=RENEWAL_TARIFF_UNAVAILABLE)
     else:
         if not tariff_id or not key_tariff_group or key_tariff_group in DEFAULT_RENEWAL_FORBIDDEN_GROUPS:
             return AccountKeyRenewResponse(
@@ -104,11 +108,12 @@ async def user_key_renew(
                 tariff_id=0,
                 requires_tariff_selection=True,
                 available_tariff_group=subscription_group or None,
+                available_tariff_ids=available_tariff_ids,
                 payment_required=False,
             )
         effective_tariff_id = int(tariff_id)
+        renew_tariff = await get_tariff_by_id(session, effective_tariff_id)
 
-    renew_tariff = await get_tariff_by_id(session, effective_tariff_id)
     try:
         await resolve_key_renewal_scope(session, db_key, renew_tariff)
     except ValidationError as e:
@@ -144,7 +149,7 @@ async def user_key_renew(
             current_selected_traffic=getattr(db_key, "selected_traffic_limit", None),
             current_device_limit=getattr(db_key, "current_device_limit", None),
             current_traffic_limit=getattr(db_key, "current_traffic_limit", None),
-            current_expiry_ms=normalize_expiry_ms(getattr(db_key, "expiry_time", None)),
+            current_expiry_ms=key_expiry_ms,
             now_ms=int(datetime.now(UTC).timestamp() * 1000),
             new_tariff_id=effective_tariff_id,
             new_selected_device=body.selected_device_limit,
@@ -153,9 +158,9 @@ async def user_key_renew(
         )
     except ServiceError as e:
         raise HTTPException(status_code=400, detail=e.message) from None
-    if not quote.is_switch and not _is_renew_available(int(key_expiry_ms)):
+    if not quote.is_switch and not is_renewal_available(key_expiry_ms):
         available_msk = datetime.fromtimestamp(
-            _renew_available_from_ms(int(key_expiry_ms)) / 1000, tz=timezone(timedelta(hours=3))
+            renewal_available_from_ms(key_expiry_ms) / 1000, tz=timezone(timedelta(hours=3))
         )
         raise HTTPException(
             status_code=403,
@@ -185,6 +190,7 @@ async def user_key_renew(
             cashback=CheckoutCashbackPreview.for_checkout(quote.cashback_operation, net_cost, required_amount),
             client_id=str(client_id),
             tariff_id=effective_tariff_id,
+            available_tariff_ids=available_tariff_ids,
             charged_rub=0,
             balance_rub=pricing.balance,
             base_price_rub=pricing.base_price_rub,
@@ -224,6 +230,21 @@ async def user_key_renew(
         base_url = resolve_public_base_url(request)
         success_url = validate_redirect_url(str(body.success_url or ""), f"{base_url}/payment-success")
         failure_url = validate_redirect_url(str(body.failure_url or ""), f"{base_url}/payment-failure")
+        renewal_data = {
+            "tariff_id": effective_tariff_id,
+            "client_id": str(client_id),
+            "email": key_email,
+            "cost": net_cost,
+            "selected_duration_days": quote.duration_days,
+            "selected_device_limit": quote.selected_device_limit,
+            "selected_traffic_limit": quote.selected_traffic_limit,
+            "selected_price_rub": quote.new_full_price_rub,
+            "total_gb": quote.total_gb,
+            "base_price_rub": pricing.base_price_rub,
+            "discount_rub": pricing.discount_rub,
+            "applied_coupon_code": quote.applied_coupon_code,
+            "coupon_id": quote.coupon_id,
+        }
         payment_request = PaymentLinkRequest(
             legacy_user_ref=billing_user_id,
             amount=required_amount,
@@ -240,19 +261,7 @@ async def user_key_renew(
                 "autopay_accepted_amount": body.autopay_accepted_amount,
                 "autopay_accepted_gross_amount": body.autopay_accepted_gross_amount,
                 "autopay_accepted_period_days": body.autopay_accepted_period_days,
-                "tariff_id": effective_tariff_id,
-                "client_id": str(client_id),
-                "email": key_email,
-                "cost": net_cost,
-                "selected_duration_days": quote.duration_days,
-                "selected_device_limit": quote.selected_device_limit,
-                "selected_traffic_limit": quote.selected_traffic_limit,
-                "selected_price_rub": quote.new_full_price_rub,
-                "total_gb": quote.total_gb,
-                "base_price_rub": pricing.base_price_rub,
-                "discount_rub": pricing.discount_rub,
-                "applied_coupon_code": quote.applied_coupon_code,
-                "coupon_id": quote.coupon_id,
+                **renewal_data,
             },
         )
         await store_provider_checkout(
@@ -260,21 +269,9 @@ async def user_key_renew(
             billing_user_id,
             "waiting_for_renewal_payment",
             {
-                "tariff_id": effective_tariff_id,
-                "client_id": str(client_id),
-                "email": key_email,
-                "cost": net_cost,
+                **renewal_data,
                 "required_amount": required_amount,
                 "new_expiry_time": int(quote.new_expiry_ms),
-                "selected_duration_days": quote.duration_days,
-                "selected_device_limit": quote.selected_device_limit,
-                "selected_traffic_limit": quote.selected_traffic_limit,
-                "selected_price_rub": quote.new_full_price_rub,
-                "total_gb": quote.total_gb,
-                "base_price_rub": pricing.base_price_rub,
-                "discount_rub": pricing.discount_rub,
-                "applied_coupon_code": quote.applied_coupon_code,
-                "coupon_id": quote.coupon_id,
             },
             provider_id=provider_id,
         )

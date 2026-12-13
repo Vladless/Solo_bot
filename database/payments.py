@@ -196,6 +196,8 @@ async def capture_payment_checkout(session: AsyncSession | None, owner: int, met
 async def payment_checkout_matches(session: AsyncSession, owner: int, metadata: dict | None) -> bool:
     """Разрешает завершение только той корзины, для которой создан счёт."""
     metadata = metadata or {}
+    if metadata.get("payment_flow") == "balance_topup":
+        return False
     if PAYMENT_CHECKOUT_SNAPSHOT not in metadata:
         return True
     expected = metadata[PAYMENT_CHECKOUT_SNAPSHOT]
@@ -212,6 +214,51 @@ async def payment_checkout_matches(session: AsyncSession, owner: int, metadata: 
     )
     current = {"state": row.state, "data": row.data} if row is not None else None
     return expected == _checkout_snapshot(current)
+
+
+def saved_renewal_checkout(metadata: dict | None, amount: float) -> dict | None:
+    """Возвращает условия продления, подтверждённые данными оплаченного счёта."""
+    metadata = metadata or {}
+    snapshot = metadata.get(PAYMENT_CHECKOUT_SNAPSHOT)
+    operation = metadata.get(PAYMENT_CHECKOUT_OPERATION)
+    if metadata.get("payment_flow") == "balance_topup" or not isinstance(snapshot, dict):
+        return None
+    if snapshot.get("state") != "waiting_for_renewal_payment" or not isinstance(operation, dict):
+        return None
+    data = snapshot.get("data")
+    key = operation.get("key_snapshot")
+    if not isinstance(data, dict) or not isinstance(key, dict):
+        return None
+    if not all(data.get(field) and data[field] == key.get(field) for field in ("client_id", "email")):
+        return None
+    try:
+        required = Decimal(str(data.get("required_amount")))
+        cost = Decimal(str(data.get("cost")))
+        if not (required.is_finite() and required > 0 and required == Decimal(str(amount))):
+            return None
+        if not (cost.is_finite() and cost > 0 and data.get("tariff_id")):
+            return None
+    except InvalidOperation:
+        return None
+    return snapshot
+
+
+async def paid_checkout_options(
+    session: AsyncSession,
+    owner: int,
+    amount: float,
+    metadata: dict | None,
+    *,
+    enabled: bool = True,
+    allow_saved_renewal: bool = True,
+) -> dict:
+    """Выбирает текущую корзину или условия продления из оплаченного счёта."""
+    metadata = metadata or {}
+    use_current = enabled and await payment_checkout_matches(session, owner, metadata)
+    options = {"use_temporary_checkout": use_current, "checkout_operation": metadata.get(PAYMENT_CHECKOUT_OPERATION)}
+    if enabled and allow_saved_renewal and not use_current:
+        options["checkout_snapshot"] = saved_renewal_checkout(metadata, amount)
+    return options
 
 
 def _payment_cache_key(pid: str) -> str:

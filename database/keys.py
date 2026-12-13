@@ -279,7 +279,9 @@ async def get_key_by_email(session: AsyncSession, email: str, legacy_user_ref: i
 async def get_key_by_client_id(session: AsyncSession, client_id: str, legacy_user_ref: int | None = None) -> Key | None:
     stmt = select(Key).where(Key.client_id == client_id)
     if legacy_user_ref is not None:
-        uid = await resolve_uid_cached(session, legacy_user_ref)
+        uid = legacy_user_ref
+        if not isinstance(uid, UserId):
+            uid = await resolve_uid_cached(session, uid)
         if uid is None:
             return None
         stmt = stmt.where(Key.user_id == uid)
@@ -461,13 +463,14 @@ async def get_user_keys_with_servers_by_email(
     session: AsyncSession, user_id: int, email: str
 ) -> list[tuple[str, str, dict]]:
     """Возвращает ключи клиента с данными серверов."""
-    from sqlalchemy import or_
+    from sqlalchemy import and_, or_
 
     from database.models import Server
 
+    cluster_exists = select(Server.id).where(Server.cluster_name == Key.server_id).correlate(Key).exists()
     join_cond = or_(
-        Key.server_id == Server.server_name,
         Key.server_id == Server.cluster_name,
+        and_(Key.server_id == Server.server_name, ~cluster_exists),
     )
     result = await session.execute(
         select(Key.client_id, Key.server_id, Server)
@@ -729,7 +732,7 @@ async def update_key_post_creation_snapshot(
 
 
 async def get_subscription_link(session: AsyncSession, email: str) -> str | None:
-    result = await session.execute(select(func.coalesce(Key.key, Key.remnawave_link)).where(Key.email == email))
+    result = await session.execute(select(Key.subscription_link).where(Key.email == email))
     return result.scalar_one_or_none()
 
 
@@ -749,6 +752,8 @@ async def update_key_link(session: AsyncSession, email: str, link: str) -> bool:
 
 
 async def update_key_subscription_links(session: AsyncSession, email: str, link: str) -> bool:
+    from database.cache_purge import defer_purge
+
     stmt = (
         update(Key)
         .where(Key.email == email)
@@ -756,13 +761,17 @@ async def update_key_subscription_links(session: AsyncSession, email: str, link:
             key=link,
             remnawave_link=link,
         )
-        .returning(Key.client_id)
+        .returning(Key.user_id)
     )
     res = await session.execute(stmt)
-    ok = res.scalar_one_or_none() is not None
-    if ok:
-        await invalidate_key_details(email)
-    return ok
+    owner_id = res.scalar_one_or_none()
+    if owner_id is None:
+        return False
+    list_key = user_ref_cache_key("keys_list", UserId(owner_id))
+    if not defer_purge(session, list_key, cache_key("key_details", email)):
+        await cache_delete(list_key)
+    await invalidate_key_details(email)
+    return True
 
 
 async def update_key_email_and_link(
@@ -811,8 +820,9 @@ async def save_key_config_with_mode(
         values["selected_device_limit"] = device_val
         values["selected_traffic_limit"] = traffic_val
         values["selected_price_rub"] = int(total_price)
-        values["current_device_limit"] = device_val
-        values["current_traffic_limit"] = traffic_val
+        if config_mode != "downgrade":
+            values["current_device_limit"] = device_val
+            values["current_traffic_limit"] = traffic_val
 
     if not values:
         return

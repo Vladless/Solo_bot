@@ -1,15 +1,15 @@
 import hashlib
 
 from typing import Any
+from urllib.parse import quote
 
-from aiogram.types import InlineKeyboardButton
+from aiogram.types import CallbackQuery, InlineKeyboardButton
 from aiogram.utils.keyboard import InlineKeyboardBuilder
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from database import get_key_by_client_id, get_key_by_email, get_keys
-from database.access.resolution import TelegramId, UserId, resolve_uid_cached
-from database.models import Key
+from database.access.resolution import UserId
+from database.models import Key, User
 from handlers.utils import render_text
 from services.payments.currency_rates import format_for_user
 from settings.texts import (
@@ -35,39 +35,39 @@ def build_key_callback(prefix: str, client_id: str | None, email: str | None = N
 
 
 async def resolve_key(session: AsyncSession, tg_id: int, key_ref: str | int | None) -> Key | None:
+    """Находит актуальную подписку владельца по кнопке, email или ID клиента."""
     if key_ref is None:
         return None
-
-    if not isinstance(tg_id, UserId | TelegramId):
-        tg_id = TelegramId(tg_id)
-
-    key_ref_str = str(key_ref)
-
-    for candidate in await get_keys(session, tg_id):
-        if build_key_ref(candidate.client_id, candidate.email) == key_ref_str:
-            return await get_key_by_client_id(session, candidate.client_id, tg_id)
-
-    key_obj = await get_key_by_email(session, key_ref_str, tg_id)
-    if key_obj:
-        return key_obj
-
-    key_obj = await get_key_by_client_id(session, key_ref_str, tg_id)
-    if key_obj:
-        return key_obj
-
-    return await _resolve_key_from_db(session, tg_id, key_ref_str)
+    owner_id = tg_id
+    if not isinstance(tg_id, UserId):
+        owner_id = select(User.id).where(User.tg_id == int(tg_id)).scalar_subquery()
+    owned = select(Key).where(Key.user_id == owner_id).execution_options(populate_existing=True)
+    ref = str(key_ref)
+    if len(ref) == 12 and all(char in "0123456789abcdef" for char in ref):
+        candidates = await session.execute(owned.with_only_columns(Key.client_id, Key.email))
+        for client_id, email in candidates:
+            if build_key_ref(client_id, email) == ref:
+                return await session.scalar(owned.where(Key.client_id == client_id))
+    return await session.scalar(
+        owned.where(or_(Key.email == ref, Key.client_id == ref))
+        .order_by((Key.email == ref).desc().nulls_last())
+        .limit(1)
+    )
 
 
-async def _resolve_key_from_db(session: AsyncSession, tg_id: int, key_ref: str) -> Key | None:
-    """Ищет ключ в актуальных данных базы."""
-    uid = await resolve_uid_cached(session, tg_id)
-    if uid is None:
-        return None
-    rows = (await session.execute(select(Key).where(Key.user_id == uid))).scalars().all()
-    for candidate in rows:
-        if build_key_ref(candidate.client_id, candidate.email) == key_ref:
-            return candidate
-    return None
+async def resolve_callback_key(callback: CallbackQuery, session: AsyncSession) -> Key | None:
+    """Открывает подписку отправителя кнопки или сообщает об отказе."""
+    key = await resolve_key(session, callback.from_user.id, callback.data.split("|", 1)[1])
+    if key is None:
+        await callback.answer("Доступ запрещён.", show_alert=True)
+    return key
+
+
+def build_device_import_url(link: str, prefix: str, redirect_base: str) -> str:
+    """Собирает ссылку импорта для выбранного приложения."""
+    if "happ://crypt" in link:
+        return f"{redirect_base}/?url={quote(link, safe='')}"
+    return f"{prefix}{link}"
 
 
 def _escape_html(value: str) -> str:

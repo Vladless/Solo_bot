@@ -4,10 +4,11 @@ from typing import Any
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from database import get_servers
+from database import get_key_details, get_servers
 from logger import logger
 from panels._3xui import get_xui_instance, toggle_client
 from panels.remnawave_runtime import remnawave_api
+from services.subscription_links import key_panel_subscription_url
 from settings.config import REMNAWAVE_LOGIN, REMNAWAVE_PASSWORD, REMNAWAVE_TOKEN_LOGIN_ENABLED, SUPERNODE
 
 
@@ -33,6 +34,13 @@ async def toggle_client_on_cluster(
             ]
         if not cluster:
             raise ValueError(f"Кластер или сервер с ID/именем '{cluster_id}' не найден.")
+        subscription_url = None
+        if any(str(server.get("panel_type", "")).lower() == "remnawave" for server in cluster):
+            key = await get_key_details(session, email)
+            if key:
+                if key.get("client_id") != client_id:
+                    raise ValueError("Идентификатор сохранённой подписки изменился")
+                subscription_url = key_panel_subscription_url(key, email)
 
         async def toggle_one(server):
             name = server.get("server_name", "unknown")
@@ -50,6 +58,8 @@ async def toggle_client_on_cluster(
                     confirmed = await toggle_client(xui, inbound_id, unique_email, client_id, enable)
                 elif panel_type == "remnawave":
                     async with remnawave_api(api_url) as api:
+                        if subscription_url:
+                            api.bind_subscription(client_id, email, subscription_url)
                         if not REMNAWAVE_TOKEN_LOGIN_ENABLED and not await api.login(
                             REMNAWAVE_LOGIN, REMNAWAVE_PASSWORD
                         ):
@@ -65,7 +75,10 @@ async def toggle_client_on_cluster(
                             isinstance(user_uuid, str)
                             and bool(user_uuid.strip())
                             and isinstance(client_id, str)
-                            and user_uuid.strip().lower() == client_id.strip().lower()
+                            and (
+                                user_uuid.strip().lower() == client_id.strip().lower()
+                                or (subscription_url and api._matches_subscription_binding(client_id, user))
+                            )
                             and user.get("status") == ("ACTIVE" if enable else "DISABLED")
                         )
                 else:

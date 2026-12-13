@@ -12,7 +12,13 @@ from database.access.resolution import (
     subscription_owner_ref,
     user_id_from_legacy_ref,
 )
-from database.keys import delete_key_by_user_and_email, get_key_by_user_and_email, resolve_current_key_owner
+from database.keys import (
+    delete_key_by_user_and_email,
+    get_key_by_user_and_email,
+    lock_owned_key_for_operation,
+    resolve_current_key_owner,
+    update_key_subscription_links,
+)
 from database.models import Key
 from database.tariffs import get_active_tariff_by_id
 from logger import (
@@ -21,13 +27,54 @@ from logger import (
 )
 from panels.remnawave_runtime import invalidate_remnawave_profile, with_remnawave_api
 from services.clusters import ALLOWED_GROUP_CODES, select_cluster
-from services.subscription_links import preserve_saved_public_link, saved_public_subscription_tail
+from services.renewal_access import key_panel_placement, resolve_key_server_scope
+from services.subscription_links import (
+    key_panel_subscription_url,
+    panel_subscription_short_uuid,
+    preserve_saved_public_link,
+    saved_public_subscription_tail,
+)
 from services.tariffs.tariff_display import GB, get_effective_limits_for_key
 from settings.config import PUBLIC_LINK, SUPERNODE
 
 from .aggregated_links import make_aggregated_link
 from .creation import create_client_on_server
 from .deletion import delete_on_3xui, delete_on_remnawave
+
+
+async def rotate_remnawave_subscription_link(
+    session: AsyncSession, *, user_id: int, client_id: str, email: str, server_id: str
+) -> tuple[str | None, str]:
+    """Меняет ссылку в панели и сохраняет её для следующей смены."""
+    from middlewares.session import operation_session
+
+    async with operation_session(session) as operation:
+        key = await lock_owned_key_for_operation(operation, user_id, client_id, email)
+        if key is None or key.server_id != server_id:
+            raise ValueError("Подписка изменилась. Откройте её заново.")
+
+        scope = await resolve_key_server_scope(operation, key, case_insensitive_node=True)
+        _, _, api_url = await key_panel_placement(operation, key, scope=scope, require_enabled=True)
+        if not api_url:
+            raise ValueError("Не удалось однозначно определить доступную панель Remnawave для подписки.")
+        old_link = key.remnawave_link or key.key
+        user = await with_remnawave_api(
+            operation,
+            server_id,
+            lambda api: api.revoke_user_subscription(client_id, username=email),
+            client_id=client_id,
+            username=email,
+            subscription_url=key_panel_subscription_url(key),
+            api_url=api_url,
+        )
+        if not user:
+            raise ValueError("Не удалось выполнить revoke. Проверьте логи.")
+        new_link = user.get("subscriptionUrl")
+        if not new_link:
+            raise ValueError("Панель не вернула новую ссылку подписки.")
+        if not await update_key_subscription_links(operation, email, new_link):
+            raise ValueError("Не удалось сохранить новую ссылку подписки.")
+    return old_link, new_link
 
 
 async def update_key_on_cluster(
@@ -108,10 +155,7 @@ async def update_key_on_cluster(
             if not group_code:
                 raise ValueError("У Remnawave-сервера отсутствует tariff_group")
 
-            short_uuid = None
-            if remnawave_link and "/" in remnawave_link:
-                short_uuid = remnawave_link.rstrip("/").split("/")[-1]
-                logger.debug(f"{PANEL_REMNA} Извлечен short_uuid: {short_uuid}")
+            short_uuid = panel_subscription_short_uuid(remnawave_link, email)
 
             user_data = {
                 "username": email,

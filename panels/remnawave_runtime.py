@@ -5,12 +5,13 @@ import time
 
 from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager
+from hashlib import sha256
 from typing import TYPE_CHECKING, Any
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.executor import run_io
-from core.redis_cache import cache_delete_pattern, cache_get, cache_key, cache_set
+from core.redis_cache import cache_delete, cache_delete_pattern, cache_get, cache_key, cache_set
 from database import get_servers
 from logger import logger
 from settings.cache_config import (
@@ -25,6 +26,7 @@ from settings.config import REMNAWAVE_LOGIN, REMNAWAVE_PASSWORD, REMNAWAVE_TOKEN
 
 
 if TYPE_CHECKING:
+    from database.models import Key
     from panels.remnawave import RemnawaveAPI
 
 
@@ -178,16 +180,24 @@ def _run_with_api_in_thread(
 
 async def invalidate_remnawave_profile_cache(*, api_url: str | None = None, client_id: str | None = None) -> None:
     """Сбрасывает кэш профилей Remnawave по адресу API, клиенту или обоим параметрам."""
+    if api_url is not None:
+        api_url = api_url.rstrip("/")
     if api_url is None and client_id is None:
         await cache_delete_pattern("remna_profile:*")
         return
     if api_url is not None and client_id is not None:
-        await cache_delete_pattern(f"remna_profile:{api_url}:{client_id}")
+        await cache_delete(cache_key("remna_profile", api_url, client_id))
         return
     if api_url is not None:
         await cache_delete_pattern(f"remna_profile:{api_url}:*")
         return
     await cache_delete_pattern(f"remna_profile:*:{client_id}")
+
+
+async def invalidate_key_devices_cache(key: Key, api_url: str) -> None:
+    """Сбрасывает список устройств и профиль после изменения привязок."""
+    await invalidate_remnawave_profile_cache(api_url=api_url, client_id=key.client_id)
+    await cache_delete(cache_key("key_devices", key.user_id, key.client_id, key.server_id, api_url.rstrip("/")))
 
 
 async def resolve_remnawave_api_url(
@@ -240,18 +250,20 @@ async def get_remnawave_profile(
     client_id: str,
     *,
     fallback_any: bool = False,
+    api_url: str | None = None,
     username: str | None = None,
     subscription_url: str | None = None,
 ) -> dict[str, Any] | None:
-    api_url = await resolve_remnawave_api_url(session, server_ref, fallback_any=fallback_any)
+    if api_url is None:
+        api_url = await resolve_remnawave_api_url(session, server_ref, fallback_any=fallback_any)
     if not api_url:
         return None
 
-    pkey = cache_key("remna_profile", api_url, client_id)
-    cached_profile = await cache_get(pkey)
-    if isinstance(cached_profile, dict) or cached_profile is None:
-        if cached_profile is not None:
-            return cached_profile
+    pkey = cache_key("remna_profile", api_url.rstrip("/"), client_id)
+    binding = [username, sha256(subscription_url.encode()).hexdigest() if subscription_url else None]
+    cached = await cache_get(pkey)
+    if isinstance(cached, dict) and cached.get("binding") == binding and isinstance(cached.get("profile"), dict):
+        return cached["profile"]
 
     if _breaker_open(api_url, "profile"):
         return None
@@ -265,7 +277,7 @@ async def get_remnawave_profile(
 
     ttl = REMNAWAVE_PROFILE_CACHE_TTL_SEC if profile else REMNAWAVE_PROFILE_ERROR_CACHE_TTL_SEC
     if profile is None or profile.get("hwid_count") is not None:
-        await cache_set(pkey, profile, ttl)
+        await cache_set(pkey, {"binding": binding, "profile": profile} if profile is not None else None, ttl)
     return profile
 
 

@@ -1,3 +1,7 @@
+from database.keys import get_key_by_client_id
+from panels.remnawave_runtime import invalidate_key_devices_cache
+from services.renewal_access import key_panel_placement
+from services.subscription_links import key_panel_subscription_url
 from settings.texts import MY_DEVICES_UNAVAILABLE_TEXT
 
 from .._common import (
@@ -5,15 +9,12 @@ from .._common import (
     AsyncSession,
     Depends,
     HTTPException,
-    Key,
     Query,
     Request,
     _key_actions_config,
     get_session,
-    invalidate_remnawave_profile,
     logger,
     resolve_billing_user_id,
-    select,
     user_router,
     verify_identity_token,
     with_remnawave_api,
@@ -32,9 +33,7 @@ async def user_key_reset_hwid(
     if not force_web and not actions.hwid_reset_enabled:
         raise HTTPException(status_code=403, detail="Сброс устройств отключен в настройках")
     billing_user_id = await resolve_billing_user_id(request, identity, session)
-    db_key = (
-        await session.execute(select(Key).where(Key.user_id == billing_user_id, Key.client_id == client_id).limit(1))
-    ).scalar_one_or_none()
+    db_key = await get_key_by_client_id(session, client_id, billing_user_id)
     if db_key is None:
         raise HTTPException(status_code=404, detail="Подписка не найдена")
     server_id = str(getattr(db_key, "server_id", "") or "")
@@ -50,6 +49,10 @@ async def user_key_reset_hwid(
             status_code=429,
             detail=f"Слишком частое удаление устройств. Попробуйте через {format_wait_time(wait_days)}.",
         )
+
+    _, panel_type, api_url = await key_panel_placement(session, db_key)
+    if panel_type != "remnawave" or not api_url:
+        raise HTTPException(status_code=502, detail="Не удалось выполнить сброс устройств")
 
     async def _reset_devices(api):
         devices = await api.get_user_hwid_devices(client_id, username=key_email)
@@ -73,24 +76,18 @@ async def user_key_reset_hwid(
         session,
         server_id,
         _reset_devices,
+        api_url=api_url,
         timeout_sec=12.0,
         client_id=client_id,
         username=key_email,
-        subscription_url=getattr(db_key, "remnawave_link", None) or getattr(db_key, "key", None),
+        subscription_url=key_panel_subscription_url(db_key, key_email),
     )
     if reset_result is None:
         raise HTTPException(status_code=502, detail="Не удалось выполнить сброс устройств")
     total_devices, reset_devices = reset_result
     if reset_devices > 0:
         await register_deletion(client_id)
-    await invalidate_remnawave_profile(
-        session,
-        server_id,
-        str(client_id),
-    )
-    from core.redis_cache import cache_delete, cache_key
-
-    await cache_delete(cache_key("key_devices", client_id))
+    await invalidate_key_devices_cache(db_key, api_url)
     if total_devices > 0 and reset_devices == 0:
         raise HTTPException(status_code=502, detail="Не удалось отвязать устройства. Повторите попытку.")
     complete = reset_devices == total_devices
@@ -117,13 +114,9 @@ async def user_key_devices(
     identity=Depends(verify_identity_token),
 ):
     from core.redis_cache import cache_get, cache_key, cache_set
-    from database import get_keys
 
     billing_user_id = await resolve_billing_user_id(request, identity, session)
-    db_key = next(
-        (k for k in await get_keys(session, billing_user_id) if str(getattr(k, "client_id", "")) == client_id),
-        None,
-    )
+    db_key = await get_key_by_client_id(session, client_id, billing_user_id)
     if db_key is None:
         raise HTTPException(status_code=404, detail="Подписка не найдена")
     server_id = str(getattr(db_key, "server_id", "") or "")
@@ -131,7 +124,10 @@ async def user_key_devices(
     if not server_id:
         return {"devices": [], "total": 0}
 
-    devices_key = cache_key("key_devices", client_id)
+    _, panel_type, api_url = await key_panel_placement(session, db_key)
+    if panel_type != "remnawave" or not api_url:
+        raise HTTPException(status_code=502, detail=MY_DEVICES_UNAVAILABLE_TEXT)
+    devices_key = cache_key("key_devices", billing_user_id, client_id, server_id, api_url)
     cached = await cache_get(devices_key)
     if isinstance(cached, dict):
         return cached
@@ -143,17 +139,14 @@ async def user_key_devices(
         session,
         server_id,
         _list,
+        api_url=api_url,
         timeout_sec=12.0,
         client_id=client_id,
         username=key_email,
-        subscription_url=getattr(db_key, "remnawave_link", None) or getattr(db_key, "key", None),
+        subscription_url=key_panel_subscription_url(db_key, key_email),
     )
     if devices is None:
         raise HTTPException(status_code=502, detail=MY_DEVICES_UNAVAILABLE_TEXT)
-    if not devices:
-        response = {"devices": [], "total": 0}
-        await cache_set(devices_key, response, 60)
-        return response
     normalized = []
     for device in devices:
         if not isinstance(device, dict):
@@ -186,9 +179,7 @@ async def user_key_delete_device(
     if not hwid.strip():
         raise HTTPException(status_code=400, detail="Не указано устройство")
     billing_user_id = await resolve_billing_user_id(request, identity, session)
-    db_key = (
-        await session.execute(select(Key).where(Key.user_id == billing_user_id, Key.client_id == client_id).limit(1))
-    ).scalar_one_or_none()
+    db_key = await get_key_by_client_id(session, client_id, billing_user_id)
     if db_key is None:
         raise HTTPException(status_code=404, detail="Подписка не найдена")
     server_id = str(getattr(db_key, "server_id", "") or "")
@@ -205,6 +196,10 @@ async def user_key_delete_device(
             detail=f"Слишком частое удаление устройств. Попробуйте через {format_wait_time(wait_days)}.",
         )
 
+    _, panel_type, api_url = await key_panel_placement(session, db_key)
+    if panel_type != "remnawave" or not api_url:
+        raise HTTPException(status_code=502, detail="Не удалось отвязать устройство")
+
     async def _delete(api):
         return await api.delete_user_hwid_device(client_id, hwid, username=key_email)
 
@@ -212,20 +207,14 @@ async def user_key_delete_device(
         session,
         server_id,
         _delete,
+        api_url=api_url,
         timeout_sec=12.0,
         client_id=client_id,
         username=key_email,
-        subscription_url=getattr(db_key, "remnawave_link", None) or getattr(db_key, "key", None),
+        subscription_url=key_panel_subscription_url(db_key, key_email),
     )
     if not ok:
         raise HTTPException(status_code=502, detail="Не удалось отвязать устройство")
-    await invalidate_remnawave_profile(
-        session,
-        server_id,
-        str(client_id),
-    )
-    from core.redis_cache import cache_delete, cache_key
-
-    await cache_delete(cache_key("key_devices", client_id))
+    await invalidate_key_devices_cache(db_key, api_url)
     await register_deletion(client_id)
     return {"ok": True}

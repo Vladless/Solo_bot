@@ -23,6 +23,7 @@ from panels._3xui import (
     reset_client_traffic,
 )
 from services.cluster_access import is_server_configured, resolve_tariff_servers
+from services.subscription_links import panel_subscription_short_uuid
 from settings.config import PUBLIC_LINK, REMNAWAVE_LOGIN, REMNAWAVE_PASSWORD, SUPERNODE
 
 from .aggregated_links import make_aggregated_link
@@ -156,9 +157,7 @@ async def create_key_on_cluster(
                     expire_at = datetime.utcfromtimestamp(expiry_timestamp / 1000).isoformat() + "Z"
                     inbound_ids = [s.get("inbound_id") for s in remnawave_servers if s.get("inbound_id")]
                     if inbound_ids:
-                        short_uuid = None
-                        if remnawave_link and "/" in remnawave_link:
-                            short_uuid = remnawave_link.rstrip("/").split("/")[-1]
+                        short_uuid = panel_subscription_short_uuid(remnawave_link, email)
 
                         user_data = {
                             "username": email,

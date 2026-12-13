@@ -3,15 +3,17 @@ from copy import deepcopy
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
-from sqlalchemy import and_, or_, select
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from database.models import SubscriptionEvent
+from database.models import SubscriptionEvent, Tariff
 from database.servers import get_servers
 from database.tariffs import get_tariff_by_id
 from services.cluster_access import _tariff_id, is_server_configured, resolve_tariff_servers
 from services.errors import ValidationError
+from services.subscription_links import valid_subscription_page_url
 from services.tariffs.renewal_groups import DEFAULT_RENEWAL_FORBIDDEN_GROUPS, is_same_renewal_family
+from services.tariffs.visibility import filter_visible_tariffs
 from settings.texts import RENEWAL_TARIFF_UNAVAILABLE
 
 
@@ -105,8 +107,9 @@ async def resolve_key_server_scope(
     key,
     *,
     servers_map: dict[str, list[dict]] | None = None,
+    case_insensitive_node: bool = False,
 ) -> RenewalScope:
-    """Находит исходные серверы подписки по сохранённой ссылке."""
+    """Определяет размещение по server_id подписки с приоритетом имени кластера."""
     raw_ref = key.get("server_id") if isinstance(key, Mapping) else getattr(key, "server_id", None)
     ref = str(raw_ref or "").strip()
     if not ref or isinstance(raw_ref, bool):
@@ -118,13 +121,100 @@ async def resolve_key_server_scope(
     if cluster:
         return RenewalScope(ref, None, cluster, cluster, binding_scope)
 
-    selected = next((server for server in binding_scope if server.get("server_name") == ref), None)
+    if case_insensitive_node:
+        folded = ref.lower()
+        if any(name.lower() == folded for name in servers_map):
+            raise ValidationError(RENEWAL_TARIFF_UNAVAILABLE)
+        matches = [server for server in binding_scope if str(server.get("server_name") or "").lower() == folded]
+        if len(matches) > 1:
+            raise ValidationError(RENEWAL_TARIFF_UNAVAILABLE)
+        selected = next(iter(matches), None)
+    else:
+        selected = next((server for server in binding_scope if server.get("server_name") == ref), None)
     if selected is None and ref.isascii() and ref.isdecimal():
         selected = next((server for server in binding_scope if str(server.get("server_id")) == ref), None)
     if selected is None:
         raise ValidationError(RENEWAL_TARIFF_UNAVAILABLE)
     cluster_name = next(name for name, servers in servers_map.items() if any(server is selected for server in servers))
     return RenewalScope(cluster_name, selected.get("server_name"), [selected], [selected], binding_scope)
+
+
+def _panel_types(servers: list[dict]) -> set[str]:
+    """Возвращает типы всех серверов размещения."""
+    return {str(server.get("panel_type") or "").strip().lower() for server in servers}
+
+
+def remnawave_api_urls(servers: list[dict]) -> set[str]:
+    """Собирает адреса панелей только внутри выбранного размещения."""
+    return {
+        str(server.get("api_url") or "").strip().rstrip("/")
+        for server in servers
+        if str(server.get("panel_type") or "").strip().lower() == "remnawave"
+    }
+
+
+async def key_panel_placement(
+    session: AsyncSession,
+    key,
+    *,
+    servers_map: dict[str, list[dict]] | None = None,
+    tariffs: dict | None = None,
+    resolve_api: bool = True,
+    require_enabled: bool = False,
+    scope: RenewalScope | None = None,
+) -> tuple[str, str, str | None]:
+    """Определяет кластер, тип панели и однозначный адрес API для подписки."""
+    if scope is None:
+        try:
+            scope = await resolve_key_server_scope(session, key, servers_map=servers_map)
+        except ValidationError:
+            return "", "", None
+    types = _panel_types(scope.servers)
+    urls = remnawave_api_urls(scope.servers)
+    stored_link = key.get("remnawave_link") if isinstance(key, Mapping) else getattr(key, "remnawave_link", None)
+    stored = str(stored_link or "").strip()
+    remna_marker = len(types) > 1 and bool(
+        valid_subscription_page_url(stored) or stored.lower().startswith(("vless://", "happ://"))
+    )
+    tariff_id = key.get("tariff_id") if isinstance(key, Mapping) else getattr(key, "tariff_id", None)
+    if tariff_id and ((len(types) > 1 and not remna_marker) or (resolve_api and len(urls) > 1)):
+        if tariffs is None:
+            tariffs = {}
+        if tariff_id not in tariffs:
+            tariffs[tariff_id] = await get_tariff_by_id(session, tariff_id)
+        candidates = [{**server, "enabled": True} for server in scope.servers]
+        allowed = resolve_tariff_servers(candidates, tariffs[tariff_id], binding_scope=scope.binding_scope)
+        if allowed:
+            if not remna_marker:
+                types = _panel_types(allowed)
+            urls = remnawave_api_urls(allowed)
+    if remna_marker and "remnawave" in types:
+        panel_type = "remnawave"
+    else:
+        panel_type = types.pop() if len(types) == 1 else ""
+    api_url = urls.pop() if panel_type == "remnawave" and len(urls) == 1 else None
+    if api_url and require_enabled:
+        enabled = [server for server in scope.servers if server.get("enabled")]
+        if api_url not in remnawave_api_urls(enabled):
+            api_url = None
+    return scope.cluster_name, panel_type, api_url or None
+
+
+async def trial_renewal_tariff_ids(session: AsyncSession, scope: RenewalScope, billing_user_id: int) -> list[int]:
+    """Возвращает доступные для пробного ключа тарифы его серверов."""
+    statement = (
+        select(Tariff.id, Tariff.group_code, Tariff.subgroup_title, Tariff.visibility_rules)
+        .where(Tariff.is_active.is_(True), func.trim(Tariff.group_code).not_in(DEFAULT_RENEWAL_FORBIDDEN_GROUPS | {""}))
+        .order_by(Tariff.id)
+    )
+    candidates = [{**server, "enabled": True} for server in scope.cluster_servers]
+    available = []
+    for tariff in (await session.execute(statement)).mappings():
+        allowed = resolve_tariff_servers(candidates, tariff, binding_scope=scope.binding_scope)
+        if allowed and all(is_server_configured(server) for server in allowed):
+            available.append(dict(tariff))
+    visible = await filter_visible_tariffs(session, billing_user_id, available)
+    return [tariff["id"] for tariff in visible]
 
 
 async def resolve_key_renewal_scope(

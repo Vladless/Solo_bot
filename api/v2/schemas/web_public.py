@@ -77,6 +77,7 @@ class AccountKeyResponse(BaseModel):
     remnawave_link: str | None = None
     panel_type: Literal["remnawave", "3x-ui"] | None = None
     subscription_page_url: str | None = None
+    import_page_pending: bool = False
     is_frozen: bool = False
     actions: AccountKeyActionsAvailability | None = None
 
@@ -131,6 +132,7 @@ class AccountKeyRenewResponse(AccountKeyActionResponse):
     payment_url: str | None = None
     requires_tariff_selection: bool = False
     available_tariff_group: str | None = None
+    available_tariff_ids: list[int] | None = None
     is_switch: bool = False
     credit_to_balance_rub: int = 0
     refund_to_balance_rub: int = 0

@@ -30,7 +30,6 @@ from database import (
     mark_key_as_unfrozen,
     save_admin_key_config,
     update_key_expiry,
-    update_key_subscription_links,
 )
 from database.access.resolution import chat_id_for_user
 from database.models import Key
@@ -40,7 +39,6 @@ from hooks.hook_buttons import insert_hook_buttons
 from hooks.processors import process_admin_key_edit_menu
 from logger import logger
 from middlewares.session import release_session_early
-from panels import remnawave as remnawave_panel
 from services.operations import (
     create_key_on_cluster,
     delete_key_from_cluster,
@@ -52,7 +50,7 @@ from services.operations import (
 )
 from services.users_utils import resolve_admin_key
 from settings.buttons import BACK
-from settings.config import REMNAWAVE_LOGIN, REMNAWAVE_PASSWORD, REMNAWAVE_TOKEN_LOGIN_ENABLED, USE_COUNTRY_SELECTION
+from settings.config import USE_COUNTRY_SELECTION
 
 from ...panel.keyboard import AdminPanelCallback, build_admin_back_btn, build_admin_back_kb
 from ..keyboard import (

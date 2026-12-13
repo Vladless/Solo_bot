@@ -1,5 +1,6 @@
 import time
 
+from contextlib import asynccontextmanager
 from typing import Any
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Path, Query
@@ -24,6 +25,9 @@ from filters.permissions import (
     PERM_KEY_VIEW,
 )
 from logger import logger
+from panels.remnawave_runtime import invalidate_key_devices_cache
+from services.renewal_access import key_panel_placement
+from services.subscription_links import key_panel_subscription_url
 from settings.texts import MY_DEVICES_UNAVAILABLE_TEXT
 
 
@@ -249,7 +253,9 @@ async def sub_reset_traffic(
     from services.operations.traffic import reset_traffic_in_cluster
 
     try:
-        result = await reset_traffic_in_cluster(key.server_id, key.email, session)
+        result = await reset_traffic_in_cluster(
+            key.server_id, key.email, session, expected_key=(key.user_id, key.client_id)
+        )
     except ValueError as exc:
         raise HTTPException(status_code=502, detail=TRAFFIC_RESET_FAILED) from exc
     if isinstance(result, dict) and result.get("failed"):
@@ -481,6 +487,33 @@ async def sub_delete(
     return {"message": "Подписка удалена"}
 
 
+@asynccontextmanager
+async def _hwid_api(session: AsyncSession, key: Key, *, write: bool = False):
+    """Открывает панель устройств для проверенной подписки."""
+    from panels.remnawave_runtime import remnawave_api
+    from settings.config import REMNAWAVE_LOGIN, REMNAWAVE_PASSWORD
+
+    if write:
+        key = await lock_owned_key_for_operation(session, key.user_id, key.client_id, key.email)
+        if key is None:
+            raise HTTPException(status_code=409, detail="Подписка или её владелец изменились")
+    _, _, api_url = await key_panel_placement(session, key, require_enabled=True)
+    if not api_url:
+        if write:
+            raise HTTPException(status_code=400, detail="Не Remnawave-подписка")
+        yield None
+        return
+    async with remnawave_api(api_url) as api:
+        api.bind_subscription(key.client_id, key.email, key_panel_subscription_url(key))
+        if not await api.login(REMNAWAVE_LOGIN, REMNAWAVE_PASSWORD):
+            raise HTTPException(status_code=502, detail="Remnawave недоступен")
+        try:
+            yield api
+        finally:
+            if write:
+                await invalidate_key_devices_cache(key, api_url)
+
+
 @subs_router.get("/{client_id}/hwid")
 async def sub_hwid_devices(
     client_id: str = Path(...),
@@ -489,24 +522,11 @@ async def sub_hwid_devices(
 ):
     """Список HWID-устройств подписки (Remnawave)."""
     await require_admin_action(session, identity, PERM_KEY_DEVICES)
-    from panels.remnawave_runtime import remnawave_api
-
     key = await _resolve(session, client_id)
-    from database.servers import get_servers
-    from settings.config import REMNAWAVE_LOGIN, REMNAWAVE_PASSWORD
-
-    servers_map = await get_servers(session)
-    cluster = servers_map.get(key.server_id) or [
-        s for lst in servers_map.values() for s in lst if s.get("server_name") == key.server_id
-    ]
-    remna_node = next((s for s in (cluster or []) if str(s.get("panel_type", "")).lower() == "remnawave"), None)
-    if not remna_node:
-        return {"devices": [], "supported": False}
     try:
-        async with remnawave_api(remna_node["api_url"]) as api:
-            api.bind_subscription(client_id, key.email, key.remnawave_link or key.key)
-            if not await api.login(REMNAWAVE_LOGIN, REMNAWAVE_PASSWORD):
-                raise HTTPException(status_code=502, detail="Remnawave недоступен")
+        async with _hwid_api(session, key) as api:
+            if api is None:
+                return {"devices": [], "supported": False}
             devices = await api.get_user_hwid_devices(client_id, username=key.email)
             if devices is None:
                 raise HTTPException(status_code=502, detail=MY_DEVICES_UNAVAILABLE_TEXT)
@@ -527,29 +547,11 @@ async def sub_hwid_unbind(
 ):
     """Отвязать одно HWID-устройство."""
     await require_admin_action(session, identity, PERM_KEY_DEVICES)
-    from panels.remnawave_runtime import remnawave_api
-
     key = await _resolve(session, client_id)
     hwid = str(payload.get("hwid") or "").strip()
     if not hwid:
         raise HTTPException(status_code=400, detail="Не указан hwid")
-    key = await lock_owned_key_for_operation(session, key.user_id, key.client_id, key.email)
-    if key is None:
-        raise HTTPException(status_code=409, detail="Подписка или её владелец изменились")
-    from database.servers import get_servers
-    from settings.config import REMNAWAVE_LOGIN, REMNAWAVE_PASSWORD
-
-    servers_map = await get_servers(session)
-    cluster = servers_map.get(key.server_id) or [
-        s for lst in servers_map.values() for s in lst if s.get("server_name") == key.server_id
-    ]
-    remna_node = next((s for s in (cluster or []) if str(s.get("panel_type", "")).lower() == "remnawave"), None)
-    if not remna_node:
-        raise HTTPException(status_code=400, detail="Не Remnawave-подписка")
-    async with remnawave_api(remna_node["api_url"]) as api:
-        api.bind_subscription(client_id, key.email, key.remnawave_link or key.key)
-        if not await api.login(REMNAWAVE_LOGIN, REMNAWAVE_PASSWORD):
-            raise HTTPException(status_code=502, detail="Remnawave недоступен")
+    async with _hwid_api(session, key, write=True) as api:
         if await api.delete_user_hwid_device(client_id, hwid, username=key.email) is not True:
             raise HTTPException(status_code=502, detail=MY_DEVICES_UPDATE_FAILED_TEXT)
         return {"message": "Устройство отвязано"}
@@ -563,26 +565,8 @@ async def sub_hwid_reset(
 ):
     """Сбросить все HWID-устройства подписки."""
     await require_admin_action(session, identity, PERM_KEY_DEVICES)
-    from panels.remnawave_runtime import remnawave_api
-
     key = await _resolve(session, client_id)
-    key = await lock_owned_key_for_operation(session, key.user_id, key.client_id, key.email)
-    if key is None:
-        raise HTTPException(status_code=409, detail="Подписка или её владелец изменились")
-    from database.servers import get_servers
-    from settings.config import REMNAWAVE_LOGIN, REMNAWAVE_PASSWORD
-
-    servers_map = await get_servers(session)
-    cluster = servers_map.get(key.server_id) or [
-        s for lst in servers_map.values() for s in lst if s.get("server_name") == key.server_id
-    ]
-    remna_node = next((s for s in (cluster or []) if str(s.get("panel_type", "")).lower() == "remnawave"), None)
-    if not remna_node:
-        raise HTTPException(status_code=400, detail="Не Remnawave-подписка")
-    async with remnawave_api(remna_node["api_url"]) as api:
-        api.bind_subscription(client_id, key.email, key.remnawave_link or key.key)
-        if not await api.login(REMNAWAVE_LOGIN, REMNAWAVE_PASSWORD):
-            raise HTTPException(status_code=502, detail="Remnawave недоступен")
+    async with _hwid_api(session, key, write=True) as api:
         devices = await api.get_user_hwid_devices(client_id, username=key.email)
         if devices is None:
             raise HTTPException(status_code=502, detail=MY_DEVICES_UNAVAILABLE_TEXT)

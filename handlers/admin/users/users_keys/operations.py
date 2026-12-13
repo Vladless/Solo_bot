@@ -90,7 +90,9 @@ async def handle_reset_traffic(
     cluster_id = key_obj.server_id
 
     try:
-        result = await reset_traffic_in_cluster(cluster_id, email, session)
+        result = await reset_traffic_in_cluster(
+            cluster_id, email, session, expected_key=(key_obj.user_id, key_obj.client_id)
+        )
         text = f"✅ Трафик для ключа <b>{email}</b> успешно сброшен."
         if isinstance(result, dict) and result.get("failed"):
             text = TRAFFIC_RESET_PARTIAL_TEXT.format(

@@ -222,12 +222,13 @@ async def complete_key_renewal(
         except Exception as e:
             logger.warning(f"[Renew] Не удалось показать экран ожидания: {e}")
 
-        key_info = await get_key_details(session, email)
-        if not key_info:
-            logger.error(f"[Error] Ключ с client_id={client_id} не найден в БД.")
-            return False
+        key_info = expected_key_snapshot
+        if not key_info or not key_info.get("server_id") or key_info != renewal_key_snapshot(key_info):
+            key_info = await get_key_details(session, email)
+            if not key_info:
+                logger.error(f"[Error] Ключ с client_id={client_id} не найден в БД.")
+                return False
 
-        server_or_cluster = key_info["server_id"]
         quoted_key_snapshot = (
             expected_key_snapshot if expected_key_snapshot is not None else renewal_key_snapshot(key_info)
         )
@@ -238,7 +239,7 @@ async def complete_key_renewal(
                 billing_user_id=billing_user_id,
                 client_id=client_id,
                 key_email=email,
-                key_server_id=server_or_cluster,
+                key_server_id=key_info["server_id"],
                 tariff_id=tariff_id,
                 new_expiry_time=new_expiry_time,
                 total_gb=total_gb,

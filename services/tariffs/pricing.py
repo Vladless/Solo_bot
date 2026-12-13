@@ -80,16 +80,24 @@ def ensure_allowed_config(
     tariff: dict[str, Any],
     selected_device_limit: int | None = None,
     selected_traffic_gb: int | None = None,
+    *,
+    exact_options: bool = False,
 ) -> tuple[int | None, int | None]:
-    """Сверяет выбор клиента со списком вариантов тарифа: цену считают по варианту, а не по числу из запроса."""
-    devices, traffic = filter_config_options(tariff)
-    base_device_limit, base_traffic_gb = resolve_config_base_limits(tariff)
+    """Проверяет выбор по правилам конфигуратора или по точному списку предложения."""
+    if exact_options:
+        devices, traffic = tariff.get("device_options") or [], tariff.get("traffic_options_gb") or []
+        base_device_limit = base_traffic_gb = None
+    else:
+        devices, traffic = filter_config_options(tariff)
+        base_device_limit, base_traffic_gb = resolve_config_base_limits(tariff)
 
     def check(value: int | None, allowed: list[int], base: int | None, what: str) -> int | None:
         if value is None:
             return None
+        if exact_options and (isinstance(value, bool) or not isinstance(value, int | str)):
+            raise ConfigOptionRejected(f"Недоступный вариант: {what}")
         value = int(value)
-        if not allowed:
+        if not allowed and not exact_options:
             return None
         if value in allowed or (base is not None and value == base):
             return value

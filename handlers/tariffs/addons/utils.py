@@ -5,6 +5,7 @@ from aiogram.fsm.state import State, StatesGroup
 
 from handlers.utils import render_text
 from services.formatting import get_plural_form
+from services.tariffs.pricing import ensure_allowed_config
 from settings.texts import (
     ADDONS_HINT_BOTH_OPTIONS_TEXT,
     ADDONS_HINT_SINGLE_OPTION_TEXT,
@@ -20,6 +21,16 @@ from settings.texts import (
 
 class KeyAddonConfigState(StatesGroup):
     configuring = State()
+
+
+async def addon_selection_allowed(callback, config: dict, *, devices=None, traffic=None) -> bool:
+    """Проверяет выбранные варианты и сообщает об устаревшем меню."""
+    try:
+        ensure_allowed_config(config, devices, traffic, exact_options=True)
+    except (TypeError, ValueError, OverflowError):
+        await callback.answer("Некорректные данные", show_alert=True)
+        return False
+    return True
 
 
 def format_devices_label(value, default_text: str = "по умолчанию") -> str:

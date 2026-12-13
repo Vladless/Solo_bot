@@ -4,6 +4,9 @@ from filters.admin_actions import admin_action_allowed
 from filters.permissions import PERM_KEY_VIEW
 from logger import logger
 from middlewares.session import operation_session
+from services.errors import ValidationError
+from services.operations.update import rotate_remnawave_subscription_link
+from services.renewal_access import resolve_key_server_scope
 
 from ...panel.headers import card, menu_text, quote, section
 from ..keyboard import build_editor_kb
@@ -324,29 +327,20 @@ async def handle_recreate_key_confirm(
         cluster_id = key_obj.server_id
         old_link = key_obj.remnawave_link or key_obj.key
 
-        servers = await get_servers(session)
-        cluster = servers.get(cluster_id)
-
-        if not cluster:
-            for _, server_list in servers.items():
-                for server_info in server_list:
-                    if server_info.get("server_name", "").lower() == cluster_id.lower():
-                        cluster = [server_info]
-                        break
-                if cluster:
-                    break
-
-        if not cluster:
+        try:
+            scope = await resolve_key_server_scope(session, key_obj, case_insensitive_node=True)
+        except ValidationError:
             await callback_query.message.edit_text(
                 text=menu_text("Подписка", f"❌ Кластер {cluster_id} не найден."),
                 reply_markup=build_editor_kb(user_id),
             )
             return
 
-        remnawave_servers = [s for s in cluster if s.get("panel_type", "3x-ui").lower() == "remnawave"]
-        threexui_servers = [s for s in cluster if s.get("panel_type", "3x-ui").lower() == "3x-ui"]
+        enabled = [s for s in scope.servers if s.get("enabled")]
+        has_remnawave = any(s.get("panel_type", "3x-ui").lower() == "remnawave" for s in enabled)
+        threexui_servers = [s for s in enabled if s.get("panel_type", "3x-ui").lower() == "3x-ui"]
 
-        if remnawave_servers and threexui_servers:
+        if has_remnawave and threexui_servers:
             await callback_query.message.edit_text(
                 text=menu_text(
                     "Подписка",
@@ -356,41 +350,14 @@ async def handle_recreate_key_confirm(
             )
             return
 
-        if remnawave_servers:
-            api_url = remnawave_servers[0].get("api_url")
-            if not api_url:
-                await callback_query.message.edit_text(
-                    text=menu_text("Подписка", "❌ У Remnawave сервера не задан api_url."),
-                    reply_markup=build_editor_kb(user_id),
-                )
-                return
-
-            api = remnawave_panel.RemnawaveAPI(api_url)
-            try:
-                if not REMNAWAVE_TOKEN_LOGIN_ENABLED:
-                    await api.login(REMNAWAVE_LOGIN, REMNAWAVE_PASSWORD)
-
-                user_data = await api.revoke_user_subscription(client_id, username=old_email)
-            finally:
-                await api.aclose()
-
-            if not user_data:
-                await callback_query.message.edit_text(
-                    text=menu_text("Подписка", "❌ Не удалось выполнить revoke. Проверьте логи."),
-                    reply_markup=build_editor_kb(user_id),
-                )
-                return
-
-            new_link = user_data.get("subscriptionUrl")
-
-            if not new_link:
-                await callback_query.message.edit_text(
-                    text=menu_text("Подписка", "❌ Revoke выполнен, но новая ссылка не получена."),
-                    reply_markup=build_editor_kb(user_id),
-                )
-                return
-
-            await update_key_subscription_links(session, old_email, new_link)
+        if has_remnawave:
+            old_link, new_link = await rotate_remnawave_subscription_link(
+                session,
+                user_id=key_obj.user_id,
+                client_id=client_id,
+                email=old_email,
+                server_id=cluster_id,
+            )
 
         elif threexui_servers:
             from database.keys import update_key_email_and_link
@@ -535,7 +502,7 @@ async def handle_recreate_key_confirm(
         )
 
     except Exception as e:
-        logger.error(f"Ошибка при revoke ключа {old_email}: {e}")
+        logger.error(f"Ошибка при revoke ключа {key_ref}: {e}")
         await callback_query.message.edit_text(
             text=menu_text("Подписка", f"❌ Ошибка при пересоздании: {e}"),
             reply_markup=build_editor_kb(user_id),

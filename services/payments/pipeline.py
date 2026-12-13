@@ -21,9 +21,8 @@ from database.access.resolution import TelegramId, UserId, resolve_user_optional
 from database.cache_purge import flush_purges
 from database.keys import invalidate_keys_list
 from database.payments import (
-    PAYMENT_CHECKOUT_OPERATION,
     canonical_payment_provider,
-    payment_checkout_matches,
+    paid_checkout_options,
     require_payment_provider,
     resolve_unrecorded_payment_owner,
     yookassa_refunded_net,
@@ -230,17 +229,16 @@ async def process_success_payment(
                 if isinstance(completed_checkout_flow, str) and completed_checkout_flow:
                     notification_kwargs["completed_checkout_flow"] = completed_checkout_flow
             if credit_amount > 0:
-                if use_temporary_checkout and row is not None:
-                    use_temporary_checkout = await payment_checkout_matches(session, tg_id, row.metadata_)
-                await send_payment_success_notification(
+                checkout = await paid_checkout_options(
+                    session,
                     tg_id,
                     credit_amount,
-                    session,
-                    use_temporary_checkout=use_temporary_checkout,
-                    checkout_operation=(row.metadata_ or {}).get(PAYMENT_CHECKOUT_OPERATION)
-                    if row is not None
-                    else None,
-                    **notification_kwargs,
+                    row.metadata_ if row is not None else None,
+                    enabled=use_temporary_checkout,
+                    allow_saved_renewal=completion is None,
+                )
+                await send_payment_success_notification(
+                    tg_id, credit_amount, session, **checkout, **notification_kwargs
                 )
 
             await session.commit()

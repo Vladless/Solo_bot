@@ -26,11 +26,12 @@ from panels._3xui import extend_client_key, get_xui_instance
 from panels.remnawave_runtime import invalidate_remnawave_profile_cache, with_remnawave_api
 from services.errors import ValidationError
 from services.renewal_access import resolve_key_renewal_scope, resolve_key_server_scope
-from services.subscription_links import saved_public_subscription_tail
+from services.subscription_links import key_panel_subscription_url, saved_public_subscription_tail
 from settings.config import PUBLIC_LINK, SUPERNODE
 from utils.traffic_resources import traffic_resource_id
 
 from .aggregated_links import make_aggregated_link
+from .utils import bytes_from_gb
 
 
 async def renew_on_remnawave(
@@ -70,7 +71,7 @@ async def renew_on_remnawave(
     hwid_device_limit = int(hwid_device_limit or 0)
 
     expire_iso = datetime.utcfromtimestamp(new_expiry_time // 1000).isoformat() + "Z"
-    traffic_limit_bytes = total_gb * 1024 * 1024 * 1024 if total_gb else 0
+    traffic_limit_bytes = bytes_from_gb(total_gb)
     active_inbounds = [s["inbound_id"] for s in remnawave_nodes]
 
     update_kwargs = {
@@ -185,6 +186,36 @@ async def renew_on_3xui(
     if session is not None and not expiry_only:
         owner = UserId(billing_user_id) if billing_user_id is not None else tg_id
         panel_tg, _ = await panel_identity_fields(session, owner)
+    traffic_limit_bytes = bytes_from_gb(total_gb)
+
+    async def process_server(server, inbound_id, unique_email, name):
+        try:
+            xui = await get_xui_instance(server["api_url"])
+        except Exception as e:
+            logger.warning(f"{PANEL_XUI} [{name}] API недоступен: {e}")
+            return name, False, f"api_unavailable: {e}"
+        try:
+            updated = await extend_client_key(
+                xui=xui,
+                inbound_id=int(inbound_id),
+                email=unique_email,
+                new_expiry_time=new_expiry_time,
+                client_id=client_id,
+                total_gb=traffic_limit_bytes,
+                sub_id=email,
+                tg_id=panel_tg if panel_tg and int(panel_tg) > 0 else "",
+                limit_ip=hwid_device_limit,
+                reset_traffic=reset_traffic,
+                expiry_only=expiry_only,
+            )
+        except Exception as e:
+            logger.warning(f"{PANEL_XUI} [{name}] ошибка продления: {e}")
+            updated = False
+        if updated:
+            return name, True, None
+        logger.debug(f"{PANEL_XUI} [{name}] не удалось обновить {unique_email}. Автосоздание отключено.")
+        return name, False, "no_autocreate"
+
     tasks = []
     for server_info in cluster:
         if target_server_name and server_info.get("server_name") != target_server_name:
@@ -196,43 +227,8 @@ async def renew_on_3xui(
         if not inbound_id:
             logger.warning(f"{PANEL_XUI} INBOUND_ID отсутствует для сервера {server_name}. Пропуск.")
             continue
-        if SUPERNODE:
-            unique_email = f"{email}_{server_name.lower()}"
-            sub_id_val = email
-        else:
-            unique_email = email
-            sub_id_val = unique_email
-        traffic_bytes = total_gb * 1024 * 1024 * 1024 if total_gb else 0
-
-        async def process_server(si, inbound, uniq, sub, name, traffic_limit_bytes=traffic_bytes):
-            try:
-                xui = await get_xui_instance(si["api_url"])
-            except Exception as e:
-                logger.warning(f"{PANEL_XUI} [{name}] API недоступен: {e}")
-                return name, False, f"api_unavailable: {e}"
-            try:
-                updated = await extend_client_key(
-                    xui=xui,
-                    inbound_id=int(inbound),
-                    email=uniq,
-                    new_expiry_time=new_expiry_time,
-                    client_id=client_id,
-                    total_gb=traffic_limit_bytes,
-                    sub_id=sub,
-                    tg_id=panel_tg if panel_tg and int(panel_tg) > 0 else "",
-                    limit_ip=hwid_device_limit,
-                    reset_traffic=reset_traffic,
-                    expiry_only=expiry_only,
-                )
-            except Exception as e:
-                logger.warning(f"{PANEL_XUI} [{name}] ошибка продления: {e}")
-                updated = False
-            if updated:
-                return name, True, None
-            logger.debug(f"{PANEL_XUI} [{name}] не удалось обновить {uniq}. Автосоздание отключено.")
-            return name, False, "no_autocreate"
-
-        tasks.append(process_server(server_info, inbound_id, unique_email, sub_id_val, server_name))
+        unique_email = f"{email}_{server_name.lower()}" if SUPERNODE else email
+        tasks.append(process_server(server_info, inbound_id, unique_email, server_name))
 
     results = await asyncio.gather(*tasks, return_exceptions=True)
     failed = []
@@ -296,6 +292,7 @@ async def renew_key_in_cluster(
             raise ValidationError("Сначала разморозьте подписку для изменения срока")
 
         billing_user_id = UserId(kd["user_id"])
+        subscription_url = key_panel_subscription_url(kd, email)
         tg_id = saved_public_subscription_tail(kd.get("key"), email, PUBLIC_LINK)
         if tg_id is None:
             tg_id = await subscription_owner_ref(session, billing_user_id)
@@ -389,7 +386,7 @@ async def renew_key_in_cluster(
                 reset_traffic=reset_traffic,
                 external_squad_uuid=external_squad_uuid,
                 billing_user_id=billing_user_id,
-                subscription_url=kd.get("remnawave_link"),
+                subscription_url=subscription_url,
                 target_servers=cluster_scope,
                 old_servers=old_servers,
                 old_device_limit=old_device_limit,
@@ -444,7 +441,7 @@ async def renew_key_in_cluster(
             external_squad_uuid=external_squad_uuid,
             old_device_limit=old_device_limit,
             billing_user_id=billing_user_id,
-            subscription_url=kd.get("remnawave_link"),
+            subscription_url=subscription_url,
             preserve_placement=scope.preserve_placement,
             expiry_only=expiry_only,
         )

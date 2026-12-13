@@ -5,6 +5,7 @@ import secrets
 import string
 
 from datetime import datetime, timedelta, timezone
+from tempfile import TemporaryDirectory
 
 import aiofiles
 
@@ -258,6 +259,18 @@ def find_media_file(original_path: str) -> str | None:
             return fallback_path
 
     return None
+
+
+async def send_qr_code(target_message: Message, qr_data: str, text: str, reply_markup: InlineKeyboardMarkup) -> None:
+    """Генерирует и отправляет QR-код в рамках одного запроса."""
+    from core.executor import run_cpu
+    from utils.cpu_tasks import generate_qr_file
+
+    with TemporaryDirectory() as directory:
+        path = await run_cpu(generate_qr_file, qr_data, os.path.join(directory, "qr.png"))
+        await edit_or_send_message(
+            target_message=target_message, text=text, reply_markup=reply_markup, media_path=path, disable_cache=True
+        )
 
 
 async def edit_or_send_message(
