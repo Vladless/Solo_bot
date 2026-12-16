@@ -11,6 +11,7 @@ from aiogram.types import CallbackQuery
 from core.executor import run_io, spawn
 from filters.admin import HasPermission, IsAdminFilter
 from filters.permissions import PERM_MANAGEMENT
+from settings.config import BOT_SERVICE
 
 from ..panel.headers import menu_text
 from ..panel.keyboard import AdminPanelCallback, build_admin_back_kb
@@ -37,7 +38,7 @@ async def restart_bot():
         is_systemd = parent and "systemd" in parent.name().lower()
 
         if is_systemd:
-            await run_io(lambda: subprocess.run(["sudo", "systemctl", "restart", "bot.service"], check=True))
+            await run_io(lambda: subprocess.run(["sudo", "systemctl", "restart", BOT_SERVICE], check=True))
         else:
             python_exe = sys.executable
             script_path = os.path.abspath(sys.argv[0])
