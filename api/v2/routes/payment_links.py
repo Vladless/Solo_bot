@@ -7,7 +7,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import StreamingResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from api.depends import get_session, verify_identity_token
+from api.depends import get_session, verify_identity_token, verify_session_identity
 from api.shared.http import resolve_default_web_payment_provider, resolve_public_base_url
 from api.v2.schemas.cashback import CheckoutCashbackPreview
 from api.v2.schemas.payment_links import (
@@ -24,9 +24,10 @@ from database import (
     identities as idb,
 )
 from database.access.resolution import TelegramId, resolve_user_optional
-from database.payments import gift_cashback_for_invoice
+from database.payments import get_platega_payment_by_order_id, gift_cashback_for_invoice
 from database.tariffs import get_tariff_by_id
 from database.temporary_data import create_temporary_data
+from database.users import get_billing_user_id_for_identity
 from logger import logger
 from services.errors import ServiceError
 from services.payments.checkout_intent import freeze_checkout_intent
@@ -317,13 +318,11 @@ async def create_link(
 
 @router.get("/stream")
 async def payment_events_stream(request: Request):
-    from api.depends import _identity_from_cookie
-
     async with async_session_maker() as session:
-        identity = await _identity_from_cookie(session, request)
-        if identity is None:
-            raise HTTPException(status_code=401, detail="Unauthorized")
-        billing_user_ref = await idb.ensure_billing_user_for_identity(session, identity)
+        identity = await verify_session_identity(request, session)
+        billing_user_ref = await get_billing_user_id_for_identity(session, identity.id, identity.tg_id)
+        if billing_user_ref is None:
+            raise HTTPException(status_code=404, detail="Payment not found")
         await session.commit()
 
     async def event_generator():
@@ -383,13 +382,17 @@ async def payment_events_stream(request: Request):
 async def get_link_status(
     payment_id: str,
     session: AsyncSession = Depends(get_session),
-    identity=Depends(verify_identity_token),
+    identity=Depends(verify_session_identity),
     gift_receipt: bool = False,
 ):
-    billing_user_ref = await idb.ensure_billing_user_for_identity(session, identity)
+    billing_user_ref = await get_billing_user_id_for_identity(session, identity.id, identity.tg_id)
+    if billing_user_ref is None:
+        raise HTTPException(status_code=404, detail="Payment not found")
     payment = await get_payment_from_db_by_payment_id(session, payment_id)
     if payment is None:
         payment = await get_payment_by_payment_id(session, payment_id)
+    if payment is None and payment_id.startswith("plg_"):
+        payment = await get_platega_payment_by_order_id(session, billing_user_ref, payment_id)
     if not payment:
         raise HTTPException(status_code=404, detail="Payment not found")
     owner_ref = payment.get("user_id")
@@ -398,6 +401,7 @@ async def get_link_status(
         owner_ref = owner.id if owner is not None else None
     if owner_ref is None or int(owner_ref) != int(billing_user_ref):
         raise HTTPException(status_code=404, detail="Payment not found")
+    invoice_id = payment.get("payment_id") or payment_id
     status = str(payment.get("status") or "").lower() or None
     provider = str(payment.get("payment_system") or "").upper()
     payhot_provider = provider in {"PAYHOT", "PAYHOT_CARDS", "PAYHOT_SBP", "PAYHOT_SBERPAY"}
@@ -423,12 +427,12 @@ async def get_link_status(
         try:
             await session.commit()
             await reconcile_pending_payment(payment)
-            current = await get_payment_from_db_by_payment_id(session, payment_id)
+            current = await get_payment_from_db_by_payment_id(session, invoice_id)
             status = str((current or {}).get("status") or "").lower() or status
         except Exception as e:
             logger.warning(f"[Site:Pay] Не удалось сверить платёж {payment_id} с кассой: {e}")
     receipt = (
-        await gift_cashback_for_invoice(session, int(owner_ref), payment_id)
+        await gift_cashback_for_invoice(session, int(owner_ref), invoice_id)
         if gift_receipt and status == "success"
         else None
     )

@@ -3638,7 +3638,7 @@ def _check_bot_api_reachable(api_url: str) -> bool:
 def _web_nginx_snippet(domain: str, web_port: int) -> str:
     """Формирует настройки проксирования сайта для Nginx."""
     return f"""    # --- Solo web-app ({domain}) ---
-    client_max_body_size 100m;
+    client_max_body_size 101m;
 
     location /_next/static/ {{
         proxy_pass http://127.0.0.1:{web_port};

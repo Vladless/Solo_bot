@@ -232,7 +232,8 @@ async def _psiphon(remote: RemoteServer, spec: InstallSpec, artifacts: dict, che
         timeout=600,
     )
     await remote.run(
-        f"docker run --rm -v {source}:/src -v {binary}:/out -w /src golang:1.26.0-bookworm "
+        "docker run --rm -e 'GOPROXY=https://proxy.golang.org|direct' "
+        f"-v {source}:/src -v {binary}:/out -w /src golang:1.26.0-bookworm "
         "bash -c 'go build -mod=readonly -trimpath -o /out/psiphon ./ConsoleClient' && "
         f"chmod 0700 {binary}/psiphon",
         step="psiphon",

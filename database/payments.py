@@ -647,6 +647,25 @@ async def get_payment_from_db_by_payment_id(session: AsyncSession, pid: str) -> 
     payment = result.scalar_one_or_none()
     if not payment:
         return None
+    return _payment_details(payment)
+
+
+async def get_platega_payment_by_order_id(session: AsyncSession, owner_id: int, order_id: str) -> dict | None:
+    """Находит однозначный заказ Platega среди счетов клиента."""
+    stmt = (
+        select(Payment)
+        .where(
+            Payment.user_id == owner_id,
+            Payment.payment_system == "platega",
+            Payment.metadata_["platega_order_id"].as_string() == order_id,
+        )
+        .limit(2)
+    )
+    matches = (await session.scalars(stmt)).all()
+    return _payment_details(matches[0]) if len(matches) == 1 else None
+
+
+def _payment_details(payment: Payment) -> dict:
     return {
         "id": payment.id,
         "tg_id": UserId(payment.user_id) if payment.user_id is not None else payment.tg_id,
@@ -719,19 +738,7 @@ async def get_payment_by_payment_id(session: AsyncSession, pid: str) -> dict | N
             "metadata": cached.get("metadata"),
             "original_amount": cached.get("original_amount"),
         }
-    return {
-        "id": payment.id,
-        "tg_id": UserId(payment.user_id) if payment.user_id is not None else payment.tg_id,
-        "user_id": UserId(payment.user_id) if payment.user_id is not None else None,
-        "amount": payment.amount,
-        "currency": payment.currency,
-        "status": payment.status,
-        "payment_system": payment.payment_system,
-        "payment_id": payment.payment_id,
-        "created_at": payment.created_at,
-        "metadata": payment.metadata_,
-        "original_amount": payment.original_amount,
-    }
+    return _payment_details(payment)
 
 
 async def count_successful_payments(session: AsyncSession, user_id: int) -> int:

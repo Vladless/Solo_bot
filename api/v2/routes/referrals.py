@@ -4,7 +4,7 @@ from io import BytesIO
 import qrcode
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from api.depends import get_session, verify_identity_token
@@ -137,13 +137,16 @@ async def referral_top(
 @router.get("/list", response_model=ReferralListResponse, tags=["Referrals"])
 async def referral_list(
     limit: int = Query(50, ge=1, le=200),
+    offset: int = Query(0, ge=0),
     session: AsyncSession = Depends(get_session),
     identity=Depends(verify_identity_token),
 ):
     if not referral_button_enabled():
         raise HTTPException(status_code=403, detail="Реферальная программа отключена")
     billing_uid = await idb.ensure_billing_user_for_identity(session, identity)
-    rows_stmt = select(Referral).where(Referral.referrer_user_id == int(billing_uid)).limit(limit)
+    condition = Referral.referrer_user_id == int(billing_uid)
+    total = await session.scalar(select(func.count()).select_from(Referral).where(condition))
+    rows_stmt = select(Referral).where(condition).order_by(Referral.referred_user_id.desc()).offset(offset).limit(limit)
     result = await session.execute(rows_stmt)
     rows = result.scalars().all()
     items = [
@@ -155,7 +158,7 @@ async def referral_list(
         )
         for r in rows
     ]
-    return ReferralListResponse(total=len(items), items=items)
+    return ReferralListResponse(total=int(total or 0), items=items)
 
 
 @router.get("/qr", response_model=ReferralQrResponse, tags=["Referrals"])

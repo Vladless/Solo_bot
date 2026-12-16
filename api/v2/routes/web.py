@@ -1264,16 +1264,13 @@ async def upload_media(
                 f"Тип файла ({file.content_type}) не соответствует расширению ({ext})",
             )
     UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
-    chunks: list[bytes] = []
-    size = 0
-    for chunk in file.file:
-        size += len(chunk)
-        if size > MAX_FILE_SIZE:
-            raise HTTPException(400, f"Размер файла не более {MAX_FILE_SIZE // (1024 * 1024)} МБ")
-        chunks.append(chunk)
+    file_data = await file.read(MAX_FILE_SIZE + 1)
+    if len(file_data) > MAX_FILE_SIZE:
+        raise HTTPException(413, f"Размер файла не более {MAX_FILE_SIZE // (1024 * 1024)} МБ")
+    if not file_data:
+        raise HTTPException(400, "Пустой файл")
     name = f"{uuid.uuid4().hex}{ext}"
     path = UPLOAD_DIR / name
-    file_data = b"".join(chunks)
     if ext == ".svg":
         file_data = _sanitize_svg(file_data)
     elif ext in _IMAGE_RESIZE_EXTENSIONS:

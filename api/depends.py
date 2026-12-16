@@ -259,6 +259,15 @@ async def _store_auth_cache(request: Request | None, token_hash: str, identity: 
     )
 
 
+async def verify_session_identity(request: Request, session: AsyncSession = Depends(get_session)) -> Identity:
+    """Проверяет сессию без создания или объединения расчётных записей."""
+    identity = await _identity_from_cookie(session, request)
+    if identity is None:
+        raise HTTPException(status_code=401, detail="Unauthorized")
+    set_api_actor(request, identity_id=identity.id, tg_id=identity.tg_id)
+    return identity
+
+
 async def verify_identity_token(
     request: Request,
     session: AsyncSession = Depends(get_session),

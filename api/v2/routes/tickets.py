@@ -1,9 +1,10 @@
 import asyncio
+import shutil
 import uuid as uuid_mod
 
 from datetime import UTC, datetime
-from io import BytesIO
 from pathlib import Path as FsPath
+from typing import BinaryIO
 
 from fastapi import APIRouter, Depends, File, HTTPException, Path, Query, Request, UploadFile
 from fastapi.responses import StreamingResponse
@@ -41,6 +42,7 @@ admin_router = APIRouter()
 
 MAX_BODY = 4000
 MAX_ATTACHMENTS = 10
+MAX_TICKET_IMAGE_BYTES = 100 * 1024 * 1024
 _MESSAGE_DELIVERY_KINDS = ("telegram_forum", "telegram_client", "telegram_agent", "telegram_sync", "telegram_notice")
 
 
@@ -280,17 +282,50 @@ _UPLOAD_IMAGE_FORMATS = {"JPEG": ".jpg", "PNG": ".png", "WEBP": ".webp", "GIF": 
 _UPLOAD_IMAGE_TYPES = {f"image/{image_format.lower()}": ext for image_format, ext in _UPLOAD_IMAGE_FORMATS.items()}
 
 
-def _ticket_image_extension(data: bytes) -> str | None:
+def _ticket_image_extension(source: BinaryIO) -> str | None:
     """Определяет формат загруженного изображения по содержимому."""
     from PIL import Image
 
     try:
-        with Image.open(BytesIO(data), formats=tuple(_UPLOAD_IMAGE_FORMATS)) as image:
+        with Image.open(source, formats=tuple(_UPLOAD_IMAGE_FORMATS)) as image:
             extension = _UPLOAD_IMAGE_FORMATS.get(image.format)
             image.verify()
             return extension
     except (OSError, ValueError, SyntaxError, Image.DecompressionBombError):
         return None
+
+
+def _save_ticket_image(source: BinaryIO, suffix: str, content_type: str) -> str:
+    """Проверяет временный файл и сохраняет изображение без копии всего запроса в памяти."""
+    from utils.cpu_tasks import optimized_image_stream
+    from utils.web_media import WEB_UPLOAD_DIR
+
+    size = source.seek(0, 2)
+    if not size:
+        raise HTTPException(status_code=400, detail="Пустой файл")
+    if size > MAX_TICKET_IMAGE_BYTES:
+        raise HTTPException(
+            status_code=413, detail=f"Размер изображения не более {MAX_TICKET_IMAGE_BYTES // (1024 * 1024)} МБ"
+        )
+    source.seek(0)
+    ext = _ticket_image_extension(source)
+    if not ext or (suffix and ext != suffix) or _UPLOAD_IMAGE_TYPES.get(content_type, ext) != ext:
+        raise HTTPException(status_code=400, detail="Файл не похож на картинку")
+    source.seek(0)
+    optimized = None if ext == ".gif" else optimized_image_stream(source, ext, size)
+    WEB_UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+    path = WEB_UPLOAD_DIR / f"{uuid_mod.uuid4().hex}{ext}"
+    try:
+        with path.open("wb") as target:
+            if optimized is not None:
+                target.write(optimized)
+            else:
+                source.seek(0)
+                shutil.copyfileobj(source, target, length=1024 * 1024)
+    except OSError:
+        path.unlink(missing_ok=True)
+        raise
+    return f"{_ATTACHMENT_URL_PREFIX}{path.name}"
 
 
 @router.post("/tickets/upload")
@@ -301,7 +336,6 @@ async def upload_ticket_attachment(
     identity: Identity = Depends(verify_identity_token),
 ) -> dict:
     from api.ratelimit import enforce_rate_limit
-    from utils.web_media import MAX_UPLOAD_BYTES, WEB_UPLOAD_DIR
 
     await enforce_rate_limit(request, session, bucket="ticket_upload", max_per_window=20, window_sec=60)
     suffix = FsPath(file.filename or "").suffix.lower()
@@ -312,26 +346,7 @@ async def upload_ticket_attachment(
     content_type = (file.content_type or "").lower()
     if content_type not in {"", "application/octet-stream"} and content_type not in _UPLOAD_IMAGE_TYPES:
         raise HTTPException(status_code=400, detail="Файл не похож на картинку")
-    data = await file.read(MAX_UPLOAD_BYTES + 1)
-    if not data:
-        raise HTTPException(status_code=400, detail="Пустой файл")
-    if len(data) > MAX_UPLOAD_BYTES:
-        raise HTTPException(status_code=400, detail=f"Размер не более {MAX_UPLOAD_BYTES // (1024 * 1024)} МБ")
-    ext = await run_io(_ticket_image_extension, data)
-    if not ext or (suffix and ext != suffix) or _UPLOAD_IMAGE_TYPES.get(content_type, ext) != ext:
-        raise HTTPException(status_code=400, detail="Файл не похож на картинку")
-    if ext != ".gif":
-        try:
-            from core.executor import run_cpu
-            from utils.cpu_tasks import optimize_image_bytes
-
-            data = await run_cpu(optimize_image_bytes, data, ext)
-        except Exception:
-            pass
-    WEB_UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
-    name = f"{uuid_mod.uuid4().hex}{ext}"
-    await run_io((WEB_UPLOAD_DIR / name).write_bytes, data)
-    return {"url": f"{_ATTACHMENT_URL_PREFIX}{name}"}
+    return {"url": await run_io(_save_ticket_image, file.file, suffix, content_type)}
 
 
 @router.post("/tickets")

@@ -1,4 +1,5 @@
 from io import BytesIO
+from typing import BinaryIO
 
 
 BCRYPT_MAX_PASSWORD_BYTES = 72
@@ -11,14 +12,19 @@ IMAGE_WEBP_QUALITY = 85
 
 def optimize_image_bytes(data: bytes, ext: str) -> bytes:
     """Возвращает картинку, уменьшенную до IMAGE_MAX_SIDE и пережатую."""
+    return optimized_image_stream(BytesIO(data), ext, len(data)) or data
+
+
+def optimized_image_stream(source: BinaryIO, ext: str, size: int) -> bytes | None:
+    """Возвращает только уменьшенную копию, если её удалось получить."""
     try:
         from PIL import Image, ImageOps
 
-        with Image.open(BytesIO(data)) as img:
+        with Image.open(source) as img:
             img = ImageOps.exif_transpose(img)
             w, h = img.size
-            if max(w, h) <= IMAGE_MAX_SIDE and len(data) < 500_000:
-                return data
+            if max(w, h) <= IMAGE_MAX_SIDE and size < 500_000:
+                return None
             if max(w, h) > IMAGE_MAX_SIDE:
                 img.thumbnail((IMAGE_MAX_SIDE, IMAGE_MAX_SIDE), Image.Resampling.LANCZOS)
             buffer = BytesIO()
@@ -32,12 +38,12 @@ def optimize_image_bytes(data: bytes, ext: str) -> bytes:
             elif ext == ".png":
                 save_kwargs = {"format": "PNG", "optimize": True}
             else:
-                return data
+                return None
             img.save(buffer, **save_kwargs)
             optimized = buffer.getvalue()
-            return optimized if len(optimized) < len(data) else data
+            return optimized if len(optimized) < size else None
     except Exception:
-        return data
+        return None
 
 
 def generate_qr_file(payload: str, path: str) -> str:

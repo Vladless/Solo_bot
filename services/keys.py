@@ -28,7 +28,7 @@ from database.keys import (
     update_key_renewal_snapshot,
 )
 from database.servers import cluster_name_exists, get_cluster_name_for_server_name
-from database.users import get_locked_balance, get_trial
+from database.users import get_trial
 from logger import logger
 from services.payments import record_paid_purchase
 from services.payments.cashback_basis import refund_cashback
@@ -870,12 +870,12 @@ async def execute_renewal(
 
     cluster_id = renewal_scope.cluster_name
 
-    if cost > 0:
-        locked_balance = await get_locked_balance(session, billing_user_id)
-        if locked_balance is None or not locked_balance >= cost:
-            raise InsufficientFundsError("Недостаточно средств для продления. Средства не списаны.")
-
     async with session.begin_nested():
+        if cost > 0:
+            debited = await update_balance(session, billing_user_id, -cost)
+            if debited is None:
+                raise InsufficientFundsError("Недостаточно средств для продления. Средства не списаны.")
+
         if coupon_id is not None:
             from services.coupons import reserve_percent_coupon
 
@@ -939,10 +939,8 @@ async def execute_renewal(
                 apply_limits=True,
                 last_tariff_change_at=last_tariff_change_at,
             )
-        if cost:
-            debited = await update_balance(session, billing_user_id, -cost)
-            if cost > 0 and debited is None:
-                raise InsufficientFundsError("Недостаточно средств для продления. Средства не списаны.")
+        if cost < 0:
+            await update_balance(session, billing_user_id, -cost)
 
         if tariff.get("configurable"):
             cfg = normalize_tariff_config(tariff)

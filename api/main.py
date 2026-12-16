@@ -202,8 +202,13 @@ async def security_and_cache_middleware(request: Request, call_next):
     content_type = response.headers.get("content-type", "")
     path = request.url.path
 
-    if path.startswith("/api/web/packs/files/") and request.method == "GET" and response.status_code == 200:
-        response.headers["Cache-Control"] = "public, max-age=31536000, immutable"
+    if (
+        path.startswith("/api/web/packs/files/")
+        and request.method in {"GET", "HEAD"}
+        and response.status_code in {200, 304}
+    ):
+        is_image = path.lower().endswith((".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".ico", ".avif"))
+        response.headers["Cache-Control"] = "public, no-cache" if is_image else "public, max-age=31536000, immutable"
         return response
 
     if path.startswith("/api/web/uploads/") and request.method == "GET" and response.status_code == 200:

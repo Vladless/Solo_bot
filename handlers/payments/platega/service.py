@@ -378,12 +378,23 @@ async def generate_platega_payment_link(
     tg_id: int,
     method: dict,
     session: AsyncSession | None = None,
+) -> str | None:
+    """Возвращает ссылку для кнопки оплаты в боте."""
+    invoice = await _create_platega_invoice(amount, tg_id, method, session)
+    return invoice[0] if invoice else None
+
+
+async def _create_platega_invoice(
+    amount: int,
+    tg_id: int,
+    method: dict,
+    session: AsyncSession | None,
     *,
-    payment_id: str | None = None,
     success_url: str | None = None,
     failure_url: str | None = None,
     metadata: dict | None = None,
-) -> str | None:
+) -> tuple[str, str] | None:
+    """Создаёт счёт и возвращает ссылку и сохранённый ID транзакции."""
     tg_id = await resolve_payment_creation_owner(session, tg_id)
     metadata = await capture_payment_checkout(session, tg_id, metadata)
     if not _platega_credentials_ok():
@@ -394,7 +405,7 @@ async def generate_platega_payment_link(
     payment_currency = str(method.get("payment_currency") or method.get("currency") or "RUB").upper()
     method_name = next((k for k, v in PLATEGA_METHODS.items() if v is method), None) or ""
 
-    unique_order_id = payment_id or f"plg_{int(time.time())}_{payment_owner_token(tg_id)}_{int(amount)}"
+    unique_order_id = f"plg_{int(time.time())}_{payment_owner_token(tg_id)}_{int(amount)}"
 
     pending_metadata = dict(metadata or {})
     pending_metadata.setdefault("provider", "platega")
@@ -490,7 +501,7 @@ async def generate_platega_payment_link(
                     f"order_id={unique_order_id}, rub_amount={amount}, "
                     f"api_amount={api_amount} {payment_currency}, method={method_code}"
                 )
-                return payment_url
+                return payment_url, transaction_id
     except Exception as e:
         logger.error(f"[Platega] Ошибка создания платежа: {e}")
         return None
@@ -506,7 +517,6 @@ def _create_link_factory(method_name: str):
         failure_url: str | None,
         metadata: dict | None,
     ) -> tuple[str, str | None]:
-        tg_id = await resolve_payment_creation_owner(session, tg_id)
         method = PLATEGA_METHODS.get(method_name)
         if not method or not _platega_method_enabled(method):
             raise ValueError("Способ оплаты Platega недоступен")
@@ -520,20 +530,18 @@ def _create_link_factory(method_name: str):
             symbol = "$" if method["currency"] == "USD" else "₽"
             raise ValueError(f"Минимальная сумма Platega — {symbol}{min_amount}")
 
-        payment_id = f"plg_{int(time.time())}_{payment_owner_token(tg_id)}_{amount_int}"
-        url = await generate_platega_payment_link(
+        invoice = await _create_platega_invoice(
             amount_int,
             tg_id,
             method,
             session,
-            payment_id=payment_id,
             success_url=success_url,
             failure_url=failure_url,
             metadata=metadata,
         )
-        if not url:
+        if not invoice:
             raise ValueError("Не удалось создать платёж Platega")
-        return (url, payment_id)
+        return invoice
 
     return create_link
 
