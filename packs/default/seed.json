@@ -1365,6 +1365,25 @@
               "macos": "https://apps.apple.com/app/id6762559624"
             },
             "deepLink": "uxway://add/{URL}"
+          },
+          {
+            "id": "dodo",
+            "name": "DoDo",
+            "note": "Для телефона и компьютера",
+            "badge": "",
+            "platforms": [
+              "ios",
+              "android",
+              "windows",
+              "macos"
+            ],
+            "links": {
+              "ios": "https://apps.apple.com/app/id6759006686",
+              "android": "https://play.google.com/store/apps/details?id=app.dodo.jaman",
+              "windows": "https://dodoproxy.app/windows/",
+              "macos": "https://apps.apple.com/app/id6759006686"
+            },
+            "deepLink": "dodoapp://add/{URL}"
           }
         ],
         "hint": "",
