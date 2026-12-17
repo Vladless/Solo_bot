@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import uuid
 
+from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from math import ceil
@@ -21,17 +22,21 @@ from database import (
 )
 from database.access.resolution import TelegramId, UserId, resolve_user_optional
 from database.keys import (
+    get_key_by_client_id,
     get_key_by_user_and_email,
     lock_owned_key_for_operation,
     resolve_key_operation_owner,
     update_key_post_creation_snapshot,
     update_key_renewal_snapshot,
 )
+from database.models import RenewalReceipt
 from database.servers import cluster_name_exists, get_cluster_name_for_server_name
-from database.users import get_trial
+from database.users import get_checkout_balance, get_trial
 from logger import logger
 from services.payments import record_paid_purchase
 from services.payments.cashback_basis import refund_cashback
+from services.payments.purchase_receipt import prepare_purchase_receipt
+from services.payments.renewal_receipt import renewal_invoice
 from services.renewal_access import resolve_key_renewal_scope, resolve_key_renewal_tariff
 from settings.texts import RENEWAL_CURRENT_TARIFF_UNAVAILABLE, RENEWAL_FROZEN_UNAVAILABLE
 
@@ -777,6 +782,10 @@ async def execute_renewal(
         raise NotFoundError("Пользователь не найден")
     billing_user_id = UserId(owner.id)
 
+    invoice_id, previous = await renewal_invoice(session, billing_user_id, client_id, tariff_id, cost)
+    if previous is not None:
+        return RenewalResult(ok=True, **previous)
+
     tariff = await get_tariff_by_id(session, tariff_id)
     if not tariff or not tariff.get("is_active", True):
         raise NotFoundError(f"Тариф с id={tariff_id} не найден")
@@ -994,6 +1003,20 @@ async def execute_renewal(
         )
         new_balance = float(await get_balance(session, billing_user_id))
 
+        if invoice_id is not None:
+            session.add(
+                RenewalReceipt(
+                    invoice_payment_id=invoice_id,
+                    user_id=billing_user_id,
+                    original_client_id=client_id,
+                    client_id=effective_client_id,
+                    tariff_id=tariff_id,
+                    charged_rub=int(cost),
+                    base_price_rub=int(selected_price_rub or cost),
+                    balance_rub=new_balance,
+                    new_expiry_time=new_expiry_time,
+                )
+            )
         await _notify_web_renewal(session, billing_user_id, key_email, effective_client_id, new_expiry_time)
 
         return RenewalResult(
@@ -1065,6 +1088,7 @@ async def create_vpn_key_headless(
     selected_price_rub: int | None = None,
     skip_balance_charge: bool = False,
     is_trial: bool = False,
+    trial_order: dict | None = None,
     forced_cluster: str | None = None,
     forced_client_id: str | None = None,
     forced_email: str | None = None,
@@ -1082,6 +1106,50 @@ async def create_vpn_key_headless(
     if owner is None:
         raise NotFoundError(f"Пользователь не найден: {tg_id}")
     tg_id = UserId(owner.id)
+
+    if selected_price_rub is not None:
+        price_to_charge = int(selected_price_rub)
+    else:
+        resolved = await resolve_price_to_charge(session, {})
+        price_to_charge = int(resolved or 0)
+
+    paid_purchase = price_to_charge > 0 and not skip_balance_charge
+    if trial_order is not None and not (paid_purchase and is_trial):
+        raise ValidationError("Пробный счёт не соответствует условиям активации")
+    receipt = None
+    if paid_purchase and (not is_trial or trial_order is not None):
+        receipt = await prepare_purchase_receipt(
+            session,
+            tg_id,
+            plan,
+            price_to_charge,
+            trial_order=trial_order,
+            client_id=forced_client_id,
+            email=forced_email,
+            cluster=forced_cluster,
+            devices=selected_device_limit,
+            traffic=selected_traffic_gb,
+        )
+        if receipt is not None and receipt.client_id:
+            key = await get_key_by_client_id(session, receipt.client_id, tg_id)
+            previous = await get_key_details(session, key.email) if key else None
+            if not previous or previous.get("user_id") != tg_id or previous.get("client_id") != receipt.client_id:
+                raise ValidationError("Выданная по счёту подписка недоступна")
+            return CreatedVpnKey(
+                client_id=receipt.client_id,
+                email=key.email,
+                cluster_id=key.server_id,
+                final_link=previous.get("link") or "",
+                key_record=previous,
+                price_charged=receipt.charged_rub,
+            )
+
+    if is_trial:
+        if receipt is None:
+            await get_checkout_balance(session, tg_id, lock=True)
+        trial_status = await get_trial(session, tg_id)
+        if trial_status not in (0, -1) and (trial_order is not None or await _is_trial_tariff(session, plan)):
+            raise ValidationError("Пробный период уже использован")
 
     key_name = forced_email or await generate_random_email(session=session)
     client_id = forced_client_id or str(uuid.uuid4())
@@ -1105,56 +1173,64 @@ async def create_vpn_key_headless(
         cluster_result = await select_cluster(session, tariff_id=plan, is_trial=is_trial)
         cluster_id = cluster_result.cluster_name
 
-    if selected_price_rub is not None:
-        price_to_charge = int(selected_price_rub)
-    else:
-        resolved = await resolve_price_to_charge(session, {})
-        price_to_charge = int(resolved or 0)
+    async def debit() -> None:
+        logger.info(f"[Key Creation] Списание с баланса user={tg_id}: -{price_to_charge} ₽")
+        if await update_balance(session, tg_id, -price_to_charge) is None:
+            raise InsufficientFundsError("Недостаточно средств на балансе")
 
-    await create_key_on_cluster(
-        cluster_id=cluster_id,
-        tg_id=tg_id,
-        client_id=client_id,
-        email=email,
-        expiry_timestamp=expiry_timestamp,
-        plan=plan,
-        session=session,
-        hwid_limit=device_limit,
-        traffic_limit_bytes=traffic_limit_bytes,
-        is_trial=is_trial,
-        reuse_existing=bool(forced_client_id and forced_email),
-    )
-    logger.info(f"[Key Creation] Ключ создан на кластере {cluster_id} для пользователя {tg_id}")
+    async with session.begin_nested() if paid_purchase else nullcontext():
+        if paid_purchase and (receipt is None or is_trial):
+            await debit()
 
-    await update_key_post_creation_snapshot(
-        session,
-        user_id=owner.id,
-        email=email,
-        selected_device_limit=selected_device_limit,
-        selected_traffic_limit=selected_traffic_gb,
-        selected_price_rub=price_to_charge,
-    )
+        await create_key_on_cluster(
+            cluster_id=cluster_id,
+            tg_id=tg_id,
+            client_id=client_id,
+            email=email,
+            expiry_timestamp=expiry_timestamp,
+            plan=plan,
+            session=session,
+            hwid_limit=device_limit,
+            traffic_limit_bytes=traffic_limit_bytes,
+            is_trial=is_trial,
+            reuse_existing=bool(forced_client_id and forced_email),
+        )
+        logger.info(f"[Key Creation] Ключ создан на кластере {cluster_id} для пользователя {tg_id}")
 
-    key_record = await get_key_details(session, email)
-    if not key_record or key_record.get("user_id") != owner.id:
-        raise ValidationError(f"Ключ не найден после создания: {email}")
-    final_link = key_record.get("link", "") or ""
+        await update_key_post_creation_snapshot(
+            session,
+            user_id=owner.id,
+            email=email,
+            selected_device_limit=selected_device_limit,
+            selected_traffic_limit=selected_traffic_gb,
+            selected_price_rub=price_to_charge,
+        )
 
-    if is_trial:
-        trial_status = await get_trial(session, tg_id)
-        if trial_status in (0, -1):
+        key_record = await get_key_details(session, email)
+        if not key_record or key_record.get("user_id") != owner.id:
+            raise ValidationError(f"Ключ не найден после создания: {email}")
+        final_link = key_record.get("link", "") or ""
+
+        if is_trial and trial_status in (0, -1):
             await update_trial(session, tg_id, 1)
 
-    if price_to_charge and not skip_balance_charge:
-        logger.info(f"[Key Creation] Списание с баланса user={tg_id}: -{price_to_charge} ₽")
-        debited = await update_balance(session, tg_id, -int(price_to_charge))
-        if debited is None:
-            raise InsufficientFundsError("Недостаточно средств на балансе")
-        await record_paid_purchase(session, tg_id, int(price_to_charge), "tariff_purchase", client_id)
-    elif skip_balance_charge:
-        logger.info(f"[Key Creation] Пропуск списания (skip_balance_charge) user={tg_id}")
-    else:
-        logger.info(f"[Key Creation] Списание не требуется (price=0) user={tg_id}")
+        client_id = key_record.get("client_id") or client_id
+        if paid_purchase:
+            if receipt is not None and not is_trial:
+                await debit()
+            await record_paid_purchase(session, tg_id, price_to_charge, "tariff_purchase", client_id)
+            if receipt is not None:
+                balance = await get_checkout_balance(session, tg_id)
+                if balance is None:
+                    raise NotFoundError("Владелец оплаченной подписки не найден")
+                receipt.client_id = client_id
+                receipt.balance_rub = balance
+                receipt.new_expiry_time = expiry_timestamp
+                session.add(receipt)
+        elif skip_balance_charge:
+            logger.info(f"[Key Creation] Пропуск списания (skip_balance_charge) user={tg_id}")
+        else:
+            logger.info(f"[Key Creation] Списание не требуется (price=0) user={tg_id}")
 
     return CreatedVpnKey(
         client_id=client_id,

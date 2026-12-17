@@ -20,6 +20,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from core.constants import PAYMENT_SYSTEMS_EXCLUDED
 from database.access.resolution import UserId, public_tg_id
 from database.models import AuditEvent, Payment, TrackingSource, User
+from database.timestamps import utc_now_naive
 
 
 _AUDIT_TABLE_READY = False
@@ -40,7 +41,7 @@ async def delete_old_audit_events_db(
     older_than_days: int = 90,
 ) -> int:
     await ensure_audit_table(session)
-    threshold = datetime.utcnow() - timedelta(days=older_than_days)
+    threshold = utc_now_naive() - timedelta(days=older_than_days)
     stmt = delete(AuditEvent).where(AuditEvent.created_at < threshold)
     result = await session.execute(stmt)
     return result.rowcount or 0
@@ -128,7 +129,7 @@ async def create_audit_reset_marker_db(
     created_at: datetime | None = None,
 ) -> datetime:
     await ensure_audit_table(session)
-    created = created_at or datetime.utcnow()
+    created = created_at or utc_now_naive()
     event = AuditEvent(
         event_type="audit_reset",
         channel="system",

@@ -88,6 +88,9 @@ def register_periodic_tasks() -> None:
     else:
         periodic_task_manager.register_thread_loop_task("backup", backup_thread_loop)
 
+    from api.mcp.approvals import cleanup_loop
+
+    periodic_task_manager.register_loop_task("mcp_approvals", cleanup_loop)
     periodic_task_manager.register_loop_task("blocked_drain", blocked_drain_loop)
     periodic_task_manager.register_loop_task("key_panel_cleanup", key_panel_cleanup_loop)
 

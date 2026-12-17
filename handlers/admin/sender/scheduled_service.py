@@ -1,7 +1,9 @@
 import asyncio
+import hashlib
 
 from datetime import datetime, timezone
 
+import orjson
 import pytz
 
 from aiogram import Bot
@@ -153,6 +155,9 @@ async def execute_broadcast_payload(payload: dict, bot: Bot | None = None, *, ru
                 canonical=True,
             )
             await session.commit()
+        expected = payload.get("approved_audience")
+        if expected and hashlib.sha256(orjson.dumps(sorted(map(int, tg_ids)))).hexdigest() != expected:
+            return {"success": False, "recipients": 0, "message": "Состав аудитории изменился", "stats": {}}
         if not tg_ids:
             return {
                 "success": False,
@@ -241,6 +246,9 @@ async def execute_scheduled_broadcast(
         "messages_per_second": broadcast.messages_per_second,
         "keyboard_json": broadcast.keyboard_json,
     }
+    guard = getattr(broadcast, "stats_json", None) or {}
+    if guard.get("audience"):
+        payload["approved_audience"] = guard["audience"]
     own_run = run is None
     if run is None:
         run = start_broadcast_run(broadcast.created_by_tg_id or 0, "scheduled", run_id=broadcast.id)
@@ -266,6 +274,34 @@ async def execute_scheduled_broadcast(
             finish_broadcast_run(run.run_id)
 
 
+async def record_schedule_result(session, broadcast, result):
+    """Связывает результат фоновой отправки с ранее согласованной заявкой."""
+    guard = getattr(broadcast, "stats_json", None) or {}
+    approval_id = guard.get("approval_id")
+    if not approval_id:
+        return
+    from audit import record_audit_event
+
+    stats = result.get("stats") or {}
+    failed = stats.get("failed_count", 0)
+    state = "success" if result.get("success") and not failed else ("partial" if stats.get("success_count") else "fail")
+    await record_audit_event(
+        session,
+        event_type="mcp.delivery",
+        channel="mcp",
+        actor_tg_id=broadcast.created_by_tg_id,
+        path_or_handler="scheduled_broadcast",
+        entity_id=approval_id,
+        result=state,
+        metadata={
+            "approval_id": approval_id,
+            "broadcast_id": broadcast.id,
+            "failed_count": failed,
+            "delivered": stats.get("success_count", 0),
+        },
+    )
+
+
 async def process_due_scheduled_broadcasts_once(bot: Bot, limit: int = 3) -> int:
     async with async_session_maker() as session:
         broadcasts = await claim_due_scheduled_broadcasts(session, limit=limit)
@@ -284,10 +320,12 @@ async def process_due_scheduled_broadcasts_once(bot: Bot, limit: int = 3) -> int
                     await mark_scheduled_broadcast_failed(
                         session, broadcast.id, result.get("message", "Broadcast failed")
                     )
+                await record_schedule_result(session, broadcast, result)
                 await session.commit()
         except Exception as exc:
             async with async_session_maker() as session:
                 await mark_scheduled_broadcast_failed(session, broadcast.id, str(exc))
+                await record_schedule_result(session, broadcast, {})
                 await session.commit()
     return processed
 

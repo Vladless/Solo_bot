@@ -1,4 +1,4 @@
-from datetime import datetime, timedelta
+from datetime import timedelta
 
 from sqlalchemy import delete, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -7,6 +7,7 @@ from sqlalchemy.orm.attributes import set_committed_value
 from core.client_origin import client_origin
 from core.redis_cache import cache_delete, cache_key
 from database.models import Identity, IdentitySession
+from database.timestamps import utc_now_naive
 from settings.config import API_TOKEN_TTL_DAYS
 
 
@@ -60,7 +61,7 @@ async def create_identity_session(
 ) -> IdentitySession:
     """Создаёт/переиспользует сессию: один и тот же device (identity + user_agent) не плодит дубли."""
     origin = client_origin()
-    now = datetime.utcnow()
+    now = utc_now_naive()
     expires_at = now + timedelta(days=API_TOKEN_TTL_DAYS) if API_TOKEN_TTL_DAYS else None
     label = device_label or _device_label_from_user_agent(user_agent)
 
@@ -124,7 +125,7 @@ async def get_session_by_token_hash(session: AsyncSession, token_hash: str) -> I
 
 
 async def list_sessions_for_identity(session: AsyncSession, identity_id: str) -> list[IdentitySession]:
-    now = datetime.utcnow()
+    now = utc_now_naive()
     result = await session.execute(
         select(IdentitySession)
         .where(IdentitySession.identity_id == identity_id)
@@ -178,7 +179,7 @@ async def delete_other_sessions(session: AsyncSession, *, identity_id: str, keep
 
 async def touch_session_last_seen(session: AsyncSession, sess: IdentitySession) -> None:
     """Обновляет время активности без ожидания занятой сессии."""
-    now = datetime.utcnow()
+    now = utc_now_naive()
     cutoff = now - timedelta(seconds=_LAST_SEEN_TOUCH_SECONDS)
     if sess.last_seen_at > cutoff:
         return
@@ -205,7 +206,7 @@ async def touch_session_last_seen(session: AsyncSession, sess: IdentitySession) 
 
 async def cleanup_expired_sessions(session: AsyncSession) -> int:
     """Удаляет все сессии с expires_at в прошлом. Возвращает количество удалённых."""
-    now = datetime.utcnow()
+    now = utc_now_naive()
     result = await session.execute(
         delete(IdentitySession).where(IdentitySession.expires_at.is_not(None)).where(IdentitySession.expires_at <= now)
     )

@@ -176,6 +176,10 @@ def _create_database_backup() -> tuple[str | None, Exception | None]:
     filename = backup_dir / f"{DB_NAME}-backup-{date_formatted}-{pid_suffix}.sql"
 
     try:
+        filename.touch(mode=0o600, exist_ok=False)
+    except OSError as exc:
+        return None, exc
+    try:
         target, container = _get_postgres_execution_target()
 
         if target == "docker" and container:

@@ -1,15 +1,18 @@
 import re
 
 from datetime import datetime
+from email.headerregistry import Address
 from email.message import EmailMessage
-from html import escape as html_escape
+from html import (
+    escape as html_escape,
+    unescape,
+)
 
 import aiosmtplib
 
 from core.defaults import DEFAULT_WEB_CONFIG
 from core.settings.web_config import refresh_web_config
 from database import async_session_maker
-from logger import logger
 from settings.config import (
     EMAIL_FROM,
     EMAIL_SMTP_HOST,
@@ -52,7 +55,7 @@ def _render(template: str, **kwargs: str) -> str:
 def _apply_sender(msg: EmailMessage, config: dict) -> None:
     addr = EMAIL_FROM or EMAIL_SMTP_USER
     name = _get_email_template(config, "EMAIL_FROM_NAME", PROJECT_NAME)
-    msg["From"] = f"{name} <{addr}>"
+    msg["From"] = Address(display_name=name, addr_spec=addr)
     reply_to = _get_email_template(config, "EMAIL_REPLY_TO", "").strip()
     if reply_to:
         msg["Reply-To"] = reply_to
@@ -76,108 +79,6 @@ def _smtp_kwargs() -> dict:
     return kwargs
 
 
-async def send_login_code_email(to_addr: str, code: str, *, session=None) -> None:
-    if not smtp_configured():
-        raise RuntimeError("smtp_not_configured")
-    config = await _load_email_config(session)
-    project = PROJECT_NAME
-    subject = _render(
-        _get_email_template(config, "EMAIL_LOGIN_SUBJECT", "{project}: код для входа"), project=project, code=code
-    )
-    body = _render(_get_email_template(config, "EMAIL_LOGIN_BODY", "Код для входа: {code}"), project=project, code=code)
-    msg = EmailMessage()
-    msg["Subject"] = subject
-    _apply_sender(msg, config)
-    msg["To"] = to_addr
-    msg.set_content(body)
-    try:
-        await aiosmtplib.send(msg, **_smtp_kwargs())
-    except Exception as exc:
-        logger.warning(f"[SMTP] Отправка кода входа на {to_addr} не удалась: {exc}")
-        raise
-
-
-async def send_support_reply_email(to_addr: str, ticket_ref: str, reply: str, *, session=None) -> None:
-    if not smtp_configured():
-        raise RuntimeError("smtp_not_configured")
-    config = await _load_email_config(session)
-    project = PROJECT_NAME
-    subject = _render(
-        _get_email_template(config, "EMAIL_SUPPORT_REPLY_SUBJECT", "{project}: ответ поддержки"),
-        project=project,
-        ref=ticket_ref,
-        reply=reply,
-    )
-    body = _render(
-        _get_email_template(
-            config,
-            "EMAIL_SUPPORT_REPLY_BODY",
-            "Поддержка ответила по вашему обращению {ref}:\n\n{reply}\n\nОткройте личный кабинет, чтобы продолжить диалог.",
-        ),
-        project=project,
-        ref=ticket_ref,
-        reply=reply,
-    )
-    msg = EmailMessage()
-    msg["Subject"] = subject
-    _apply_sender(msg, config)
-    msg["To"] = to_addr
-    msg.set_content(body)
-    try:
-        await aiosmtplib.send(msg, **_smtp_kwargs())
-    except Exception as exc:
-        logger.warning(f"[SMTP] Отправка ответа поддержки на {to_addr} не удалась: {exc}")
-        raise
-
-
-async def send_password_reset_code_email(to_addr: str, code: str, *, session=None) -> None:
-    if not smtp_configured():
-        raise RuntimeError("smtp_not_configured")
-    config = await _load_email_config(session)
-    project = PROJECT_NAME
-    subject = _render(
-        _get_email_template(config, "EMAIL_RESET_SUBJECT", "{project}: сброс пароля"), project=project, code=code
-    )
-    body = _render(
-        _get_email_template(config, "EMAIL_RESET_BODY", "Код для сброса пароля: {code}"), project=project, code=code
-    )
-    msg = EmailMessage()
-    msg["Subject"] = subject
-    _apply_sender(msg, config)
-    msg["To"] = to_addr
-    msg.set_content(body)
-    try:
-        await aiosmtplib.send(msg, **_smtp_kwargs())
-    except Exception as exc:
-        logger.warning(f"[SMTP] Отправка кода сброса пароля на {to_addr} не удалась: {exc}")
-        raise
-
-
-async def send_email_verify_code_email(to_addr: str, code: str, *, session=None) -> None:
-    if not smtp_configured():
-        raise RuntimeError("smtp_not_configured")
-    config = await _load_email_config(session)
-    project = PROJECT_NAME
-    subject = _render(
-        _get_email_template(config, "EMAIL_VERIFY_SUBJECT", "{project}: подтверждение email"),
-        project=project,
-        code=code,
-    )
-    body = _render(
-        _get_email_template(config, "EMAIL_VERIFY_BODY", "Код подтверждения email: {code}"), project=project, code=code
-    )
-    msg = EmailMessage()
-    msg["Subject"] = subject
-    _apply_sender(msg, config)
-    msg["To"] = to_addr
-    msg.set_content(body)
-    try:
-        await aiosmtplib.send(msg, **_smtp_kwargs())
-    except Exception as exc:
-        logger.warning(f"[SMTP] Отправка кода подтверждения email на {to_addr} не удалась: {exc}")
-        raise
-
-
 DEFAULT_BROADCAST_TEMPLATE = (
     '<!DOCTYPE html><html lang="ru"><head><meta charset="utf-8">'
     '<meta name="viewport" content="width=device-width,initial-scale=1"></head>'
@@ -199,10 +100,12 @@ DEFAULT_BROADCAST_TEMPLATE = (
 
 def _html_to_text(html: str) -> str:
     text = re.sub(r'<tg-emoji emoji-id="[^"]*">([^<]*)</tg-emoji>', r"\1", html)
-    text = re.sub(r"<br\s*/?>", "\n", text)
+    text = re.sub(r"(?is)<(style|head|script)\b[^>]*>.*?</\1>", "", text)
+    text = re.sub(r"(?i)</(?:h[1-6]|div|tr|li|td|section)>", "\n", text)
+    text = re.sub(r"(?i)<br\s*/?>", "\n", text)
     text = re.sub(r"</p>", "\n", text)
     text = re.sub(r"<[^>]+>", "", text)
-    text = text.replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&").replace("&nbsp;", " ")
+    text = unescape(text).replace(chr(160), " ")
     return text.strip()
 
 
@@ -247,10 +150,17 @@ def build_broadcast_email(text_html: str, image_url: str | None = None, *, confi
         year=str(datetime.now().year),
         content=_telegram_html_to_email(text_html),
     )
-    return subject, html, plain
+    if template != DEFAULT_BROADCAST_TEMPLATE:
+        plain = _html_to_text(html) or plain
+    return clean_subject(subject), html, plain
 
 
 async def send_broadcast_email(to_addr: str, subject: str, html_body: str, text_body: str, *, config: dict) -> None:
+    await send_message(to_addr, subject, html_body, text_body, config=config)
+
+
+async def send_message(to_addr: str, subject: str, html_body: str, text_body: str, *, config: dict) -> None:
+    """Отправляет письмо с текстовой версией через настроенный SMTP."""
     if not smtp_configured():
         raise RuntimeError("smtp_not_configured")
     msg = EmailMessage()
@@ -258,30 +168,58 @@ async def send_broadcast_email(to_addr: str, subject: str, html_body: str, text_
     _apply_sender(msg, config)
     msg["To"] = to_addr
     msg.set_content(text_body or " ")
-    msg.add_alternative(html_body, subtype="html")
+    if html_body:
+        msg.add_alternative(html_body, subtype="html")
     await aiosmtplib.send(msg, **_smtp_kwargs())
 
 
-async def send_email_link_code_email(to_addr: str, code: str, *, session=None) -> None:
+def clean_subject(value: str) -> str:
+    """Сводит многострочные подстановки в одну строку заголовка."""
+    return " ".join(value.splitlines()).strip()[:250]
+
+
+def is_html(body: str) -> bool:
+    return bool(re.search(r"<(?:!doctype\s+html|[a-z][\w-]*)(?:\s[^>]*|/?)>", body, re.I))
+
+
+def build_system_email(kind: str, config: dict, **values: str) -> tuple[str, str, str]:
+    """Формирует HTML и текст, сохраняя исходный формат текстовых шаблонов."""
+    values.update(
+        project=PROJECT_NAME,
+        year=str(datetime.now().year),
+        site_url=str(config.get("SITE_URL") or SITE_URL or "").rstrip("/"),
+    )
+    subject = clean_subject(_render(_get_email_template(config, f"EMAIL_{kind}_SUBJECT", ""), **values))
+    body = _get_email_template(config, f"EMAIL_{kind}_BODY", "")
+    if not is_html(body):
+        return subject, "", _render(body, **values)
+    escaped = {key: html_escape(value).replace("\n", "<br>") for key, value in values.items()}
+    html = _render(body, **escaped)
+    return subject, html, _html_to_text(html)
+
+
+async def _send_system(to_addr: str, kind: str, session, **values: str) -> None:
     if not smtp_configured():
         raise RuntimeError("smtp_not_configured")
     config = await _load_email_config(session)
-    project = PROJECT_NAME
-    subject = _render(
-        _get_email_template(config, "EMAIL_LINK_SUBJECT", "{project}: подтверждение привязки email"),
-        project=project,
-        code=code,
-    )
-    body = _render(
-        _get_email_template(config, "EMAIL_LINK_BODY", "Код для привязки email: {code}"), project=project, code=code
-    )
-    msg = EmailMessage()
-    msg["Subject"] = subject
-    _apply_sender(msg, config)
-    msg["To"] = to_addr
-    msg.set_content(body)
-    try:
-        await aiosmtplib.send(msg, **_smtp_kwargs())
-    except Exception as exc:
-        logger.warning(f"[SMTP] Отправка кода привязки email на {to_addr} не удалась: {exc}")
-        raise
+    await send_message(to_addr, *build_system_email(kind, config, **values), config=config)
+
+
+async def send_login_code_email(to_addr: str, code: str, *, session=None) -> None:
+    await _send_system(to_addr, "LOGIN", session, code=code)
+
+
+async def send_password_reset_code_email(to_addr: str, code: str, *, session=None) -> None:
+    await _send_system(to_addr, "RESET", session, code=code)
+
+
+async def send_email_verify_code_email(to_addr: str, code: str, *, session=None) -> None:
+    await _send_system(to_addr, "VERIFY", session, code=code)
+
+
+async def send_email_link_code_email(to_addr: str, code: str, *, session=None) -> None:
+    await _send_system(to_addr, "LINK", session, code=code)
+
+
+async def send_support_reply_email(to_addr: str, ticket_ref: str, reply: str, *, session=None) -> None:
+    await _send_system(to_addr, "SUPPORT_REPLY", session, ref=ticket_ref, reply=reply)

@@ -1,7 +1,7 @@
 import hashlib
 import secrets
 
-from datetime import datetime, timedelta
+from datetime import timedelta
 
 from sqlalchemy import and_, delete, func, or_, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -47,6 +47,7 @@ from database.models import (
 from database.overpay_autopay import transfer_recurring_user_data as transfer_overpay_recurring_user_data
 from database.partners import transfer_partner_user_data
 from database.payhot_autopay import transfer_recurring_user_data as transfer_payhot_recurring_user_data
+from database.timestamps import utc_now_naive
 from database.users import (
     add_user,
     check_user_exists,
@@ -56,6 +57,7 @@ from database.users import (
 )
 from database.yookassa_autopay import transfer_recurring_user_data
 from logger import logger
+from services.resource_events import defer_resource_change
 from settings.config import ADMIN_ID, API_TOKEN_TTL_DAYS
 from utils.cpu_tasks import check_password, hash_password
 
@@ -299,7 +301,7 @@ async def verify_identity_token(session: AsyncSession, identity_id: str, token: 
     sess = await _idsess.get_session_by_token_hash(session, token_hash)
     if sess is None or sess.identity_id != identity_id:
         return None
-    if sess.expires_at is not None and sess.expires_at <= datetime.utcnow():
+    if sess.expires_at is not None and sess.expires_at <= utc_now_naive():
         return None
     return await get_identity_by_id(session, identity_id)
 
@@ -434,7 +436,13 @@ async def _attribute_client_campaign(session: AsyncSession, user_id: int, *, reg
 
 
 async def ensure_billing_user_for_identity(session: AsyncSession, identity: Identity) -> int:
-    identity = (await _lock_identities(session, identity.id)).get(identity.id)
+    """Сериализует привязку счёта, разрешая проверку внешнего ключа при списании."""
+    identity = await session.scalar(
+        select(Identity)
+        .where(Identity.id == identity.id)
+        .with_for_update(key_share=True)
+        .execution_options(populate_existing=True)
+    )
     if identity is None:
         raise ValueError("Identity disappeared during registration")
     if identity.tg_id is not None:
@@ -838,6 +846,7 @@ async def _transfer_user_data(
     await invalidate_profile_cache(src_uid)
     await invalidate_balance_cache(dst_uid)
     await invalidate_profile_cache(dst_uid)
+    defer_resource_change(session, "core.balance", "core.gifts", "core.payments", "core.subscriptions", user_id=dst_uid)
 
 
 def _can_merge_identity_channels(source: Identity, target: Identity) -> bool:
@@ -897,7 +906,7 @@ async def _transfer_identity_data(session: AsyncSession, source: Identity, targe
             IdentitySession.token_hash == source.api_token_hash,
         )
     ):
-        issued = source.token_issued_at or datetime.utcnow()
+        issued = source.token_issued_at or utc_now_naive()
         session.add(
             IdentitySession(
                 identity_id=target.id,
@@ -929,6 +938,7 @@ async def _transfer_identity_data(session: AsyncSession, source: Identity, targe
             pref.identity_id = target.id
     await session.flush()
     await session.execute(delete(Identity).where(Identity.id == source.id))
+    defer_resource_change(session, "core.notifications", identity_id=target.id)
 
 
 async def merge_billing_user_into_telegram(

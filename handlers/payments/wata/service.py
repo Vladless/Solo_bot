@@ -15,7 +15,6 @@ from core.bootstrap import PAYMENTS_CONFIG
 from database import add_payment, async_session_maker
 from database.access.resolution import TelegramId
 from database.payments import resolve_payment_creation_owner
-from services.payments.checkout_snapshot import capture_payment_checkout
 from database.users import get_user_language
 from handlers.payments.access import balance_topup_enabled
 from handlers.payments.keyboards import (
@@ -27,8 +26,9 @@ from handlers.payments.keyboards import (
 )
 from handlers.utils import edit_or_send_message
 from logger import logger
+from services.payments.checkout_snapshot import capture_payment_checkout
 from services.payments.currency_rates import format_for_user, get_rub_rate, pick_currency, to_rub
-from services.payments.owner_refs import payment_owner_token
+from services.payments.owner_refs import payment_order_id, payment_owner_token
 from services.payments.payment_links import register_payment_creator
 from settings.buttons import BACK, PAY_2, WATA_INT, WATA_RU
 from settings.config import (
@@ -498,7 +498,7 @@ def create_link_factory(method_name: str):
             symbol = "$" if method["currency"] == "USD" else "₽"
             raise ValueError(f"Минимальная сумма Wata — {symbol}{min_amount}")
 
-        payment_id = f"{int(time.time())}_{payment_owner_token(tg_id)}_{amount_int}"
+        payment_id = payment_order_id(f"{int(time.time())}_{payment_owner_token(tg_id)}_{amount_int}", metadata)
         url = await generate_wata_payment_link(
             amount_int,
             tg_id,

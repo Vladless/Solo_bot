@@ -6,7 +6,7 @@ from api.depends import get_session, verify_identity_token
 from api.shared.billing_actor import resolve_billing_user_id
 from database import web_notifications as wn_db
 from database.models import Identity
-from services.web_push import validate_push_endpoint
+from services.web.push import validate_push_endpoint
 
 
 router = APIRouter()
@@ -75,8 +75,8 @@ async def get_notifications(
         NotificationItem(
             id=n.id,
             type=n.type,
-            title=n.title,
-            message=n.message,
+            title=wn_db.notification_text(n.title, stored=True) or n.type,
+            message=wn_db.notification_text(n.message, stored=True),
             read=n.read,
             created_at=n.created_at.isoformat() if n.created_at else "",
             data=n.data,

@@ -1,7 +1,7 @@
 import hashlib
 import json
 
-from datetime import datetime
+from datetime import UTC, datetime
 
 from sqlalchemy import (
     BigInteger,
@@ -90,7 +90,10 @@ class KeyTrafficHistory(DictLikeMixin, Base):
     limit_gb = Column(Float, nullable=True)
     snapshot_date = Column(Date, nullable=False)
     created_at = Column(
-        DateTime(timezone=True), nullable=False, default=datetime.utcnow, server_default=text("CURRENT_TIMESTAMP")
+        DateTime(timezone=True),
+        nullable=False,
+        default=lambda: datetime.now(UTC),
+        server_default=text("CURRENT_TIMESTAMP"),
     )
 
 

@@ -15,7 +15,6 @@ from core.bootstrap import PAYMENTS_CONFIG
 from database import add_payment, async_session_maker
 from database.access.resolution import TelegramId
 from database.payments import resolve_payment_creation_owner
-from services.payments.checkout_snapshot import capture_payment_checkout
 from database.users import get_user_language as _get_user_language
 from handlers.payments.keyboards import (
     balance_fallback_kb,
@@ -26,8 +25,9 @@ from handlers.payments.keyboards import (
 )
 from handlers.utils import edit_or_send_message
 from logger import logger
+from services.payments.checkout_snapshot import capture_payment_checkout
 from services.payments.currency_rates import format_for_user, get_rub_rate, pick_currency, to_rub
-from services.payments.owner_refs import payment_owner_token
+from services.payments.owner_refs import payment_order_id, payment_owner_token
 from services.payments.payment_links import register_payment_creator
 from settings.buttons import (
     BACK,
@@ -405,7 +405,7 @@ async def _create_platega_invoice(
     payment_currency = str(method.get("payment_currency") or method.get("currency") or "RUB").upper()
     method_name = next((k for k, v in PLATEGA_METHODS.items() if v is method), None) or ""
 
-    unique_order_id = f"plg_{int(time.time())}_{payment_owner_token(tg_id)}_{int(amount)}"
+    unique_order_id = payment_order_id(f"plg_{int(time.time())}_{payment_owner_token(tg_id)}_{int(amount)}", metadata)
 
     pending_metadata = dict(metadata or {})
     pending_metadata.setdefault("provider", "platega")

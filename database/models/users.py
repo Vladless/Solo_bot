@@ -1,4 +1,4 @@
-from datetime import datetime
+from datetime import UTC, datetime
 
 from sqlalchemy import (
     JSON,
@@ -15,6 +15,8 @@ from sqlalchemy import (
     Text,
     false,
 )
+
+from database.timestamps import utc_now_naive
 
 from ._base import Base, DictLikeMixin
 
@@ -52,8 +54,8 @@ class User(DictLikeMixin, Base):
     signup_invites = Column(JSON(none_as_null=True), nullable=True)
     source_on_signup = Column(Boolean, nullable=True)
     legal_accepted_at = Column(DateTime, nullable=True)
-    created_at = Column(DateTime, default=datetime.utcnow, index=True)
-    updated_at = Column(DateTime, default=datetime.utcnow)
+    created_at = Column(DateTime, default=utc_now_naive, index=True)
+    updated_at = Column(DateTime, default=utc_now_naive)
 
 
 class ManualBan(DictLikeMixin, Base):
@@ -61,7 +63,7 @@ class ManualBan(DictLikeMixin, Base):
 
     user_id = Column(BigInteger, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, primary_key=True)
     tg_id = Column(BigInteger, nullable=True, index=True)
-    banned_at = Column(DateTime(timezone=True), default=datetime.utcnow)
+    banned_at = Column(DateTime(timezone=True), default=lambda: datetime.now(UTC))
     reason = Column(Text)
     banned_by = Column(BigInteger)
     until = Column(DateTime(timezone=True), nullable=True)
@@ -74,7 +76,7 @@ class TemporaryData(DictLikeMixin, Base):
     tg_id = Column(BigInteger, nullable=True, index=True)
     state = Column(String)
     data = Column(JSON)
-    updated_at = Column(DateTime, default=datetime.utcnow)
+    updated_at = Column(DateTime, default=utc_now_naive)
 
 
 class BlockedUser(DictLikeMixin, Base):
@@ -113,7 +115,7 @@ class TrackingSource(DictLikeMixin, Base):
         index=True,
     )
     created_by = Column(BigInteger)
-    created_at = Column(DateTime, default=datetime.utcnow)
+    created_at = Column(DateTime, default=utc_now_naive)
 
 
 class TrackingSourcePurchaseTotal(Base):

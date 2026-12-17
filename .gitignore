@@ -70,6 +70,7 @@ modules/*
 storage/
 /data/
 static/
+solo-pack-compat-*.zip
 packs/*
 !packs/tsconfig.json
 !packs/default/
@@ -95,6 +96,13 @@ reference/
 .license_state
 .solobot_docker.json
 .license_lease
+.license_proof
+.license_*.*
+.license/
+*.pem
+*.key
+.cli_session
+.cli_session.*
 Solo_backup/
 
 # Node / Next.js artifacts (root — web-app has its own)
@@ -132,3 +140,6 @@ tools-dev/
 web-app/vitest.config.mts
 web-app/vitest.packs.config.mts
 web-app/playwright.config.ts
+/web-app/docs/
+/web-app/wiki/
+/api/mcp/USAGE.md

@@ -10,6 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from api.admin_permissions import admin_action_capabilities, require_admin_action
 from api.depends import get_session, verify_identity_admin, verify_identity_admin_short
+from api.shared import broadcast_schedules
 from api.shared.broadcast_admin import (
     BroadcastLaunchPayload,
     DomainChange,
@@ -18,7 +19,6 @@ from api.shared.broadcast_admin import (
     ScheduledBroadcastUpdatePayload,
     get_broadcast_bot,
     require_future_schedule,
-    resolve_update_payload,
     restart_bot_process,
 )
 from api.v2.schemas.audit import (
@@ -37,15 +37,11 @@ from database import async_session_maker
 from database.audit import fetch_campaign_audit_page
 from database.models import Identity, Key, Server, User
 from database.scheduled_broadcasts import (
-    cancel_scheduled_broadcast,
     create_scheduled_broadcast,
-    get_scheduled_broadcast,
-    list_scheduled_broadcasts,
     mark_scheduled_broadcast_cancelled,
     mark_scheduled_broadcast_failed,
     mark_scheduled_broadcast_sent,
     start_scheduled_broadcast,
-    update_scheduled_broadcast,
 )
 from filters.admin_actions import BULK_ACTION_PERMISSIONS
 from filters.permissions import (
@@ -397,6 +393,8 @@ async def launch_broadcast(
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if getattr(payload, "_approved_audience", None):
+        prepared["approved_audience"] = payload._approved_audience
     return await execute_broadcast_payload(prepared, bot=get_broadcast_bot())
 
 
@@ -442,9 +440,7 @@ async def list_broadcast_schedules(
     limit: int = Query(20, ge=1, le=100),
     offset: int = Query(0, ge=0),
 ):
-    statuses = [item.strip() for item in (status or "").split(",") if item.strip()] or None
-    items = await list_scheduled_broadcasts(session, statuses=statuses, limit=limit, offset=offset)
-    return {"items": [scheduled_broadcast_to_dict(item) for item in items], "limit": limit, "offset": offset}
+    return await broadcast_schedules.list_schedules(session, status, limit, offset)
 
 
 @router.get("/broadcast/scheduled/{broadcast_id}")
@@ -453,10 +449,7 @@ async def get_broadcast_schedule(
     identity=Depends(verify_identity_admin),
     session: AsyncSession = Depends(get_session),
 ):
-    item = await get_scheduled_broadcast(session, broadcast_id)
-    if item is None:
-        raise HTTPException(status_code=404, detail="Scheduled broadcast not found")
-    return {"item": scheduled_broadcast_to_dict(item)}
+    return await broadcast_schedules.get_schedule(session, broadcast_id)
 
 
 @router.patch("/broadcast/scheduled/{broadcast_id}")
@@ -466,17 +459,7 @@ async def update_broadcast_schedule(
     identity=Depends(verify_identity_admin_short),
     session: AsyncSession = Depends(get_session),
 ):
-    current = await get_scheduled_broadcast(session, broadcast_id)
-    if current is None:
-        raise HTTPException(status_code=404, detail="Scheduled broadcast not found")
-    try:
-        values = resolve_update_payload(payload, current)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    updated = await update_scheduled_broadcast(session, broadcast_id, **values)
-    if updated is None:
-        raise HTTPException(status_code=409, detail="Scheduled broadcast can no longer be edited")
-    return {"success": True, "item": scheduled_broadcast_to_dict(updated)}
+    return await broadcast_schedules.update_schedule(session, broadcast_id, payload)
 
 
 @router.post("/broadcast/scheduled/{broadcast_id}/cancel")
@@ -485,10 +468,7 @@ async def cancel_broadcast_schedule(
     identity=Depends(verify_identity_admin_short),
     session: AsyncSession = Depends(get_session),
 ):
-    item = await cancel_scheduled_broadcast(session, broadcast_id)
-    if item is None:
-        raise HTTPException(status_code=409, detail="Scheduled broadcast can no longer be cancelled")
-    return {"success": True, "item": scheduled_broadcast_to_dict(item)}
+    return await broadcast_schedules.cancel_schedule(session, broadcast_id)
 
 
 @router.post("/broadcast/scheduled/{broadcast_id}/send-now")

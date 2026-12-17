@@ -27,6 +27,7 @@ from database.access.resolution import (
 )
 from database.admins import get_admin_by_tg_id, is_configured_web_admin
 from database.models import Admin, Identity
+from database.timestamps import utc_now_naive
 from filters.admin_actions import granular_permissions_enabled
 from logger import logger
 from settings.cache_config import AUTH_ACTOR_CACHE_TTL_SEC
@@ -176,7 +177,7 @@ async def _identity_from_cookie(session: AsyncSession, request: Request | None) 
     sess = await idsess.get_session_by_token_hash(session, token_hash)
     if sess is None:
         return None
-    if sess.expires_at is not None and sess.expires_at <= datetime.utcnow():
+    if sess.expires_at is not None and sess.expires_at <= utc_now_naive():
         return None
     identity = await idb.get_identity_by_id(session, sess.identity_id)
     if identity is None:
@@ -185,8 +186,8 @@ async def _identity_from_cookie(session: AsyncSession, request: Request | None) 
     if request is not None:
         try:
             request.state.auth_session = sess
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("[Site] Не удалось сохранить сессию в контексте запроса ({})", type(exc).__name__)
     return identity
 
 
@@ -210,14 +211,14 @@ async def _identity_from_auth_cache(session: AsyncSession, request: Request | No
     exp = cached.get("exp")
     if exp is not None:
         try:
-            if datetime.fromisoformat(exp) <= datetime.utcnow():
+            if datetime.fromisoformat(exp) <= utc_now_naive():
                 return None
         except (TypeError, ValueError):
             return None
     auth_session = await idsess.get_session_by_token_hash(session, token_hash)
     if auth_session is None or auth_session.identity_id != cached["iid"]:
         return None
-    if auth_session.expires_at is not None and auth_session.expires_at <= datetime.utcnow():
+    if auth_session.expires_at is not None and auth_session.expires_at <= utc_now_naive():
         return None
     identity = await idb.get_identity_by_id(session, cached["iid"])
     if identity is None:
@@ -425,6 +426,6 @@ def validate_redirect_url(url: str, base_url: str) -> str:
         base_parsed = urlparse(base_url)
         if parsed.scheme in ("http", "https") and parsed.netloc == base_parsed.netloc:
             return url
-    except Exception:
-        pass
+    except ValueError:
+        return base_url
     return base_url

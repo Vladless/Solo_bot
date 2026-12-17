@@ -20,6 +20,7 @@ from database.models import (
     YooKassaSubscription,
 )
 from database.payments import apply_yookassa_refund
+from database.timestamps import utc_now_naive
 from settings import texts
 
 
@@ -156,9 +157,9 @@ async def delete_card(session: AsyncSession, user_id: int, card_id: str) -> bool
     await session.execute(
         update(YooKassaSubscription)
         .where(YooKassaSubscription.user_id == user_id, YooKassaSubscription.card_id == card_id)
-        .values(is_active=False, canceled_at=datetime.utcnow())
+        .values(is_active=False, canceled_at=utc_now_naive())
     )
-    card.is_active, card.deleted_at = False, datetime.utcnow()
+    card.is_active, card.deleted_at = False, utc_now_naive()
     await session.flush()
     if was_active:
         remaining = await session.scalar(
@@ -241,7 +242,7 @@ async def upsert_subscription(
             YooKassaSubscription.client_id == client_id,
             YooKassaSubscription.is_active.is_(True),
         )
-        .values(is_active=False, canceled_at=datetime.utcnow())
+        .values(is_active=False, canceled_at=utc_now_naive())
     )
     subscription = YooKassaSubscription(
         user_id=user.id,
@@ -272,7 +273,7 @@ async def cancel_subscription(session: AsyncSession, user_id: int, subscription_
     result = await session.execute(
         update(YooKassaSubscription)
         .where(YooKassaSubscription.user_id == user_id, YooKassaSubscription.id == subscription_id)
-        .values(is_active=False, canceled_at=datetime.utcnow())
+        .values(is_active=False, canceled_at=utc_now_naive())
     )
     return bool(result.rowcount)
 
@@ -285,7 +286,7 @@ async def list_due_subscriptions(session: AsyncSession, now: datetime | None = N
                 .where(
                     YooKassaSubscription.user_id.is_not(None),
                     YooKassaSubscription.is_active.is_(True),
-                    YooKassaSubscription.next_payment_date <= (now or datetime.utcnow()),
+                    YooKassaSubscription.next_payment_date <= (now or utc_now_naive()),
                 )
                 .order_by(YooKassaSubscription.next_payment_date, YooKassaSubscription.id)
             )
@@ -444,7 +445,7 @@ async def prepare_attempt(
         if existing is not None:
             return existing
         subscription.is_processing = True
-        subscription.last_attempt_at = datetime.utcnow()
+        subscription.last_attempt_at = utc_now_naive()
     elif not intent.get("legacy"):
         existing = await find_open_checkout_attempt(session, user.id, intent.get("checkout_fingerprint"))
         if existing is not None:
@@ -524,7 +525,7 @@ async def fail_attempt_subscription(session: AsyncSession, subscription_id: int,
     if subscription is None:
         return
     subscription.retry_count = int(subscription.retry_count or 0) + 1
-    subscription.next_payment_date, subscription.last_attempt_at = next_payment_date, datetime.utcnow()
+    subscription.next_payment_date, subscription.last_attempt_at = next_payment_date, utc_now_naive()
     subscription.is_processing, subscription.last_payment_id = False, None
     await session.flush()
 
@@ -543,7 +544,7 @@ async def update_subscription_schedule(
     if is_active is True and not subscription.is_active:
         raise ValueError("Recurring consent must be enabled through the owned-key checkout")
     if is_active is False:
-        subscription.is_active, subscription.canceled_at = False, datetime.utcnow()
+        subscription.is_active, subscription.canceled_at = False, utc_now_naive()
     if next_payment_date is not None:
         subscription.next_payment_date = next_payment_date
     if period_days is not None:
@@ -730,7 +731,7 @@ async def transfer_recurring_user_data(session: AsyncSession, src_uid: int, dst_
         await session.execute(
             update(YooKassaSubscription)
             .where(YooKassaSubscription.id.in_([row.id for row in rows if row.id != keep]))
-            .values(is_active=False, canceled_at=datetime.utcnow())
+            .values(is_active=False, canceled_at=utc_now_naive())
         )
     for model in (YooKassaSavedCard, YooKassaSubscription, YooKassaPayment, YooKassaLog, YooKassaAutopayAttempt):
         await session.execute(update(model).where(model.user_id == src_uid).values(user_id=dst_uid))

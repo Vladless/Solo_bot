@@ -3,7 +3,7 @@ import re
 from fastapi import APIRouter, Depends, HTTPException, Path, Request, Response
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel
-from sqlalchemy import String, func, select
+from sqlalchemy import ColumnElement, String, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from api.depends import (
@@ -46,6 +46,7 @@ from database.models import (
     WebNotification,
 )
 from database.referrals import get_referral_stats
+from database.timestamps import utc_now_naive
 from database.web_notifications import count_unread_for_identity
 from logger import logger
 from services.formatting import cashback_history_purpose
@@ -157,10 +158,8 @@ async def onboarding_complete(
     identity=Depends(verify_identity_token),
 ):
     """Отмечает, что админ прошёл/скипнул онбординг-тур."""
-    from datetime import datetime as _dt
-
     if identity.onboarding_completed_at is None:
-        identity.onboarding_completed_at = _dt.utcnow()
+        identity.onboarding_completed_at = utc_now_naive()
     return IdentityResponse.model_validate(identity)
 
 
@@ -185,14 +184,12 @@ async def onboarding_set_stage(
     identity=Depends(verify_identity_token),
 ):
     """Переводит админа на указанный этап онбординга."""
-    from datetime import datetime as _dt
-
     stage = str(body.get("stage") or "").strip()
     if stage not in _ONBOARDING_STAGES:
         raise HTTPException(status_code=400, detail="Неизвестный этап онбординга")
     identity.onboarding_stage = stage
     if stage == "done" and identity.onboarding_completed_at is None:
-        identity.onboarding_completed_at = _dt.utcnow()
+        identity.onboarding_completed_at = utc_now_naive()
     return IdentityResponse.model_validate(identity)
 
 
@@ -217,7 +214,7 @@ async def auth_summary(
             logger.warning("[Site:Account] Сводка аккаунта собрана не полностью: {}", exc)
             return default
 
-    async def _count(model, *conds) -> int:
+    async def _count(model, *conds: ColumnElement[bool]) -> int:
         r = await session.execute(select(func.count()).select_from(model).where(*conds))
         return int(r.scalar_one() or 0)
 

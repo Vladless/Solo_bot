@@ -1,16 +1,24 @@
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from math import isfinite
 from typing import Any
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from database.payments import PAYMENT_CHECKOUT_OPERATION, PAYMENT_CHECKOUT_SNAPSHOT, get_payment_from_db_by_payment_id
+from database.access.resolution import TelegramId, UserId
+from database.payments import (
+    PAYMENT_CHECKOUT_OPERATION,
+    PAYMENT_CHECKOUT_SNAPSHOT,
+    WEB_PAYMENT_METHOD,
+    get_payment_from_db_by_payment_id,
+    resolve_payment_creation_owner,
+)
 from database.temporary_data import create_temporary_data
 from hooks.hooks import run_hooks
 from logger import logger
 from services.errors import ServiceError
 from services.payments.checkout_snapshot import capture_payment_checkout
+from services.payments.web_methods import issue_web_payment, resolve_web_method
 from services.payments.yookassa.amounts import (
     YOOKASSA_AMOUNTS,
     YOOKASSA_PROVIDERS,
@@ -30,6 +38,9 @@ class PaymentLinkRequest:
     failure_url: str | None = None
     metadata: dict[str, Any] | None = None
     accepted_gross_amount: float | None = None
+    expected_checkout: dict | None = None
+    expected_key_snapshot: dict | None = None
+    provider_input: dict | None = field(default=None, repr=False)
 
 
 @dataclass
@@ -39,6 +50,7 @@ class PaymentLinkResult:
     payment_url: str | None = None
     error: str | None = None
     amount_quote: dict[str, str] | None = None
+    uncertain: bool = False
 
 
 def quote_payment_amount(provider_id: str, amount, currency: str = "RUB") -> dict[str, str]:
@@ -84,6 +96,11 @@ def register_payment_creator(provider_id: str, creator: PaymentLinkCreator) -> N
     """Регистрирует создателя платёжной ссылки для кассы."""
     key = provider_id.strip().upper()
     _registry[key] = creator
+
+
+def registered_payment_ids() -> tuple[str, ...]:
+    """Возвращает занятые идентификаторы без раскрытия обработчиков."""
+    return tuple(_registry)
 
 
 def log_registered_creators() -> None:
@@ -135,7 +152,7 @@ async def create_payment_link(
         register_payment_creator("YOOKASSA_AUTOPAY", create_link)
         register_payment_creator("YOOKASSA_AUTOPAY_WEB", create_link)
     creator = _registry.get(provider_key)
-    if not creator:
+    if not creator and request.provider_input is None:
         return PaymentLinkResult(
             success=False,
             error=f"Провайдер не найден или не поддерживает ссылку: {provider_key}",
@@ -149,6 +166,18 @@ async def create_payment_link(
     currency = (request.currency or "RUB").strip().upper()
     try:
         metadata = dict(request.metadata or {})
+        metadata.pop(WEB_PAYMENT_METHOD, None)
+        owner = request.legacy_user_ref
+        method = None
+        if request.provider_input is not None:
+            flow = str(metadata.get("payment_flow") or "balance_topup").strip().lower()
+            method, provider_input = await resolve_web_method(
+                provider_key, request.provider_input, flow=flow, amount_rub=amount, currency=currency
+            )
+            owner = (
+                await resolve_payment_creation_owner(session, owner) if isinstance(owner, TelegramId) else UserId(owner)
+            )
+            metadata["payment_flow"] = flow
         metadata.pop(YOOKASSA_AMOUNTS, None)
         if provider_key in YOOKASSA_PROVIDERS:
             from core.settings.payments_config import PAYMENTS_CONFIG
@@ -169,7 +198,33 @@ async def create_payment_link(
             "KASSA2328",
             "PAYRED",
         }:
-            metadata = await capture_payment_checkout(session, request.legacy_user_ref, metadata)
+            metadata = await capture_payment_checkout(session, owner, metadata)
+            operation = metadata.get(PAYMENT_CHECKOUT_OPERATION) or {}
+            if (
+                request.expected_checkout is not None
+                and metadata.get(PAYMENT_CHECKOUT_SNAPSHOT) != request.expected_checkout
+            ) or (
+                request.expected_key_snapshot is not None
+                and operation.get("key_snapshot") != request.expected_key_snapshot
+            ):
+                return PaymentLinkResult(success=False, error="Условия заказа изменились. Повторите расчёт.")
+        if method is not None:
+            try:
+                url, payment_id = await issue_web_payment(
+                    method,
+                    session,
+                    owner,
+                    amount,
+                    currency,
+                    request.success_url,
+                    request.failure_url,
+                    metadata,
+                    provider_input,
+                )
+            except Exception as exc:
+                logger.warning("[Payments] Ошибка создания счёта {} ({})", provider_key, type(exc).__name__)
+                return PaymentLinkResult(success=False, error="Не удалось подтвердить создание счёта", uncertain=True)
+            return PaymentLinkResult(success=True, payment_url=url, payment_id=payment_id)
         url, payment_id = await creator(
             session,
             request.legacy_user_ref,
@@ -190,4 +245,4 @@ async def create_payment_link(
         return PaymentLinkResult(success=False, error=str(e))
     except Exception as e:
         logger.exception(f"[Payments] Ошибка создания ссылки для {provider_key}: {e}")
-        return PaymentLinkResult(success=False, error="Ошибка при создании платёжной ссылки")
+        return PaymentLinkResult(success=False, error="Ошибка при создании платёжной ссылки", uncertain=True)

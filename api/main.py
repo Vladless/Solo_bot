@@ -12,6 +12,11 @@ from starlette.middleware.gzip import GZipMiddleware
 from starlette.responses import Response as StarletteResponse
 from starlette.staticfiles import StaticFiles
 
+from api.depends import (
+    get_session as _get_session,
+    verify_identity_admin as _verify_admin,
+)
+from api.mcp.server import router as mcp_router
 from api.module_routers import register_module_api_routers
 from audit import ensure_api_context, log_api_access, record_api_access_event_background
 from core.client_origin import INVITE_HEADER, ORIGIN_HEADER, UTM_HEADER, ClientOriginMiddleware
@@ -51,6 +56,7 @@ app.add_middleware(
     allow_credentials=_cors_credentials,
     allow_methods=["GET", "POST", "PUT", "DELETE", "PATCH", "OPTIONS"],
     allow_headers=[
+        "Idempotency-Key",
         "X-Identity-Id",
         "X-Token",
         "Content-Type",
@@ -86,7 +92,7 @@ class QuietShutdownMiddleware:
     def __init__(self, app) -> None:
         self.app = app
 
-    async def __call__(self, scope, receive, send):
+    async def __call__(self, scope, receive, send) -> None:
         if scope["type"] == "lifespan":
             await self.app(scope, receive, send)
             return
@@ -94,7 +100,7 @@ class QuietShutdownMiddleware:
         disconnected = False
         started = False
 
-        async def watch(*args, **kwargs):
+        async def watch(*args: object, **kwargs: object):
             nonlocal disconnected
             message = await receive(*args, **kwargs)
             if message.get("type") == "http.disconnect":
@@ -202,6 +208,10 @@ async def security_and_cache_middleware(request: Request, call_next):
     content_type = response.headers.get("content-type", "")
     path = request.url.path
 
+    if path.startswith("/api/web/packs/assets/") and "revision" in request.path_params:
+        response.headers.setdefault("Cache-Control", "no-store")
+        return response
+
     if (
         path.startswith("/api/web/packs/files/")
         and request.method in {"GET", "HEAD"}
@@ -251,7 +261,7 @@ async def security_and_cache_middleware(request: Request, call_next):
             headers["Vary"] = "Cookie"
             headers.pop("content-length", None)
             return StarletteResponse(content=body, status_code=200, headers=headers, media_type=response.media_type)
-        etag = '"' + hashlib.md5(body).hexdigest() + '"'
+        etag = '"' + hashlib.md5(body, usedforsecurity=False).hexdigest() + '"'
         if_none_match = request.headers.get("if-none-match", "")
         client_etags = [t.strip() for t in if_none_match.split(",") if t.strip()]
         if etag in client_etags or if_none_match.strip() == "*":
@@ -333,12 +343,6 @@ async def health():
     return {"status": "ok"}
 
 
-from api.depends import (
-    get_session as _get_session,
-    verify_identity_admin as _verify_admin,
-)
-
-
 @app.get("/api/health/detailed", include_in_schema=False)
 async def health_detailed(
     session: AsyncSession = Depends(_get_session),
@@ -374,6 +378,7 @@ async def health_detailed(
     return checks
 
 
+app.include_router(mcp_router)
 register_module_api_routers(app, api_router, API_VERSION)
 
 _web_uploads_dir = "static/web_uploads"

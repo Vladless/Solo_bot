@@ -7,6 +7,7 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.orm import declarative_base
 
+from services.resource_events import ResourceSession
 from settings.cache_config import UPDATE_STALE_AGE_SEC
 from settings.config import DATABASE_URL, DB_MAX_OVERFLOW, DB_POOL_SIZE, USE_PGBOUNCER
 
@@ -82,6 +83,7 @@ async_session_maker = _MainLoopSessionMaker(
     bind=engine,
     expire_on_commit=False,
     class_=AsyncSession,
+    sync_session_class=ResourceSession,
 )
 
 Base = declarative_base()
@@ -104,7 +106,9 @@ async def isolated_sessionmaker() -> AsyncIterator[async_sessionmaker[AsyncSessi
 
     side_engine = _create_engine()
     try:
-        yield async_sessionmaker(bind=side_engine, expire_on_commit=False, class_=AsyncSession)
+        yield async_sessionmaker(
+            bind=side_engine, expire_on_commit=False, class_=AsyncSession, sync_session_class=ResourceSession
+        )
     finally:
         await side_engine.dispose()
         await close_loop_client()

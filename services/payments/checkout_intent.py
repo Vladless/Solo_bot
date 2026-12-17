@@ -20,9 +20,11 @@ from core.settings.yookassa_autopay_config import YOOKASSA_AUTOPAY_CONFIG
 from database.access.resolution import UserId
 from database.coupons import check_coupon_usage, mark_coupon_used
 from database.keys import get_key_by_server, get_key_by_user_and_email, get_key_for_checkout, save_key_config_with_mode
+from database.payments import gift_order_metadata, trial_order_metadata
+from database.subscription_events import record_subscription_event
 from database.tariffs import get_tariff_by_id
 from database.temporary_data import clear_temporary_data, get_temporary_data
-from database.users import get_balance, get_trial, update_balance
+from database.users import get_balance, get_checkout_balance, get_trial, update_balance
 from services.addons import addon_tariff_config, calc_pack_full_price_rub, get_pack_flags
 from services.clusters import select_cluster
 from services.coupons import resolve_percent_coupon_soft
@@ -31,6 +33,9 @@ from services.gifts import create_gift
 from services.keys import compute_renewal_quote, create_vpn_key_headless, execute_renewal, normalize_expiry_ms
 from services.operations import renew_key_in_cluster
 from services.payments import record_paid_purchase
+from services.payments.addons_receipt import prepare_addons_receipt
+from services.payments.balance_topup_receipt import balance_topup_metadata
+from services.payments.gift_receipt import apply_paid_gift
 from services.renewal_access import resolve_key_renewal_scope
 from services.tariffs import calculate_config_price
 from services.tariffs.cooldown import get_tariff_cooldown_remaining
@@ -63,6 +68,18 @@ def checkout_flow(intent: dict) -> str:
         "waiting_for_addons_payment": "key_addons",
         "waiting_for_gift_payment": "gift_create",
     }.get(state, "balance_topup")
+
+
+def checkout_operation_metadata(checkout: dict | None) -> dict:
+    """Привязывает счёт автоплатежа к веб-заказу до перехода в кассу."""
+    data = (checkout or {}).get("data") or {}
+    if data.get("addons_operation_id"):
+        return {"addons_operation_id": data["addons_operation_id"]}
+    if data.get("gift_create_operation_id"):
+        return gift_order_metadata(data)
+    if data.get("trial_operation_id"):
+        return trial_order_metadata(data)
+    return balance_topup_metadata(data)
 
 
 def checkout_key_snapshot(key) -> dict:
@@ -250,11 +267,25 @@ async def freeze_checkout_intent(
     """Фиксирует условия оплачиваемой операции по серверным ценам."""
     user_id = UserId(user_id)
     meta = copy.deepcopy(metadata or {})
+    if meta.get("balance_topup_operation_id") and (topup := balance_topup_metadata(meta)):
+        return {"state": "balance_topup", "data": topup}
     snapshot = meta.pop("checkout_intent", None)
     if isinstance(snapshot, dict) and isinstance(snapshot.get("data"), dict):
         meta = {**snapshot["data"], **meta}
-    temp = await get_temporary_data(session, user_id)
+    web_addons = "addons_operation_id" in meta
+    web_gift = "gift_create_operation_id" in meta
+    web_trial = "trial_operation_id" in meta
+    bound = web_addons or web_gift or web_trial
+    temp = None if bound else await get_temporary_data(session, user_id)
+    if temp and {"addons_operation_id", "gift_create_operation_id", "trial_operation_id"}.intersection(
+        temp.get("data") or {}
+    ):
+        temp = None
     flow = str(meta.get("payment_flow") or "").strip().lower()
+    if web_trial and (flow != "trial_purchase" or web_addons or web_gift):
+        raise ValidationError("Некорректные данные пробного периода")
+    if web_gift and (flow != "gift_create" or web_addons):
+        raise ValidationError("Некорректные данные покупки подарка")
     if not flow and temp:
         flow = {
             "waiting_for_payment": (temp.get("data") or {}).get("payment_flow", "tariff_purchase"),
@@ -344,7 +375,20 @@ async def freeze_checkout_intent(
         key = await get_key_for_checkout(session, user_id, client_id=data.get("client_id"), email=data.get("email"))
         if not key or key.is_frozen or int(key.tariff_id or 0) != int(tariff_id):
             raise ValidationError("Подписка не найдена")
+        if web_addons and (
+            data.get("addons_key_snapshot") != checkout_key_snapshot(key)
+            or normalize_expiry_ms(key.expiry_time) <= now_ms
+        ):
+            raise ValidationError("Подписка изменилась. Повторите расчёт дополнений.")
         await _freeze_addons(session, data, key, tariff, devices, traffic, now_ms, trusted_legacy=trusted_legacy)
+        if web_addons and (
+            data.get("final_price_rub") != data["cost"]
+            or data.get("total_price_rub") != data["total_price"]
+            or data.get("addons_mode") != data["pack_mode"]
+            or data.get("new_device_limit") != data["target_device_limit"]
+            or data.get("new_traffic_gb") != data["target_traffic_limit"]
+        ):
+            raise ValidationError("Условия заказа изменились. Повторите расчёт дополнений.")
     else:
         await validate_trial_checkout(session, user_id, tariff, flow, enforce_availability=enforce_trial_availability)
         if not trusted_legacy and not await is_tariff_visible_for(session, user_id, tariff):
@@ -406,7 +450,12 @@ async def freeze_checkout_intent(
             data["autopay_amount"] = terms["amount"]
             data["autopay_period_days"] = terms["period_days"]
     cost = int(data.get("cost") or 0)
-    shortfall = max(0, ceil(cost - float(await get_balance(session, user_id))))
+    if web_gift and gift_order_metadata(meta) != gift_order_metadata(data):
+        raise ValidationError("Условия покупки подарка изменились. Повторите расчёт.")
+    if web_trial and trial_order_metadata(meta) != trial_order_metadata(data):
+        raise ValidationError("Условия пробного периода изменились. Повторите расчёт.")
+    balance = await get_checkout_balance(session, user_id) if bound else await get_balance(session, user_id)
+    shortfall = max(0, ceil(cost - float(balance or 0)))
     if not trusted_legacy and float(amount) < shortfall:
         raise InsufficientFundsError("Сумма платежа недостаточна для выбранной операции")
     result = {"state": state, "data": data}
@@ -467,10 +516,13 @@ async def normalize_legacy_checkout_intent(
 
 
 async def _freeze_addons(session, data, key, tariff, devices, traffic, now_ms, *, trusted_legacy=False):
+    web_addons = "addons_operation_id" in data
     pack_flags = get_pack_flags()
     pack_devices, pack_traffic, pack_mode = pack_flags
     cur_devices = key.current_device_limit if key.current_device_limit is not None else key.selected_device_limit
     cur_traffic = resolve_key_traffic_limit_gb(checkout_key_snapshot(key), tariff)
+    if web_addons and cur_devices is None:
+        cur_devices = tariff.get("device_limit")
     if trusted_legacy:
         cfg = normalize_tariff_config(tariff)
         has_device = bool(cfg.get("device_options")) and (not pack_mode or pack_devices)
@@ -498,6 +550,9 @@ async def _freeze_addons(session, data, key, tariff, devices, traffic, now_ms, *
         keep_existing_devices = not pack_mode and devices is not None and devices == cur_devices
         has_device = bool(cfg["device_options"]) or (keep_existing_devices and devices != tariff.get("device_limit"))
         has_traffic = bool(cfg["traffic_options_gb"])
+    if web_addons:
+        has_device = has_device and data.get("include_device") is True and devices is not None
+        has_traffic = has_traffic and data.get("include_traffic") is True and traffic is not None
     base = int(calculate_config_price(tariff, cur_devices, cur_traffic))
     if pack_mode:
         extra = calc_pack_full_price_rub(tariff, has_device, has_traffic, devices, traffic)
@@ -505,7 +560,11 @@ async def _freeze_addons(session, data, key, tariff, devices, traffic, now_ms, *
         if MODES_CONFIG.get("KEY_ADDONS_RECALC_PRICE", TARIFFS_CONFIG.get("KEY_ADDONS_RECALC_PRICE", False)):
             duration_ms = max(1, int(tariff.get("duration_days") or 30) * 86400000)
             remaining_ms = min(duration_ms, max(0, normalize_expiry_ms(key.expiry_time) - now_ms))
-            extra = ceil(extra * remaining_ms / duration_ms)
+            if web_addons:
+                duration = max(1, duration_ms // 1000)
+                extra = (extra * (remaining_ms // 1000) + duration - 1) // duration
+            else:
+                extra = ceil(extra * remaining_ms / duration_ms)
         effective_devices, traffic_bytes = await get_effective_limits_for_key(
             session,
             int(tariff["id"]),
@@ -515,11 +574,17 @@ async def _freeze_addons(session, data, key, tariff, devices, traffic, now_ms, *
         )
         effective_traffic = int(traffic_bytes / GB) if traffic_bytes else 0
         if has_device and devices is not None:
-            effective_devices = 0 if devices <= 0 or not effective_devices else int(effective_devices) + devices
+            if web_addons and cur_devices is None:
+                effective_devices = devices
+            else:
+                effective_devices = 0 if devices <= 0 or not effective_devices else int(effective_devices) + devices
         if has_traffic and traffic is not None:
-            effective_traffic = 0 if traffic <= 0 or effective_traffic <= 0 else effective_traffic + traffic
+            if web_addons and cur_traffic is None:
+                effective_traffic = traffic
+            else:
+                effective_traffic = 0 if traffic <= 0 or effective_traffic <= 0 else effective_traffic + traffic
     else:
-        target_devices = devices if has_device else None
+        target_devices = devices if has_device else (cur_devices if web_addons else None)
         target_traffic = traffic if has_traffic and traffic is not None else cur_traffic
         total = int(calculate_config_price(tariff, target_devices, target_traffic))
         extra = max(0, total - base)
@@ -571,8 +636,24 @@ async def apply_checkout_intent(
     state = intent.get("state")
     if state == "balance_topup" or not state:
         return None
+    web_trial = "trial_operation_id" in data
+    if web_trial and (
+        state != "waiting_for_payment"
+        or data.get("payment_flow") != "trial_purchase"
+        or data.get("required_amount") != paid_amount
+    ):
+        raise ValidationError("Счёт не соответствует пробному периоду")
+    if "gift_create_operation_id" in data:
+        if state not in {"waiting_for_gift_payment", "waiting_for_payment"}:
+            raise ValidationError("Некорректный вид операции для покупки подарка")
+        receipt = await apply_paid_gift(session, user_id, data, paid_amount)
+        if result_sink is not None:
+            result_sink["gift"] = {"gift_id": receipt.gift_id, **receipt.details}
+        return None
+    if state == "waiting_for_addons_payment" and "addons_operation_id" in data:
+        return await apply_paid_addons(session, user_id, intent, paid_amount)
     cost = int(data.get("cost") or 0)
-    if float(await get_balance(session, user_id)) < cost:
+    if not web_trial and float(await get_balance(session, user_id)) < cost:
         raise InsufficientFundsError("Средства для завершения оплаченной операции недоступны")
     flow = data.get("payment_flow")
     client_id = None
@@ -642,6 +723,7 @@ async def apply_checkout_intent(
             forced_client_id=data["created_client_id"],
             forced_email=data["created_email"],
             is_trial=flow == "trial_purchase",
+            **({"trial_order": data} if web_trial else {}),
         )
         client_id = result.client_id
     else:
@@ -655,8 +737,66 @@ async def apply_checkout_intent(
     return client_id
 
 
-async def _apply_addons(session, user_id, data):
-    key = await get_key_by_user_and_email(session, UserId(user_id), data["email"])
+async def apply_paid_addons(session: AsyncSession, user_id: UserId, intent: dict, amount: float) -> str:
+    """Применяет оплаченную веб-докупку по согласованному снимку подписки."""
+    async with session.begin_nested():
+        receipt = await prepare_addons_receipt(session, user_id, amount, intent)
+        if receipt.balance_rub is not None:
+            return receipt.client_id
+        data = intent["data"]
+        key = await get_key_for_checkout(session, user_id, client_id=receipt.client_id, email=data["email"])
+        if (
+            key is None
+            or key.is_frozen
+            or checkout_key_snapshot(key) != intent["key_snapshot"]
+            or normalize_expiry_ms(key.expiry_time) <= int(datetime.now(UTC).timestamp() * 1000)
+        ):
+            raise ValidationError("Подписка изменилась после создания счёта")
+        devices = data.get("include_device") is True and data.get("selected_device_limit") is not None
+        traffic = data.get("include_traffic") is True and data.get("selected_traffic_gb") is not None
+        if not (devices or traffic):
+            raise ValidationError("Не выбраны дополнения для подписки")
+        coupon_id = _optional_int(data.get("coupon_id"))
+        if coupon_id is not None and await check_coupon_usage(session, coupon_id, user_id):
+            raise ValidationError("Купон уже использован")
+        await _apply_addons(
+            session,
+            user_id,
+            {
+                **data,
+                "cost": receipt.charged_rub,
+                "total_price": data["total_price_rub"],
+                "pack_mode": data["addons_mode"],
+                "target_device_limit": receipt.new_device_limit,
+                "target_traffic_limit": receipt.new_traffic_gb,
+                "new_expiry_time": normalize_expiry_ms(key.expiry_time),
+                "has_device_choice": devices,
+                "has_traffic_choice": traffic,
+                "selected_traffic_limit_gb": data.get("selected_traffic_gb"),
+            },
+            locked_key=key,
+        )
+        if coupon_id is not None:
+            await mark_coupon_used(session, coupon_id, user_id)
+        await record_subscription_event(
+            session,
+            event_type="addons",
+            user_id=user_id,
+            client_id=receipt.client_id,
+            tariff_id=receipt.tariff_id,
+            server_id=key.server_id,
+            price_rub=receipt.charged_rub,
+            expiry_time=key.expiry_time,
+            source=client_origin(),
+        )
+        receipt.balance_rub = await get_checkout_balance(session, user_id)
+        session.add(receipt)
+        await session.flush()
+        return receipt.client_id
+
+
+async def _apply_addons(session, user_id, data, *, locked_key=None):
+    key = locked_key or await get_key_by_user_and_email(session, UserId(user_id), data["email"])
     if not key or key.client_id != data["client_id"]:
         raise ValidationError("Подписка не найдена у владельца платежа")
     tariff = await get_tariff_by_id(session, int(data["tariff_id"]))
@@ -673,6 +813,16 @@ async def _apply_addons(session, user_id, data):
         if preserved_traffic is None:
             preserved_traffic = resolve_key_traffic_limit_gb(checkout_key_snapshot(key), tariff)
         traffic_limit_gb = int(preserved_traffic or 0)
+    if locked_key is not None:
+        devices = key.current_device_limit if key.current_device_limit is not None else key.selected_device_limit
+        if devices is None:
+            devices = tariff.get("device_limit")
+        if traffic_limit_gb != data["target_traffic_limit"] or (
+            not data["has_device_choice"] and int(devices or 0) != data["target_device_limit"]
+        ):
+            raise ValidationError("Лимиты подписки изменились после создания счёта")
+        if await update_balance(session, user_id, -int(data["cost"])) is None:
+            raise InsufficientFundsError("Недостаточно средств для дополнений")
     succeeded = await renew_key_in_cluster(
         cluster_id=key.server_id,
         email=key.email,
@@ -689,7 +839,7 @@ async def _apply_addons(session, user_id, data):
     )
     if not succeeded:
         raise ValidationError("Не удалось применить оплаченные дополнения")
-    if await update_balance(session, user_id, -int(data["cost"])) is None:
+    if locked_key is None and await update_balance(session, user_id, -int(data["cost"])) is None:
         raise InsufficientFundsError("Недостаточно средств для дополнений")
     await save_key_config_with_mode(
         session=session,
@@ -704,6 +854,8 @@ async def _apply_addons(session, user_id, data):
         has_device_choice=bool(data["has_device_choice"]),
         has_traffic_choice=bool(data["has_traffic_choice"]) and data.get("include_traffic") is not False,
         config_mode="pack" if data.get("pack_mode") else "addon",
+        user_id=user_id if locked_key is not None else None,
+        preserve_devices=locked_key is not None and not data["has_device_choice"],
     )
     await record_paid_purchase(session, user_id, int(data["cost"]), "key_addons", key.client_id)
     return key.client_id

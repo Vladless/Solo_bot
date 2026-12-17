@@ -1,4 +1,4 @@
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict
 
 
 class ServerBase(BaseModel):
@@ -16,8 +16,7 @@ class ServerBase(BaseModel):
 class ServerResponse(ServerBase):
     id: int
 
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
 
 
 class ServerUpdate(BaseModel):
@@ -31,5 +30,4 @@ class ServerUpdate(BaseModel):
     tariff_group: str | None = None
     enabled: bool | None = None
 
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)

@@ -1,5 +1,3 @@
-from datetime import datetime
-
 from sqlalchemy import and_, delete, func, not_, or_, select, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -37,8 +35,10 @@ from database.models import (
 from database.overpay_autopay import delete_recurring_user_data as delete_overpay_recurring_user_data
 from database.partners import delete_partner_user_data
 from database.payhot_autopay import delete_recurring_user_data as delete_payhot_recurring_user_data
+from database.timestamps import utc_now_naive
 from database.yookassa_autopay import delete_recurring_user_data
 from logger import logger
+from services.resource_events import defer_resource_change, write_resource_rows
 from settings.cache_config import (
     BALANCE_CACHE_TTL_SEC,
     PREFERRED_CURRENCY_CACHE_TTL_SEC,
@@ -90,7 +90,7 @@ async def add_user(
             language_code=language_code,
             is_bot=is_bot,
             source_code=source_code,
-            source_assigned_at=datetime.utcnow() if source_code else None,
+            source_assigned_at=utc_now_naive() if source_code else None,
             source_on_signup=new_for_source,
             signup_invites=registration,
         )
@@ -154,6 +154,7 @@ async def update_balance(
             logger.info(f"[DB] Баланс пользователя id={uid} не изменён: пользователь не найден")
         return None
     logger.info(f"[DB] Баланс пользователя id={uid} обновлён: {new_balance - amount} → {new_balance}")
+    defer_resource_change(session, "core.balance", user_id=uid)
     refs = {uid, u.tg_id} - {None}
     defer_purge(
         session,
@@ -205,14 +206,18 @@ async def get_balance(session: AsyncSession, legacy_user_ref: int) -> float:
     return value
 
 
-async def get_locked_balance(session: AsyncSession, user_id: UserId) -> float | None:
-    """Читает актуальный баланс под блокировкой клиента."""
+async def get_checkout_balance(session: AsyncSession, user_id: UserId, *, lock: bool = False) -> float | None:
+    """Читает остаток для расчёта без округления и кеша."""
     if not isinstance(user_id, UserId):
         raise TypeError("Expected UserId")
-    value = await session.scalar(
-        select(func.coalesce(User.balance, 0.0)).where(User.id == int(user_id)).with_for_update()
-    )
+    statement = select(func.coalesce(User.balance, 0.0)).where(User.id == int(user_id))
+    value = await session.scalar(statement.with_for_update() if lock else statement)
     return float(value) if value is not None else None
+
+
+async def get_locked_balance(session: AsyncSession, user_id: UserId) -> float | None:
+    """Читает актуальный баланс под блокировкой клиента."""
+    return await get_checkout_balance(session, user_id, lock=True)
 
 
 async def set_user_balance(
@@ -226,6 +231,7 @@ async def set_user_balance(
     uid = u.id
     balance = float(balance)
     await session.execute(update(User).where(User.id == uid).values(balance=balance))
+    defer_resource_change(session, "core.balance", user_id=uid)
     defer_purge(
         session,
         *(
@@ -257,7 +263,8 @@ async def get_user_preferred_currency(session: AsyncSession, tg_id: int) -> str 
 async def mark_trial_started_if_eligible(session: AsyncSession, tg_id: int) -> None:
     """Отмечает начало ещё не использованного пробного периода."""
     field = User.id if isinstance(tg_id, UserId) else User.tg_id
-    await session.execute(update(User).where(field == tg_id, User.trial.in_([0, -1])).values(trial=1))
+    stmt = update(User).where(field == tg_id, User.trial.in_([0, -1])).values(trial=1)
+    await write_resource_rows(session, stmt, User.id, "core.summary")
 
 
 async def update_trial(session: AsyncSession, legacy_user_ref: int, status: int):
@@ -266,6 +273,7 @@ async def update_trial(session: AsyncSession, legacy_user_ref: int, status: int)
         return
     uid = u.id
     await session.execute(update(User).where(User.id == uid).values(trial=status))
+    defer_resource_change(session, "core.summary", user_id=uid)
     refs = [uid] if u.tg_id is None else [uid, u.tg_id]
     keys = [
         key
@@ -294,6 +302,8 @@ async def grant_extended_trial_for_users(session: AsyncSession, user_ids: list[i
             .returning(User.id, User.tg_id)
         )
     ).all()
+    for uid, _ in rows:
+        defer_resource_change(session, "core.summary", user_id=uid)
     keys = [
         key
         for uid, tg_id in rows
@@ -350,7 +360,7 @@ async def upsert_user(
     only_if_exists: bool = False,
 ) -> dict | None:
     """Создаёт пользователя или обновляет поля профиля."""
-    now = datetime.utcnow()
+    now = utc_now_naive()
     returning_cols = list(User.__table__.c)
 
     if only_if_exists:
@@ -553,7 +563,7 @@ async def upsert_source_if_empty(
         .values(
             tg_id=tg_id,
             source_code=source_code,
-            source_assigned_at=datetime.utcnow(),
+            source_assigned_at=utc_now_naive(),
             source_on_signup=is_signup,
             signup_invites=registration,
         )
@@ -606,7 +616,7 @@ async def set_source_if_empty(
     res = await session.execute(
         update(User)
         .where(User.id == int(user_id), User.source_code.is_(None))
-        .values(source_code=source_code, source_assigned_at=datetime.utcnow(), source_on_signup=on_signup)
+        .values(source_code=source_code, source_assigned_at=utc_now_naive(), source_on_signup=on_signup)
         .returning(User.id)
     )
     if res.scalar_one_or_none() is None:

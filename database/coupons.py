@@ -1,11 +1,10 @@
-from datetime import datetime
-
 from sqlalchemy import and_, case, delete, func, insert, or_, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from database.access.resolution import UserId, resolve_user_optional
 from database.models import Coupon, CouponHold, CouponUsage
+from database.timestamps import utc_now_naive
 from logger import logger
 
 
@@ -98,13 +97,13 @@ async def delete_coupon(session: AsyncSession, code: str) -> bool:
     coupon = result.scalar_one_or_none()
 
     if not coupon:
-        logger.info(f"❌ Купон {code} не найден")
+        logger.info("Купон не найден")
         return False
 
     await session.execute(delete(CouponUsage).where(CouponUsage.coupon_id == coupon.id))
 
     await session.delete(coupon)
-    logger.info(f"🗑 Купон {code} удалён вместе с его использованиями")
+    logger.info("Удалён купон ID {} вместе с его использованиями", coupon.id)
     return True
 
 
@@ -131,7 +130,7 @@ async def create_coupon_usage(session: AsyncSession, coupon_id: int, user_id: in
             coupon_id=coupon_id,
             user_id=uid,
             tg_id=u.tg_id,
-            used_at=datetime.utcnow(),
+            used_at=utc_now_naive(),
         )
         .on_conflict_do_nothing(index_elements=["coupon_id", "user_id"])
     )
@@ -235,10 +234,10 @@ async def set_coupon_hold(session: AsyncSession, legacy_user_ref: int, coupon_id
         return False
     stmt = (
         pg_insert(CouponHold)
-        .values(user_id=int(u.id), coupon_id=int(coupon_id), created_at=datetime.utcnow())
+        .values(user_id=int(u.id), coupon_id=int(coupon_id), created_at=utc_now_naive())
         .on_conflict_do_update(
             index_elements=["user_id"],
-            set_={"coupon_id": int(coupon_id), "created_at": datetime.utcnow()},
+            set_={"coupon_id": int(coupon_id), "created_at": utc_now_naive()},
         )
     )
     await session.execute(stmt)

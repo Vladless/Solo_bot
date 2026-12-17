@@ -1,6 +1,6 @@
 import asyncio
 
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -22,8 +22,8 @@ from database.keys import (
 from database.models import Key
 from database.tariffs import get_active_tariff_by_id
 from logger import (
-    CLOGGER as logger,
     PANEL_REMNA,
+    colored_logger as logger,
 )
 from panels.remnawave_runtime import invalidate_remnawave_profile, with_remnawave_api
 from services.clusters import ALLOWED_GROUP_CODES, select_cluster
@@ -139,7 +139,7 @@ async def update_key_on_cluster(
             logger.warning(f"[Update] Нет серверов после фильтрации по спецгруппам в кластере {cluster_id}")
             raise ValueError(f"Нет серверов для перевыпуска в кластере {cluster_id}")
 
-        expire_iso = datetime.utcfromtimestamp(expiry_time / 1000).replace(tzinfo=timezone.utc).isoformat()
+        expire_iso = datetime.fromtimestamp(expiry_time / 1000, UTC).isoformat()
 
         remnawave_servers = [s for s in cluster if s.get("panel_type", "3x-ui").lower() == "remnawave"]
         xui_servers = [s for s in cluster if s.get("panel_type", "3x-ui").lower() == "3x-ui"]

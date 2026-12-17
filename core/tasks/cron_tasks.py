@@ -122,6 +122,7 @@ async def cleanup_web_analytics_job() -> None:
     from database.models import KeyTrafficHistory
     from database.models.web import WebErrorReport, WebFlowEvent, WebPageView
     from database.polls import cleanup_pending_answers
+    from database.web_flow_bookmark import cleanup_expired_bookmarks
 
     now = datetime.now(_tz.utc)
     analytics_cutoff = now - timedelta(days=WEB_ANALYTICS_RETENTION_DAYS)
@@ -146,6 +147,7 @@ async def cleanup_web_analytics_job() -> None:
                 session, sa_delete(WebFlowEvent).where(WebFlowEvent.created_at < analytics_cutoff)
             ),
         ),
+        ("flow_bookmarks", lambda session: cleanup_expired_bookmarks(session, limit=1000)),
         (
             "error_reports",
             lambda session: rows_deleted(
@@ -270,15 +272,15 @@ def snapshot_subscription_metrics_process_runner() -> None:
 
 async def anomaly_check_job() -> None:
     """Утренняя проверка аномалий: высокий процент отказов платежей и всплеск оттока."""
-    from datetime import datetime, timedelta
+    from datetime import timedelta
 
     from sqlalchemy import func, select
 
     from database.models import Payment, SubscriptionEvent
+    from database.timestamps import utc_now_naive
 
-    now = datetime.utcnow()
-    y_start = datetime(now.year, now.month, now.day) - timedelta(days=1)
-    y_end = y_start + timedelta(days=1)
+    y_end = utc_now_naive().replace(hour=0, minute=0, second=0, microsecond=0)
+    y_start = y_end - timedelta(days=1)
     alerts: list[str] = []
     async with async_session_maker() as session:
         try:

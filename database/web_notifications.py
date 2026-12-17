@@ -1,6 +1,8 @@
 import inspect
+import re
 
 from datetime import UTC, datetime
+from html import unescape
 from types import SimpleNamespace
 
 from sqlalchemy import delete, func, select, update
@@ -11,15 +13,33 @@ from core.redis_cache import cache_delete, cache_delete_pattern, cache_get, cach
 from database.access.resolution import UserId, public_tg_id, resolve_user_optional
 from database.models import User, WebNotification, WebPushSubscription
 from logger import logger
+from services.resource_events import defer_resource_change
+from utils.custom_emojis import strip_emoji_markers
 
 
 _NOTIF_LIST_TTL_SEC = 30
 _NOTIF_UNREAD_TTL_SEC = 60
+_TELEGRAM_TAG = re.compile(
+    r"""</?(?:b|strong|i|em|u|ins|s|strike|del|code|pre|blockquote|a|span|tg-spoiler|tg-emoji|tg-time|br)"""
+    r"""(?:\s(?:[^<>"']|"[^"]*"|'[^']*')*)?/?>""",
+    re.IGNORECASE,
+)
 
 
-async def _invalidate_notif_cache(identity_id: str | None) -> None:
+def notification_text(text: str, *, stored: bool = False) -> str:
+    """Готовит текст для сайта и push, включая старые записи с метками."""
+    if stored and strip_emoji_markers(text) == text:
+        return text
+    plain = _TELEGRAM_TAG.sub(lambda tag: "\n" if tag[0].lower().startswith("<br") else "", text)
+    plain = re.sub(r"&(?:#[0-9]+|#[xX][0-9a-fA-F]+|[a-zA-Z]+);", lambda entity: unescape(entity[0]), plain)
+    return strip_emoji_markers(plain).strip()
+
+
+async def _invalidate_notif_cache(session: AsyncSession, identity_id: str | None, changed: bool) -> None:
     if not identity_id:
         return
+    if changed:
+        defer_resource_change(session, "core.notifications", identity_id=identity_id)
     await cache_delete(cache_key("notif_unread", identity_id))
     await cache_delete_pattern(cache_key("notif_list", identity_id, "*"))
 
@@ -33,7 +53,7 @@ async def upsert_push_subscription(
     keys_json: dict,
 ) -> WebPushSubscription:
     """Сохраняет push-подписку по уникальному endpoint."""
-    from services.web_push import validate_push_endpoint
+    from services.web.push import validate_push_endpoint
 
     endpoint = validate_push_endpoint(endpoint)
     stmt = (
@@ -141,7 +161,7 @@ async def count_unread_for_identity(
         .select_from(WebNotification)
         .where(
             WebNotification.identity_id == identity_id,
-            WebNotification.read is False,
+            WebNotification.read.is_(False),
         )
     )
     count = result.scalar() or 0
@@ -157,11 +177,11 @@ async def mark_all_read_for_identity(
         update(WebNotification)
         .where(
             WebNotification.identity_id == identity_id,
-            WebNotification.read is False,
+            WebNotification.read.is_(False),
         )
         .values(read=True)
     )
-    await _invalidate_notif_cache(identity_id)
+    await _invalidate_notif_cache(session, identity_id, bool(result.rowcount))
     return result.rowcount
 
 
@@ -179,7 +199,7 @@ async def mark_one_read_for_identity(
         )
         .values(read=True)
     )
-    await _invalidate_notif_cache(identity_id)
+    await _invalidate_notif_cache(session, identity_id, bool(result.rowcount))
     return (result.rowcount or 0) > 0
 
 
@@ -197,7 +217,7 @@ async def delete_one_for_identity(
             WebNotification.id == notification_id,
         )
     )
-    await _invalidate_notif_cache(identity_id)
+    await _invalidate_notif_cache(session, identity_id, bool(result.rowcount))
     return (result.rowcount or 0) > 0
 
 
@@ -208,7 +228,7 @@ async def delete_all_for_identity(
     from sqlalchemy import delete as sql_delete
 
     result = await session.execute(sql_delete(WebNotification).where(WebNotification.identity_id == identity_id))
-    await _invalidate_notif_cache(identity_id)
+    await _invalidate_notif_cache(session, identity_id, bool(result.rowcount))
     return result.rowcount or 0
 
 
@@ -234,17 +254,18 @@ async def create_notification(
     if inspect.isawaitable(add_result):
         await add_result
     await session.flush()
-    await _invalidate_notif_cache(identity_id)
+    await _invalidate_notif_cache(session, identity_id, True)
     return notif
 
 
 class _SafeFormatDict(dict):
-    def __missing__(self, key):
+    def __missing__(self, key: str) -> str:
         return "{" + key + "}"
 
 
 def _render_template(template: str, **kwargs: object) -> str:
     """Подставляет известные переменные в шаблон."""
+    template = strip_emoji_markers(template)
     try:
         return template.format_map(_SafeFormatDict({k: str(v) for k, v in kwargs.items() if v is not None}))
     except Exception:
@@ -324,12 +345,12 @@ async def notify_web(
         resolved_title = title
         if resolved_title is None and title_key:
             resolved_title = _render_template(_get_web_config_str(title_key, ""), **vars_)
-        resolved_title = resolved_title or type
+        resolved_title = notification_text(resolved_title or "") or type
 
         resolved_message = message
         if resolved_message is None and msg_key:
             resolved_message = _render_template(_get_web_config_str(msg_key, ""), **vars_)
-        resolved_message = resolved_message or ""
+        resolved_message = notification_text(resolved_message or "")
 
         notif = await create_notification(
             session,
@@ -342,7 +363,7 @@ async def notify_web(
         )
 
         try:
-            from services.web_push import push_enabled, send_push_to_many
+            from services.web.push import push_enabled, send_push_to_many
 
             if push_enabled():
                 subs = await get_push_subscriptions_by_identity(session, identity_id, user_id=notif_user_id)

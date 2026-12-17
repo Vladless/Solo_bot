@@ -1,3 +1,5 @@
+from urllib.parse import urlencode
+
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -5,6 +7,7 @@ from database.models import Admin, Identity, Ticket, TicketMessage
 from database.tickets import get_ticket_delivery_identity
 from database.users import get_billing_user_id_for_identity
 from database.web_notifications import create_notification
+from logger import logger
 from settings import config
 
 from .events import publish_client_ticket_changed
@@ -47,7 +50,7 @@ async def _webpush_agents(session: AsyncSession, agent_tgs: list[int], title: st
     if not agent_tgs:
         return
     try:
-        from services.web_push import push_enabled, send_push_to_many
+        from services.web.push import push_enabled, send_push_to_many
 
         if not push_enabled():
             return
@@ -60,26 +63,26 @@ async def _webpush_agents(session: AsyncSession, agent_tgs: list[int], title: st
                 sub_infos.append({"endpoint": s.endpoint, "keys": s.keys_json})
         if sub_infos:
             await send_push_to_many(sub_infos, title=title, body=body, url="/support", tag="ticket-new")
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.warning("[Tickets] Не удалось отправить push операторам ({})", type(exc).__name__)
 
 
 async def _client_ticket_href(session: AsyncSession, ticket_id: str) -> str:
     """Определяет адрес переписки в кабинете клиента."""
     try:
-        from database.web_layout import block_location_href, find_block_locations, support_block_types
+        from database.web_layout import block_location_href, find_navigation_locations
 
-        locations = await find_block_locations(session, support_block_types())
+        locations = await find_navigation_locations(session, "support")
         if locations:
-            return block_location_href(locations[0], {"ticket": ticket_id})
-    except Exception:
-        pass
-    return "/dashboard/notifications"
+            return block_location_href(locations[0], {"ticket": ticket_id, "intent": "support"})
+    except Exception as exc:
+        logger.debug("[Tickets] Не удалось найти страницу поддержки ({})", type(exc).__name__)
+    return "/dashboard/notifications?" + urlencode({"ticket": ticket_id, "intent": "support"})
 
 
 async def _webpush_client(session: AsyncSession, identity_id: str, title: str, body: str, url: str) -> None:
     try:
-        from services.web_push import push_enabled, send_push_to_many
+        from services.web.push import push_enabled, send_push_to_many
 
         if not push_enabled():
             return
@@ -90,8 +93,8 @@ async def _webpush_client(session: AsyncSession, identity_id: str, title: str, b
             return
         sub_infos = [{"endpoint": s.endpoint, "keys": s.keys_json} for s in subs]
         await send_push_to_many(sub_infos, title=title, body=body, url=url, tag="ticket-reply")
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.warning("[Tickets] Не удалось отправить push клиенту ({})", type(exc).__name__)
 
 
 async def _email_client_reply(client: Identity, ticket: Ticket, body: str, *, session: AsyncSession) -> None:
@@ -106,8 +109,8 @@ async def _email_client_reply(client: Identity, ticket: Ticket, body: str, *, se
         await send_support_reply_email(
             email, ticket.id.split("-")[0][:8], body or "Новый ответ по вашему обращению", session=session
         )
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.warning("[Tickets] Не удалось отправить письмо об ответе ({})", type(exc).__name__)
 
 
 async def notify_client_of_reply(session: AsyncSession, *, ticket: Ticket, msg: TicketMessage) -> None:

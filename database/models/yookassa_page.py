@@ -1,7 +1,7 @@
-from datetime import datetime
-
 from sqlalchemy import BigInteger, Column, DateTime, ForeignKey, Index, String
 from sqlalchemy.dialects.postgresql import JSONB
+
+from database.timestamps import utc_now_naive
 
 from ._base import Base, DictLikeMixin
 
@@ -15,5 +15,5 @@ class YooKassaPageIntent(DictLikeMixin, Base):
     invoice = Column(JSONB, nullable=False)
     methods = Column(JSONB, nullable=False)
     attempts = Column(JSONB, nullable=False, default=dict)
-    created_at = Column(DateTime, nullable=False, default=datetime.utcnow)
+    created_at = Column(DateTime, nullable=False, default=utc_now_naive)
     expires_at = Column(DateTime, nullable=False)

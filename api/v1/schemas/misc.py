@@ -1,6 +1,6 @@
 from datetime import datetime
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from database.access.resolution import public_tg_id
 
@@ -20,8 +20,7 @@ class PaymentResponse(PaymentBase):
 
     _public_tg_id = field_validator("tg_id")(public_tg_id)
 
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
 
 
 class ReferralResponse(BaseModel):
@@ -29,8 +28,7 @@ class ReferralResponse(BaseModel):
     referrer_user_id: int
     reward_issued: bool = False
 
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
 
 
 class NotificationResponse(BaseModel):
@@ -41,8 +39,7 @@ class NotificationResponse(BaseModel):
 
     _public_tg_id = field_validator("tg_id")(public_tg_id)
 
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
 
 
 class GiftBase(BaseModel):
@@ -64,8 +61,7 @@ class GiftResponse(GiftBase):
     gift_id: str
     created_at: datetime
 
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
 
 
 class GiftUsageResponse(BaseModel):
@@ -76,8 +72,7 @@ class GiftUsageResponse(BaseModel):
 
     _public_tg_id = field_validator("tg_id")(public_tg_id)
 
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
 
 
 class ManualBanResponse(BaseModel):
@@ -90,8 +85,7 @@ class ManualBanResponse(BaseModel):
 
     _public_tg_id = field_validator("tg_id")(public_tg_id)
 
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
 
 
 class TemporaryDataResponse(BaseModel):
@@ -103,8 +97,7 @@ class TemporaryDataResponse(BaseModel):
 
     _public_tg_id = field_validator("tg_id")(public_tg_id)
 
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
 
 
 class BlockedUserResponse(BaseModel):
@@ -113,8 +106,7 @@ class BlockedUserResponse(BaseModel):
 
     _public_tg_id = field_validator("tg_id")(public_tg_id)
 
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
 
 
 class MonthlyStats(BaseModel):
@@ -169,5 +161,4 @@ class TrackingSourceResponse(BaseModel):
     purchases_by_category: list[TrackingPurchaseCategory] = Field(default_factory=list)
     entry_pages: list[TrackingEntryPage] = Field(default_factory=list)
 
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)

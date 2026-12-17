@@ -16,6 +16,10 @@ from sqlalchemy import (
     text as sql_text,
 )
 from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.orm import deferred
+from sqlalchemy.orm.attributes import flag_modified
+
+from database.timestamps import utc_now_naive
 
 from ._base import Base, DictLikeMixin
 
@@ -57,8 +61,9 @@ class WebPageVariant(DictLikeMixin, Base):
     name = Column(String(255), nullable=False, default="Default")
     is_active = Column(Boolean, nullable=False, server_default=sql_text("false"))
     theme_tokens = Column(JSONB, nullable=False, default=dict)
-    created_at = Column(DateTime, default=datetime.utcnow)
-    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+    pack_overrides = deferred(Column(JSONB, nullable=True))
+    created_at = Column(DateTime, default=utc_now_naive)
+    updated_at = Column(DateTime, default=utc_now_naive, onupdate=utc_now_naive)
 
 
 class WebPageVariantBlock(DictLikeMixin, Base):
@@ -245,3 +250,10 @@ class WebFlow(DictLikeMixin, Base):
     entry_node_id = Column(String(64), nullable=True)
     version = Column(Integer, nullable=False, default=1)
     updated_at = Column(DateTime(timezone=True), default=lambda: datetime.now(UTC), onupdate=lambda: datetime.now(UTC))
+
+    def replace_graph(self, nodes: list, edges: list) -> None:
+        """Записывает граф целиком, даже когда Python приравнивает true к 1."""
+        self.nodes = nodes
+        self.edges = edges
+        flag_modified(self, "nodes")
+        flag_modified(self, "edges")

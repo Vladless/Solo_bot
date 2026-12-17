@@ -236,6 +236,9 @@ def _missing_screen(error: TelegramBadRequest) -> bool:
 
 async def _send(event, text: str, builder: InlineKeyboardBuilder, *, state: FSMContext) -> Message | None:
     """Обновляет единственное меню после кнопки или текстового ввода."""
+    if hasattr(type(event), "render_installer"):
+        event.render_installer(text, builder.as_markup())
+        return None
     callback = isinstance(event, CallbackQuery)
     source = event.message if callback else event
     data = await state.get_data()
@@ -1524,6 +1527,8 @@ async def _job_screen(event, state: FSMContext, job: dict) -> None:
     builder = InlineKeyboardBuilder()
     for title, action, value in job_actions(job):
         _button(builder, title, action, job["id"], value)
+    if hasattr(type(event), "installer_job"):
+        event.installer_job(job)
     await _send(event, job_status_text(job), builder, state=state)
     data = await state.get_data()
     if data.get("_screen_message_id"):
@@ -1680,6 +1685,8 @@ async def _show_jobs(
     await _clear_input(state)
     result = await jobs.list_jobs_page(owner, page=page, page_size=INSTALL_PAGE_SIZE)
     items = result["items"]
+    if hasattr(type(event), "installer_list"):
+        event.installer_list(result)
     await state.update_data(
         _install_list_page=result["page"],
         install_selecting=selecting,
@@ -2190,7 +2197,8 @@ async def installer_action(callback: CallbackQuery, callback_data: InstallCallba
     action, job_id, value = callback_data.action, callback_data.job, callback_data.value
     created_exit_to_connect = ""
     try:
-        await _detach_progress(state, owner, job_id)
+        if not hasattr(type(callback), "render_installer"):
+            await _detach_progress(state, owner, job_id)
         if action == "exit":
             from . import settings_remnawave as remna_settings
 

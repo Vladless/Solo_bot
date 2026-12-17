@@ -15,7 +15,15 @@ from .news import News
 from .notifications import Notification, ScheduledBroadcast
 from .overpay_autopay import OverPayAutopayAttempt, OverPayAutopayLog, OverPaySavedMethod, OverPaySubscription
 from .payhot_autopay import PayHotAutopayAttempt, PayHotAutopayLog, PayHotSavedMethod, PayHotSubscription
-from .payments import Payment, PaymentOperationReceipt
+from .payments import (
+    AddonsReceipt,
+    BalanceTopUpReceipt,
+    GiftReceipt,
+    Payment,
+    PaymentOperationReceipt,
+    PurchaseReceipt,
+    RenewalReceipt,
+)
 from .polls import Poll, PollAnswerState, PollMessage, PollVote
 from .rate_limit import RateLimitCounter
 from .referrals import Referral
@@ -49,6 +57,11 @@ from .web import (
     WebPushSubscription,
     WebTheme,
 )
+from .web_flow_bookmark import WebFlowBookmark
+from .web_operations import WebOperation
+from .web_pack_release import WebPackRelease
+from .web_pack_settings import WebPackOption, WebPackPreference
+from .web_pack_state import WebPackState
 from .yookassa_autopay import (
     YooKassaAutopayAttempt,
     YooKassaLog,
@@ -90,8 +103,13 @@ __all__ = [
     "Server",
     "ServerSubgroup",
     "ServerSpecialgroup",
+    "AddonsReceipt",
+    "BalanceTopUpReceipt",
+    "GiftReceipt",
     "Payment",
     "PaymentOperationReceipt",
+    "PurchaseReceipt",
+    "RenewalReceipt",
     "DailyBonusClaim",
     "Coupon",
     "CouponUsage",
@@ -119,7 +137,13 @@ __all__ = [
     "WebPageVariantBlock",
     "WebPushSubscription",
     "WebNotification",
+    "WebOperation",
+    "WebPackOption",
+    "WebPackPreference",
+    "WebPackRelease",
+    "WebPackState",
     "WebFlow",
+    "WebFlowBookmark",
     "YooKassaSavedCard",
     "YooKassaSubscription",
     "YooKassaPayment",

@@ -1,9 +1,9 @@
 import secrets
 
-from datetime import datetime
-
 from sqlalchemy import BigInteger, Column, DateTime, String, Text
 from sqlalchemy.dialects.postgresql import JSONB
+
+from database.timestamps import utc_now_naive
 
 from ._base import Base, DictLikeMixin
 
@@ -16,7 +16,7 @@ class Admin(Base):
     description = Column(String, nullable=True)
     role = Column(String, nullable=False, default="admin")
     permissions = Column(JSONB, nullable=False, default=list, server_default="[]")
-    added_at = Column(DateTime, default=datetime.utcnow)
+    added_at = Column(DateTime, default=utc_now_naive)
 
     @staticmethod
     def generate_token() -> str:
@@ -29,5 +29,5 @@ class Setting(DictLikeMixin, Base):
     key = Column(String, primary_key=True)
     value = Column(JSONB, nullable=True)
     description = Column(Text, nullable=True)
-    created_at = Column(DateTime, default=datetime.utcnow)
-    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+    created_at = Column(DateTime, default=utc_now_naive)
+    updated_at = Column(DateTime, default=utc_now_naive, onupdate=utc_now_naive)

@@ -1,5 +1,8 @@
+from __future__ import annotations
+
 import json
 import locale
+import logging
 import os
 import re
 import secrets
@@ -11,19 +14,109 @@ import tempfile
 import time as time_mod
 
 from contextlib import contextmanager
-from datetime import datetime
+from datetime import datetime, timezone
 from fnmatch import fnmatch
 from time import sleep
 from urllib.error import HTTPError, URLError
-from urllib.parse import urlencode
-from urllib.request import Request, urlopen
+from urllib.parse import urlencode, urlsplit
+from urllib.request import HTTPRedirectHandler, build_opener
+
+
+def _program(cmd, *, cwd=None, env=None) -> str:
+    """Разрешает исполняемый файл без поиска команд в текущем каталоге."""
+    if not cmd or not (isinstance(cmd, list) or isinstance(cmd, tuple)):
+        raise ValueError("Команда должна быть списком аргументов")
+    program = os.fspath(cmd[0])
+    if os.path.dirname(program):
+        return os.path.abspath(os.path.join(cwd or os.curdir, program))
+    search = os.pathsep.join(folder for folder in os.get_exec_path(env) if os.path.isabs(folder))
+    resolved = shutil.which(program, path=search)
+    if not resolved:
+        raise FileNotFoundError(2, "Команда не найдена", program)
+    return resolved
+
+
+def _run_command(cmd, **options: object):
+    """Запускает команду с явным путём и без интерпретации аргументов оболочкой."""
+    program = _program(cmd, cwd=options.get("cwd"), env=options.get("env"))
+    return subprocess.run(cmd, executable=program, shell=False, **options)
+
+
+def _start_stream(cmd: list[str], *, cwd: str | None = None, stderr: int = subprocess.DEVNULL):
+    """Запускает процесс с чтением вывода по строкам."""
+    return subprocess.Popen(
+        cmd,
+        executable=_program(cmd, cwd=cwd),
+        cwd=cwd,
+        stdout=subprocess.PIPE,
+        stderr=stderr,
+        shell=False,
+        text=True,
+        bufsize=1,
+    )
+
+
+def _close_stream(proc: subprocess.Popen) -> None:
+    """Закрывает канал вывода и дожидается завершения процесса."""
+    try:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+    finally:
+        proc.stdout.close()
+
+
+def _find_python312() -> str | None:
+    """Ищет Python только в абсолютных каталогах PATH."""
+    try:
+        return _program(["python3.12"])
+    except FileNotFoundError:
+        return None
+
+
+def _restart_cli(script: str, *, python: str | None = None, bootstrap: bool = False) -> None:
+    """Перезапускает CLI с исходными аргументами и выбранным интерпретатором."""
+    executable = _program([python or sys.executable])
+    env = dict(os.environ)
+    if bootstrap:
+        env["_SOLOBOT_REEXEC"] = "1"
+    os.execve(executable, [executable, os.path.abspath(script), *sys.argv[1:]], env)
+
+
+def _check_http_url(url: str) -> None:
+    """Ограничивает загрузки CLI адресами HTTP и HTTPS."""
+    parsed = urlsplit(url)
+    if parsed.scheme not in {"https", "http"} or not parsed.hostname:
+        raise ValueError("Нужен адрес HTTP или HTTPS")
+
+
+class _HttpRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        _check_http_url(newurl)
+        if req.has_header("Authorization") and urlsplit(req.full_url)[:2] != urlsplit(newurl)[:2]:
+            raise URLError("Перенаправление авторизованного запроса на другой сервер")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _open_http(url: str, *, headers: dict, timeout: float):
+    """Получает ответ с проверкой исходного адреса и перенаправлений."""
+    _check_http_url(url)
+    opener = build_opener(_HttpRedirect)
+    opener.addheaders = list(headers.items())
+    return opener.open(url, timeout=timeout)
 
 
 def _ensure_cli_deps() -> None:
     """Устанавливает зависимости CLI при их отсутствии."""
     try:
-        import requests
-        import rich
+        from importlib import import_module
+
+        for dependency in ("cryptography", "requests", "rich"):
+            import_module(dependency)
 
         return
     except ImportError:
@@ -31,7 +124,7 @@ def _ensure_cli_deps() -> None:
 
     for extra in ([], ["--break-system-packages"]):
         try:
-            subprocess.run(
+            _run_command(
                 [
                     sys.executable,
                     "-m",
@@ -42,11 +135,13 @@ def _ensure_cli_deps() -> None:
                     *extra,
                     "rich",
                     "requests",
+                    "cryptography>=41",
                 ],
                 check=True,
             )
             return
-        except Exception:
+        except Exception as exc:
+            logging.getLogger(__name__).debug("Не удалось установить библиотеки CLI (%s)", type(exc).__name__)
             continue
 
 
@@ -58,8 +153,8 @@ def _bootstrap_rpc() -> None:
 
         if hasattr(core.rpc, "get_settings_builder_url"):
             return
-    except Exception:
-        pass
+    except Exception as exc:
+        logging.getLogger(__name__).debug("Локальный RPC недоступен (%s)", type(exc).__name__)
 
     core_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "core")
     os.makedirs(core_dir, exist_ok=True)
@@ -67,14 +162,15 @@ def _bootstrap_rpc() -> None:
     got_so = False
     for name in ("__init__.py", "rpc.cpython-312-x86_64-linux-gnu.so"):
         try:
-            with urlopen(Request(f"{base_url}/{name}", headers={"Cache-Control": "no-cache"}), timeout=20) as resp:
+            with _open_http(f"{base_url}/{name}", headers={"Cache-Control": "no-cache"}, timeout=20) as resp:
                 data = resp.read()
             if data:
                 with open(os.path.join(core_dir, name), "wb") as fh:
                     fh.write(data)
                 if name.endswith(".so"):
                     got_so = True
-        except Exception:
+        except Exception as exc:
+            logging.getLogger(__name__).debug("Не удалось получить файл RPC (%s)", type(exc).__name__)
             continue
 
     if got_so:
@@ -100,7 +196,7 @@ def _reexec_into_target_python() -> None:
     if os.path.exists(venv_py):
         target = venv_py
     elif sys.version_info[:2] != (3, 12):
-        target = shutil.which("python3.12")
+        target = _find_python312()
     if not target:
         return
     try:
@@ -109,31 +205,29 @@ def _reexec_into_target_python() -> None:
     except Exception:
         return
     try:
-        os.execve(
-            target,
-            [target, os.path.abspath(__file__), *sys.argv[1:]],
-            dict(os.environ, _SOLOBOT_REEXEC="1"),
-        )
-    except Exception:
-        pass
+        _restart_cli(__file__, python=target, bootstrap=True)
+    except Exception as exc:
+        logging.getLogger(__name__).debug("Не удалось перейти на целевой Python (%s)", type(exc).__name__)
 
 
 _reexec_into_target_python()
 _ensure_cli_deps()
 _bootstrap_rpc()
 
-from core.rpc import (
-    adopt_beta_files,
-    cli_gate,
-    get_settings_builder_url,
-    local_version,
-    migrate_settings_layout,
-    project_uses_new_layout,
-    resolve_config_path,
-    resolve_texts_path,
-    settings_gate,
-)
-
+try:
+    from core.rpc import (
+        adopt_beta_files,
+        cli_gate,
+        get_settings_builder_url,
+        local_version,
+        migrate_settings_layout,
+        project_uses_new_layout,
+        resolve_config_path,
+        resolve_texts_path,
+        settings_gate,
+    )
+except ImportError as exc:
+    raise SystemExit(f"CLI и core/rpc несовместимы. Обновите оба компонента вместе. {exc}") from exc
 
 try:
     import requests
@@ -161,28 +255,28 @@ except ImportError:
         return re.sub(r"\[[^\]]+\]", "", value)
 
     class Group:
-        def __init__(self, *items) -> None:
+        def __init__(self, *items: object) -> None:
             self.items = items
 
         def __str__(self) -> str:
             return "\n".join(_strip_markup(item) for item in self.items)
 
     class Panel:
-        def __init__(self, renderable, **kwargs) -> None:
+        def __init__(self, renderable, **kwargs: object) -> None:
             self.renderable = renderable
 
         def __str__(self) -> str:
             return _strip_markup(self.renderable)
 
     class Table:
-        def __init__(self, title=None, **kwargs) -> None:
+        def __init__(self, title=None, **kwargs: object) -> None:
             self.title = title
             self.rows = []
 
-        def add_column(self, *args, **kwargs):
+        def add_column(self, *args: object, **kwargs: object):
             return None
 
-        def add_row(self, *row):
+        def add_row(self, *row: object):
             self.rows.append(row)
 
         def __str__(self) -> str:
@@ -193,13 +287,13 @@ except ImportError:
             return "\n".join(lines)
 
     class Live:
-        def __init__(self, **kwargs) -> None:
+        def __init__(self, **kwargs: object) -> None:
             self.last_renderable = None
 
-        def __enter__(self):
+        def __enter__(self) -> Live:
             return self
 
-        def __exit__(self, exc_type, exc, tb):
+        def __exit__(self, exc_type, exc, tb) -> bool:
             return False
 
         def update(self, renderable):
@@ -207,39 +301,41 @@ except ImportError:
             print(_strip_markup(str(renderable)))
 
     class SpinnerColumn:
-        def __init__(self, *args, **kwargs) -> None:
+        def __init__(self, *args: object, **kwargs: object) -> None:
             pass
 
     class BarColumn:
-        def __init__(self, *args, **kwargs) -> None:
+        def __init__(self, *args: object, **kwargs: object) -> None:
             pass
 
     class TextColumn:
-        def __init__(self, *args, **kwargs) -> None:
+        def __init__(self, *args: object, **kwargs: object) -> None:
             pass
 
-    class box:
+    class _Box:
         ROUNDED = SIMPLE = MINIMAL = HEAVY = SQUARE = HORIZONTALS = None
 
+    box = _Box
+
     class Theme:
-        def __init__(self, *args, **kwargs) -> None:
+        def __init__(self, *args: object, **kwargs: object) -> None:
             pass
 
     class Rule:
-        def __init__(self, title="", **kwargs) -> None:
+        def __init__(self, title="", **kwargs: object) -> None:
             self.title = title
 
         def __str__(self) -> str:
             return _strip_markup(self.title)
 
     class Progress:
-        def __init__(self, *args, **kwargs) -> None:
+        def __init__(self, *args: object, **kwargs: object) -> None:
             self.last_description = None
 
-        def __enter__(self):
+        def __enter__(self) -> Progress:
             return self
 
-        def __exit__(self, exc_type, exc, tb):
+        def __exit__(self, exc_type, exc, tb) -> bool:
             return False
 
         def add_task(self, description, total=None):
@@ -254,7 +350,7 @@ except ImportError:
 
     class Prompt:
         @staticmethod
-        def ask(message, choices=None, default=None, show_choices=True, **kwargs):
+        def ask(message, choices=None, default=None, show_choices=True, **kwargs: object) -> str:
             suffix = ""
             if choices and show_choices:
                 suffix = f" ({'/'.join(choices)})"
@@ -269,7 +365,7 @@ except ImportError:
 
     class Confirm:
         @staticmethod
-        def ask(message, default=False, **kwargs):
+        def ask(message, default=False, **kwargs: object) -> bool:
             prompt = "Y/n" if default else "y/N"
             value = input(f"{_strip_markup(message)} [{prompt}]: ").strip().lower()
             if not value:
@@ -277,14 +373,14 @@ except ImportError:
             return value in {"y", "yes", "1", "true"}
 
     class Console:
-        def print(self, *args, **kwargs):
+        def print(self, *args: object, **kwargs: object):
             print(*(_strip_markup(str(arg)) for arg in args))
 
-        def log(self, *args, **kwargs):
+        def log(self, *args: object, **kwargs: object):
             self.print(*args)
 
         @contextmanager
-        def status(self, message, **kwargs):
+        def status(self, message, **kwargs: object):
             self.print(message)
             yield
 
@@ -294,20 +390,20 @@ def ensure_utf8_locale():
         current_locale = locale.getlocale()
         if current_locale and current_locale[1] == "UTF-8":
             return
-    except Exception:
-        pass
+    except Exception as exc:
+        logging.getLogger(__name__).debug("Не удалось определить локаль (%s)", type(exc).__name__)
 
     step_warn("Проверка и установка локали UTF-8...")
 
     os.environ["LC_ALL"] = "en_US.UTF-8"
     os.environ["LANG"] = "en_US.UTF-8"
 
-    result = subprocess.run(["locale", "-a"], capture_output=True, text=True)
+    result = _run_command(["locale", "-a"], capture_output=True, text=True)
     if "en_US.utf8" not in result.stdout.lower():
         console.print("[title]Добавляю локаль en_US.UTF-8 в систему...[/title]")
         try:
-            subprocess.run(["sudo", "locale-gen", "en_US.UTF-8"], check=True)
-            subprocess.run(["sudo", "update-locale", "LANG=en_US.UTF-8"], check=True)
+            _run_command(["sudo", "locale-gen", "en_US.UTF-8"], check=True)
+            _run_command(["sudo", "update-locale", "LANG=en_US.UTF-8"], check=True)
             step_ok("Локаль успешно установлена.")
         except Exception as e:
             step_fail(f"Ошибка при установке локали: {e}")
@@ -318,8 +414,8 @@ def ensure_utf8_locale():
 try:
     sys.stdin.reconfigure(encoding="utf-8", errors="replace")
     sys.stdout.reconfigure(encoding="utf-8")
-except Exception:
-    pass
+except Exception as exc:
+    logging.getLogger(__name__).debug("Не удалось изменить кодировку вывода (%s)", type(exc).__name__)
 
 if _HAS_RICH:
     SOLO_THEME = Theme({
@@ -454,6 +550,7 @@ CONFIG_BUILDER_URL = get_settings_builder_url()
 WIKI_URL = "https://wikibot.solobot.ru"
 GHCR_IMAGE = os.environ.get("GHCR_IMAGE", "vladless/solo-brick").strip() or "vladless/solo-brick"
 DEFAULT_SERVICE_NAME = "bot.service"
+DOCKER_BIND_HOST = "0.0.0.0"
 VENV_PYTHON = os.path.join(PROJECT_DIR, "venv", "bin", "python")
 SOLOBOT_CMD_PATH = "/usr/local/bin/solobot"
 SETTINGS_DIR = os.path.join(PROJECT_DIR, "settings")
@@ -481,20 +578,20 @@ def _ensure_solobot_command() -> None:
             with open(SOLOBOT_CMD_PATH, encoding="utf-8") as fh:
                 if fh.read() == wrapper:
                     return
-    except Exception:
-        pass
+    except Exception as exc:
+        logging.getLogger(__name__).debug("Не удалось прочитать текущую команду solobot (%s)", type(exc).__name__)
     try:
-        subprocess.run(
+        _run_command(
             ["sudo", "tee", SOLOBOT_CMD_PATH],
             input=wrapper,
             text=True,
             stdout=subprocess.DEVNULL,
             check=True,
         )
-        subprocess.run(["sudo", "chmod", "+x", SOLOBOT_CMD_PATH], check=True)
+        _run_command(["sudo", "chmod", "+x", SOLOBOT_CMD_PATH], check=True)
         step_ok(f"Команда «solobot» установлена ({SOLOBOT_CMD_PATH})")
-    except Exception:
-        pass
+    except Exception as exc:
+        logging.getLogger(__name__).debug("Не удалось установить команду solobot (%s)", type(exc).__name__)
 
 
 class HttpResponse:
@@ -507,6 +604,7 @@ class HttpResponse:
 
 
 def http_get(url: str, *, params=None, timeout: int = 10) -> HttpResponse:
+    _check_http_url(url)
     if requests is not None:
         response = requests.get(url, params=params, timeout=timeout)
         return HttpResponse(response.status_code, response.text)
@@ -514,9 +612,8 @@ def http_get(url: str, *, params=None, timeout: int = 10) -> HttpResponse:
     final_url = url
     if params:
         final_url = f"{url}?{urlencode(params)}"
-    request = Request(final_url, headers={"User-Agent": "SoloBot-CLI"})
     try:
-        with urlopen(request, timeout=timeout) as response:
+        with _open_http(final_url, headers={"User-Agent": "SoloBot-CLI"}, timeout=timeout) as response:
             return HttpResponse(response.status, response.read().decode("utf-8"))
     except HTTPError as error:
         return HttpResponse(error.code, error.read().decode("utf-8", errors="replace"))
@@ -533,8 +630,8 @@ def detect_service_name() -> str:
             match = re.search(r"BOT_SERVICE\s*=\s*['\"]([^'\"]+)['\"]", config_text)
             if match:
                 return match.group(1)
-        except Exception:
-            pass
+        except Exception as exc:
+            logging.getLogger(__name__).debug("Использую имя службы по умолчанию (%s)", type(exc).__name__)
     return DEFAULT_SERVICE_NAME
 
 
@@ -604,7 +701,7 @@ def _auto_answer(message: str) -> bool | None:
     return True
 
 
-def safe_confirm(message: str, default: bool = False, **kwargs) -> bool:
+def safe_confirm(message: str, default: bool = False, **kwargs: object) -> bool:
     """Запрашивает подтверждение с учётом русской и английской раскладки."""
     auto = _auto_answer(message)
     if auto is not None:
@@ -630,7 +727,7 @@ def safe_confirm(message: str, default: bool = False, **kwargs) -> bool:
         step_warn("Введите y (да) или n (нет).")
 
 
-def safe_prompt(message: str, **kwargs) -> str:
+def safe_prompt(message: str, **kwargs: object) -> str:
     """Запрашивает текст и отсекает ввод в неверной раскладке."""
     while True:
         try:
@@ -674,7 +771,7 @@ if IS_ROOT_DIR:
     os.chdir(_target_dir)
     step_ok(f"✓ Launcher перенесён в {_target_dir}")
     console.print("[faint]Перезапуск из новой папки...[/faint]")
-    os.execv(sys.executable, [sys.executable, _target_path, *sys.argv[1:]])
+    _restart_cli(_target_path)
 
 
 def run_with_status(
@@ -686,7 +783,7 @@ def run_with_status(
     env: dict | None = None,
 ) -> subprocess.CompletedProcess:
     with console.status(f"[accent]{status_text}[/accent]", spinner="dots"):
-        result = subprocess.run(cmd, cwd=cwd, env=env, capture_output=True, text=True, check=False)
+        result = _run_command(cmd, cwd=cwd, env=env, capture_output=True, text=True, check=False)
     if result.returncode != 0:
         step_fail(status_text)
         if result.stdout:
@@ -701,12 +798,15 @@ def run_with_status(
 
 
 def is_service_exists(service_name):
-    result = subprocess.run(["systemctl", "list-unit-files", service_name], capture_output=True, text=True)
+    result = _run_command(["systemctl", "list-unit-files", service_name], capture_output=True, text=True)
     return service_name in result.stdout
 
 
 def get_runtime_user() -> str:
-    return os.environ.get("SUDO_USER") or subprocess.check_output(["whoami"], text=True).strip()
+    return (
+        os.environ.get("SUDO_USER")
+        or _run_command(["whoami"], check=True, stdout=subprocess.PIPE, text=True).stdout.strip()
+    )
 
 
 def has_project_code() -> bool:
@@ -769,7 +869,7 @@ def _confirm_project_file_update(local_files: list[str]) -> bool:
     """Проверяет локальные изменения и предлагает резервную копию."""
     if os.path.lexists(os.path.join(PROJECT_DIR, ".git")):
         try:
-            status = subprocess.run(
+            status = _run_command(
                 ["git", "-C", PROJECT_DIR, "status", "--porcelain", "--untracked-files=normal"],
                 capture_output=True,
                 text=True,
@@ -810,6 +910,18 @@ def _confirm_project_file_update(local_files: list[str]) -> bool:
     return True
 
 
+def _observe_installed_release() -> None:
+    """Проверяет скопированный релиз без остановки установки или отката."""
+    try:
+        from core import rpc
+
+        observe = getattr(rpc, "observe_release", None)
+        if observe is not None:
+            observe(PROJECT_DIR, report=step_warn)
+    except Exception as exc:
+        logging.getLogger(__name__).warning("Проверка сборки CLI недоступна (%s)", type(exc).__name__)
+
+
 def bootstrap_project_files(branch: str = "main", force: bool = False) -> bool:
     """Скачивает код, сохраняя локальную конфигурацию."""
     refresh_service_name()
@@ -833,7 +945,7 @@ def bootstrap_project_files(branch: str = "main", force: bool = False) -> bool:
     install_core_packages_if_needed()
     install_rsync_if_needed()
 
-    subprocess.run(["rm", "-rf", TEMP_DIR], check=False)
+    _run_command(["rm", "-rf", TEMP_DIR], check=False)
     clone_result = run_with_status(
         ["git", "clone", "--depth", "1", "--branch", branch, GITHUB_REPO, TEMP_DIR],
         status_text=f"Клонирование {GITHUB_REPO} (ветка {branch})",
@@ -864,11 +976,12 @@ def bootstrap_project_files(branch: str = "main", force: bool = False) -> bool:
     rsync_cmd[2:2] = _docker_file_excludes()
 
     sync_result = run_with_status(rsync_cmd, status_text="Распаковка файлов проекта")
-    subprocess.run(["rm", "-rf", TEMP_DIR], check=False)
+    _run_command(["rm", "-rf", TEMP_DIR], check=False)
     if sync_result.returncode != 0:
         step_fail("Не удалось распаковать файлы проекта.")
         return False
 
+    _observe_installed_release()
     migrate_settings_layout(PROJECT_DIR, out=console.print)
     refresh_service_name()
     step_ok("Файлы проекта подготовлены.")
@@ -885,11 +998,11 @@ def install_core_packages_if_needed():
     if shutil.which("curl") is None:
         missing_packages.append("curl")
 
-    python312_path = shutil.which("python3.12")
+    python312_path = _find_python312()
     if python312_path is None:
         missing_packages.extend(["python3.12", "python3.12-venv"])
     else:
-        venv_check = subprocess.run(
+        venv_check = _run_command(
             [python312_path, "-m", "venv", "--help"],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
@@ -944,18 +1057,18 @@ def ensure_systemd_service() -> bool:
                 if service_file.read() == service_text:
                     step_ok(f"Служба {SERVICE_NAME} уже настроена.")
                     return True
-        except Exception:
-            pass
+        except Exception as exc:
+            logging.getLogger(__name__).debug("Не удалось прочитать параметры службы (%s)", type(exc).__name__)
 
     try:
-        subprocess.run(
+        _run_command(
             ["sudo", "tee", SYSTEMD_SERVICE_PATH],
             input=service_text,
             text=True,
             stdout=subprocess.DEVNULL,
             check=True,
         )
-        subprocess.run(["sudo", "systemctl", "daemon-reload"], check=True)
+        _run_command(["sudo", "systemctl", "daemon-reload"], check=True)
         step_ok(f"Служба {SERVICE_NAME} настроена.")
         return True
     except Exception as e:
@@ -969,7 +1082,7 @@ def initialize_database() -> bool:
         return False
     step_warn("Инициализация базы данных...")
     try:
-        subprocess.run(
+        _run_command(
             [
                 VENV_PYTHON,
                 "-c",
@@ -987,10 +1100,10 @@ def initialize_database() -> bool:
 
 def enable_and_start_service(start_now: bool = True) -> None:
     refresh_service_name()
-    subprocess.run(["sudo", "systemctl", "daemon-reload"], check=True)
-    subprocess.run(["sudo", "systemctl", "enable", SERVICE_NAME], check=True)
+    _run_command(["sudo", "systemctl", "daemon-reload"], check=True)
+    _run_command(["sudo", "systemctl", "enable", SERVICE_NAME], check=True)
     if start_now:
-        subprocess.run(["sudo", "systemctl", "restart", SERVICE_NAME], check=True)
+        _run_command(["sudo", "systemctl", "restart", SERVICE_NAME], check=True)
         step_ok(f"Служба {SERVICE_NAME} включена и запущена.")
     else:
         console.print(
@@ -1126,9 +1239,9 @@ def _start_local_data_service(service: str, creds: dict) -> bool:
     }
     base = ["docker", "compose", "-f", compose_file, "up", "-d"]
     with console.status(f"[warn.bold]Запуск {label}…[/warn.bold]"):
-        res = subprocess.run(base + ["--wait", service], capture_output=True, text=True, env=env)
+        res = _run_command(base + ["--wait", service], capture_output=True, text=True, env=env)
         if res.returncode != 0:
-            res = subprocess.run(base + [service], capture_output=True, text=True, env=env)
+            res = _run_command(base + [service], capture_output=True, text=True, env=env)
     if res.returncode != 0:
         console.print(f"[err]{(res.stderr or '').strip()[:500]}[/err]")
         return False
@@ -1139,7 +1252,7 @@ def _ensure_postgres_service(creds: dict) -> bool:
     if not _start_local_data_service("postgres", creds):
         return False
     for _ in range(30):
-        chk = subprocess.run(
+        chk = _run_command(
             ["docker", "exec", "solobot-postgres", "pg_isready", "-U", creds["user"], "-d", creds["name"]],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
@@ -1155,7 +1268,7 @@ def _ensure_redis_service(creds: dict) -> bool:
     if not _start_local_data_service("redis", creds):
         return False
     for _ in range(30):
-        chk = subprocess.run(
+        chk = _run_command(
             ["docker", "exec", "solobot-redis", "redis-cli", "ping"],
             capture_output=True,
             text=True,
@@ -1189,7 +1302,7 @@ except Exception:
     env.pop("REDIS_URL", None)
     if shutil.which("systemctl"):
         try:
-            service = subprocess.run(
+            service = _run_command(
                 ["systemctl", "show", SERVICE_NAME, "--property=MainPID", "--value"],
                 capture_output=True,
                 text=True,
@@ -1206,7 +1319,7 @@ except Exception:
         except (OSError, subprocess.TimeoutExpired):
             pass
     try:
-        result = subprocess.run(
+        result = _run_command(
             [VENV_PYTHON, "-c", script, resolve_config_path(PROJECT_DIR)],
             cwd=PROJECT_DIR,
             env=env,
@@ -1478,7 +1591,7 @@ def prompt_install_if_needed():
                 "  • [accent]Telegram-бот[/accent] — продажа VPN-ключей в ТГ\n"
                 "    (пункт меню [bold]9 — Установить / переустановить бота[/bold])\n"
                 "  • [accent]Веб-сайт[/accent] — личный кабинет для клиентов\n"
-                "    (пункт меню [bold]10 — Веб-сайт[/bold])\n\n"
+                "    (пункт меню [bold]11 — Веб-сайт[/bold])\n\n"
                 "[text]Можно установить только одно из двух, либо оба.[/text]\n"
                 "[text]Выберите нужный пункт в меню ниже.[/text]",
                 border_style="accent.dim",
@@ -1532,7 +1645,7 @@ def _site_state() -> tuple:
         return "faint", "не установлен", None
     version = read_installed_solo_brick_version()
     try:
-        result = subprocess.run(
+        result = _run_command(
             ["docker", "compose", "ps", "--format", "{{.State}}"],
             cwd=WEB_DIR,
             capture_output=True,
@@ -1618,7 +1731,7 @@ def prune_old_backups():
         try:
             shutil.rmtree(path, ignore_errors=True)
         except Exception:
-            subprocess.run(["sudo", "rm", "-rf", path])
+            _run_command(["sudo", "rm", "-rf", path])
 
 
 BACKUP_SKIP_DIRS = ("venv", "node_modules", ".git", "__pycache__")
@@ -1633,7 +1746,7 @@ def backup_project() -> str | None:
     install_rsync_if_needed()
     excludes = [f"--exclude={name}" for name in BACKUP_SKIP_DIRS]
     with console.status("[brand]Копирование файлов...[/brand]"):
-        result = subprocess.run(
+        result = _run_command(
             ["rsync", "-a", *excludes, f"{PROJECT_DIR}/", f"{dst}/"],
             check=False,
         )
@@ -1649,7 +1762,7 @@ def _restore_backup_unattended(backup_path: str) -> bool:
     if not backup_path or not os.path.isdir(backup_path):
         return False
     if is_service_exists(SERVICE_NAME):
-        subprocess.run(["sudo", "systemctl", "stop", SERVICE_NAME], check=False)
+        _run_command(["sudo", "systemctl", "stop", SERVICE_NAME], check=False)
     install_rsync_if_needed()
     excludes = [f"--exclude={name}" for name in BACKUP_SKIP_DIRS]
     result = run_with_status(
@@ -1661,7 +1774,10 @@ def _restore_backup_unattended(backup_path: str) -> bool:
 
 def _build_update_rsync_excludes(update_buttons: bool, update_img: bool, update_redis_cache: bool) -> list[str]:
     """Сохраняет локальные файлы при копировании обновления."""
+    from core import rpc
+
     excludes = _docker_file_excludes()
+    excludes.extend("--exclude=/" + name for name in getattr(rpc, "PRIVATE_STATE_FILES", ()))
     if not update_img:
         excludes.append("--exclude=img")
     if not update_buttons:
@@ -1687,7 +1803,7 @@ def restore_from_backup():
     shown = []
     for idx, path in enumerate(backups, 1):
         try:
-            dt = datetime.fromtimestamp(os.path.getmtime(path)).strftime("%d.%m.%Y %H:%M")
+            dt = datetime.fromtimestamp(os.path.getmtime(path), timezone.utc).astimezone().strftime("%d.%m.%Y %H:%M")
         except Exception:
             dt = "дата неизвестна"
         console.print(f"  [key]{idx}[/key]  [text]{os.path.basename(path)}[/text]  [faint]{dt}[/faint]")
@@ -1709,12 +1825,12 @@ def restore_from_backup():
 
     if is_service_exists(SERVICE_NAME):
         console.print("[title]Останавливаю службу перед восстановлением...[/title]")
-        subprocess.run(["sudo", "systemctl", "stop", SERVICE_NAME])
+        _run_command(["sudo", "systemctl", "stop", SERVICE_NAME])
 
     install_rsync_if_needed()
 
     step_warn("Копирую файлы из бэкапа в проект...")
-    rc = subprocess.run(
+    rc = _run_command(
         ["rsync", "-a", "--delete", f"{sel_path}/", f"{PROJECT_DIR}/"],
         check=False,
     ).returncode
@@ -1730,7 +1846,7 @@ def restore_from_backup():
 
 def _pg_docker_container() -> str | None:
     try:
-        out = subprocess.run(
+        out = _run_command(
             ["docker", "ps", "--filter", "name=solobot-postgres", "--format", "{{.Names}}"],
             capture_output=True,
             text=True,
@@ -1791,131 +1907,113 @@ def _prune_db_backups(keep: int = 5) -> None:
     for path in _list_db_backups()[keep:]:
         try:
             os.remove(path)
-        except Exception:
-            pass
+        except Exception as exc:
+            logging.getLogger(__name__).debug("Не удалось удалить старую копию базы (%s)", type(exc).__name__)
+
+
+def _run_postgres(cmd: list[str], container: str | None, *, password: str | None = None, **options: object):
+    """Запускает клиент PostgreSQL локально или через Docker без пароля в аргументах."""
+    if password is not None:
+        options["env"] = {**os.environ, "PGPASSWORD": password}
+    if container:
+        flags = ["-i"] if "stdin" in options or "input" in options else []
+        if password is not None:
+            flags.extend(["-e", "PGPASSWORD"])
+        cmd = ["docker", "exec", *flags, container, *cmd]
+    return _run_command(cmd, **options)
 
 
 def backup_database() -> str | None:
-    from datetime import datetime
-
+    """Сохраняет непустой дамп только после успешного завершения pg_dump."""
     creds = _read_config_db_creds()
     if not creds.get("password"):
         step_fail("В config.py не заполнен доступ к БД (DB_PASSWORD).")
         return None
 
-    os.makedirs(BACK_DIR, exist_ok=True)
-    ts = datetime.now().strftime("%Y%m%d-%H%M%S")
+    ts = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
     dst = os.path.join(BACK_DIR, f"db-{ts}.dump")
     container = _pg_docker_container()
-
+    host = "127.0.0.1" if container else _read_config_str("PG_HOST") or "127.0.0.1"
+    port = "5432" if container else _read_config_str("PG_PORT") or "5432"
     step_warn("Создаётся дамп базы данных...")
     try:
-        with open(dst, "wb") as out_file:
-            if container:
-                proc = subprocess.run(
-                    [
-                        "docker",
-                        "exec",
-                        "-e",
-                        f"PGPASSWORD={creds['password']}",
-                        container,
-                        "pg_dump",
-                        "-U",
-                        creds["user"],
-                        "-h",
-                        "127.0.0.1",
-                        "-p",
-                        "5432",
-                        "-F",
-                        "c",
-                        creds["name"],
-                    ],
-                    stdout=out_file,
-                    stderr=subprocess.PIPE,
-                )
-            elif shutil.which("pg_dump") is None:
-                step_fail("pg_dump не найден на хосте и контейнер PostgreSQL не обнаружен.")
-                out_file.close()
-                os.remove(dst)
-                return None
-            else:
-                host = _read_config_str("PG_HOST") or "127.0.0.1"
-                port = _read_config_str("PG_PORT") or "5432"
-                env = {**os.environ, "PGPASSWORD": creds["password"]}
-                proc = subprocess.run(
+        os.makedirs(BACK_DIR, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix=".pg-", dir=BACK_DIR) as staging:
+            draft = os.path.join(staging, "backup.tmp")
+            with open(draft, "xb") as out_file:
+                os.chmod(draft, 0o600)
+                proc = _run_postgres(
                     ["pg_dump", "-U", creds["user"], "-h", host, "-p", port, "-F", "c", creds["name"]],
+                    container,
+                    password=creds["password"],
                     stdout=out_file,
                     stderr=subprocess.PIPE,
-                    env=env,
                 )
-    except Exception as e:
-        step_fail(f"Ошибка бэкапа БД: {e}")
+            if proc.returncode != 0:
+                step_fail((proc.stderr or b"").decode("utf-8", "replace").strip()[:300] or "Ошибка pg_dump")
+                return None
+            size = os.path.getsize(draft)
+            if not size:
+                step_fail("pg_dump создал пустой файл.")
+                return None
+            os.replace(draft, dst)
+    except OSError as exc:
+        step_fail(f"Ошибка бэкапа БД: {exc}")
         return None
 
-    if proc.returncode != 0:
-        step_fail((proc.stderr or b"").decode("utf-8", "replace").strip()[:300] or "Ошибка pg_dump")
-        try:
-            os.remove(dst)
-        except Exception:
-            pass
-        return None
-
-    size_mb = os.path.getsize(dst) / (1024 * 1024)
+    size_mb = size / (1024 * 1024)
     step_ok(f"Бэкап БД сохранён: {dst} ({size_mb:.1f} МБ)")
     _prune_db_backups()
     return dst
 
 
+def _pg_valid_names(creds: dict) -> bool:
+    """Проверяет имена до остановки бота и выполнения команд PostgreSQL."""
+    if not all(re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,62}", creds[key]) for key in ("name", "user")):
+        step_fail("Недопустимое имя БД или пользователя в config.py.")
+        return False
+    return True
+
+
 def _pg_recreate_db(creds: dict, container: str | None, host: str, port: str) -> bool:
+    """Пересоздаёт только указанную базу с сохранением регистра имени."""
     name = creds["name"]
     user = creds["user"]
-    if not re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", name) or not re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", user):
-        step_fail("Недопустимое имя БД или пользователя в config.py.")
+    if not _pg_valid_names(creds):
         return False
 
     def run_admin(sql: str):
-        if container:
-            return subprocess.run(
-                [
-                    "docker",
-                    "exec",
-                    "-e",
-                    f"PGPASSWORD={creds['password']}",
-                    container,
-                    "psql",
-                    "-U",
-                    user,
-                    "-h",
-                    "127.0.0.1",
-                    "-p",
-                    "5432",
-                    "-d",
-                    "postgres",
-                    "-c",
-                    sql,
-                ],
-                capture_output=True,
-                text=True,
-            )
-        env = {**os.environ, "PGPASSWORD": creds["password"]}
-        return subprocess.run(
-            ["psql", "-U", user, "-h", host, "-p", port, "-d", "postgres", "-c", sql],
-            capture_output=True,
-            text=True,
-            env=env,
-        )
+        cmd = [
+            "psql",
+            "-X",
+            "-U",
+            user,
+            "-h",
+            "127.0.0.1" if container else host,
+            "-p",
+            "5432" if container else port,
+            "-d",
+            "postgres",
+            "-v",
+            "ON_ERROR_STOP=1",
+            "-v",
+            f"db={name}",
+            "-v",
+            f"owner={user}",
+            "-f",
+            "-",
+        ]
+        return _run_postgres(cmd, container, password=creds["password"], input=sql, capture_output=True, text=True)
 
     with console.status("[warn.bold]Пересоздаю базу данных…[/warn.bold]"):
         run_admin(
-            f"SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
-            f"WHERE datname = '{name}' AND pid <> pg_backend_pid();"
+            "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = :'db' AND pid <> pg_backend_pid();"
         )
-        drop = run_admin(f"DROP DATABASE IF EXISTS {name};")
-        create = run_admin(f"CREATE DATABASE {name} OWNER {user};")
-
-    if drop.returncode != 0 or create.returncode != 0:
-        step_fail((drop.stderr or create.stderr or "").strip()[:300] or "Не удалось пересоздать базу данных.")
-        return False
+        for statement in ('DROP DATABASE IF EXISTS :"db";', 'CREATE DATABASE :"db" OWNER :"owner";'):
+            result = run_admin(statement)
+            if result.returncode != 0:
+                step_fail((result.stderr or "").strip()[:300] or "Не удалось пересоздать базу данных.")
+                return False
     return True
 
 
@@ -1935,7 +2033,7 @@ def restore_database():
     shown = []
     for idx, (path, origin) in enumerate(backups, 1):
         try:
-            dt = datetime.fromtimestamp(os.path.getmtime(path)).strftime("%d.%m.%Y %H:%M")
+            dt = datetime.fromtimestamp(os.path.getmtime(path), timezone.utc).astimezone().strftime("%d.%m.%Y %H:%M")
         except Exception:
             dt = "дата неизвестна"
         console.print(f"  [key]{idx}[/key]  [text]{os.path.basename(path)}[/text]  [faint]{dt} · {origin}[/faint]")
@@ -1959,64 +2057,57 @@ def restore_database():
     host = _read_config_str("PG_HOST") or "127.0.0.1"
     port = _read_config_str("PG_PORT") or "5432"
 
-    if is_service_exists(SERVICE_NAME):
-        console.print("[title]Останавливаю бота перед восстановлением БД...[/title]")
-        subprocess.run(["sudo", "systemctl", "stop", SERVICE_NAME], check=False)
-
-    if not _pg_recreate_db(creds, container, host, port):
+    if not _pg_valid_names(creds):
         return
 
-    step_warn("Восстанавливаю базу данных из дампа...")
-    if container:
+    try:
         with open(sel_path, "rb") as dump_file:
-            rc = subprocess.run(
+            step_warn("Проверяю чтение дампа перед остановкой бота...")
+            probe = _run_postgres(
+                ["pg_restore", "--file=-"],
+                container,
+                stdin=dump_file,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+            )
+            if probe.returncode:
+                step_fail("pg_restore не смог прочитать архив. Проверьте дамп и версию клиента PostgreSQL.")
+                return
+            dump_file.seek(0)
+            if is_service_exists(SERVICE_NAME):
+                console.print("[title]Останавливаю бота перед восстановлением БД...[/title]")
+                if _run_command(["sudo", "systemctl", "stop", SERVICE_NAME], check=False).returncode:
+                    step_fail("Не удалось остановить бота. База не изменена.")
+                    return
+
+            if not _pg_recreate_db(creds, container, host, port):
+                return
+
+            step_warn("Восстанавливаю базу данных из дампа...")
+            result = _run_postgres(
                 [
-                    "docker",
-                    "exec",
-                    "-i",
-                    "-e",
-                    f"PGPASSWORD={creds['password']}",
-                    container,
                     "pg_restore",
                     f"--dbname={creds['name']}",
                     "-U",
                     creds["user"],
                     "-h",
-                    "127.0.0.1",
+                    "127.0.0.1" if container else host,
                     "-p",
-                    "5432",
+                    "5432" if container else port,
                     "--no-owner",
                     "--clean",
                     "--if-exists",
                 ],
+                container,
+                password=creds["password"],
                 stdin=dump_file,
                 capture_output=True,
-            ).returncode
-    elif shutil.which("pg_restore") is None:
-        step_fail("pg_restore не найден на хосте и контейнер PostgreSQL не обнаружен.")
+            )
+    except OSError as exc:
+        step_fail(f"Ошибка восстановления базы данных: {exc}")
         return
-    else:
-        env = {**os.environ, "PGPASSWORD": creds["password"]}
-        rc = subprocess.run(
-            [
-                "pg_restore",
-                f"--dbname={creds['name']}",
-                "-U",
-                creds["user"],
-                "-h",
-                host,
-                "-p",
-                port,
-                "--no-owner",
-                "--clean",
-                "--if-exists",
-                sel_path,
-            ],
-            capture_output=True,
-            env=env,
-        ).returncode
 
-    if rc != 0:
+    if result.returncode:
         step_fail("Ошибка pg_restore при восстановлении базы данных.")
     else:
         step_ok("База данных восстановлена.")
@@ -2089,11 +2180,11 @@ def _sync_rpc_files() -> bool:
     updated: list[str] = []
     for name, path in targets:
         try:
-            req = Request(
+            with _open_http(
                 f"{base_url}/{name}?v={cachebuster}",
                 headers={"Cache-Control": "no-cache", "Pragma": "no-cache"},
-            )
-            with urlopen(req, timeout=20) as resp:
+                timeout=20,
+            ) as resp:
                 remote_bytes = resp.read()
         except Exception as e:
             step_fail(f"Не удалось скачать core/{name}: {e}")
@@ -2149,12 +2240,12 @@ def auto_update_cli():
                 f.write(latest_text)
             os.chmod(current_path, 0o644)
             step_ok("CLI обновлён. Перезапуск...")
-            os.execv(sys.executable, [sys.executable, current_path])
         elif rpc_updated:
             step_ok("core/rpc обновлён. Перезапуск CLI...")
-            os.execv(sys.executable, [sys.executable, current_path])
         else:
             step_ok("CLI уже актуален")
+            return
+        _restart_cli(current_path)
     except Exception as e:
         step_fail(f"Ошибка при автообновлении CLI: {e}")
 
@@ -2163,27 +2254,33 @@ def fix_permissions():
     step_warn("Восстанавливаю владельца и права доступа к проекту...")
 
     try:
-        user = os.environ.get("SUDO_USER") or subprocess.check_output(["whoami"], text=True).strip()
+        user = (
+            os.environ.get("SUDO_USER")
+            or _run_command(["whoami"], check=True, stdout=subprocess.PIPE, text=True).stdout.strip()
+        )
         console.print(f"  [faint]Пользователь {user}: владелец проекта, права u=rwX,go=rX, чистка __pycache__[/faint]")
 
         skip_dirs = {"venv", ".venv", ".git", "node_modules"}
         for root, dirs, files in os.walk(PROJECT_DIR):
             dirs[:] = [d for d in dirs if d not in skip_dirs]
-            for dir in list(dirs):
-                if dir == "__pycache__":
-                    pycache_path = os.path.join(root, dir)
-                    subprocess.run(["sudo", "rm", "-rf", pycache_path], check=False)
-                    dirs.remove(dir)
+            for directory in list(dirs):
+                if directory == "__pycache__":
+                    pycache_path = os.path.join(root, directory)
+                    _run_command(["sudo", "rm", "-rf", pycache_path], check=False)
+                    dirs.remove(directory)
             for file in files:
                 if file.endswith(".pyc"):
                     pyc_path = os.path.join(root, file)
-                    subprocess.run(["sudo", "rm", "-f", pyc_path], check=False)
+                    _run_command(["sudo", "rm", "-f", pyc_path], check=False)
 
-        subprocess.run(["sudo", "chown", "-R", f"{user}:{user}", PROJECT_DIR], check=True)
-        subprocess.run(["sudo", "chmod", "-R", "u=rwX,go=rX", PROJECT_DIR], check=True)
+        _run_command(["sudo", "chown", "-R", f"{user}:{user}", PROJECT_DIR], check=True)
+        _run_command(["sudo", "chmod", "-R", "u=rwX,go=rX", PROJECT_DIR], check=True)
+
+        from core import rpc
 
         closed = []
         for secret in (
+            *getattr(rpc, "PRIVATE_STATE_FILES", ()),
             "config.py",
             os.path.join("handlers", "texts.py"),
             os.path.join("settings", "config.py"),
@@ -2191,16 +2288,16 @@ def fix_permissions():
             ".env",
         ):
             secret_path = os.path.join(PROJECT_DIR, secret)
-            if os.path.exists(secret_path):
-                subprocess.run(["sudo", "chown", f"{user}:{user}", secret_path], check=False)
-                subprocess.run(["sudo", "chmod", "600", secret_path], check=False)
+            if os.path.isfile(secret_path) and not os.path.islink(secret_path):
+                _run_command(["sudo", "chown", f"{user}:{user}", secret_path], check=False)
+                _run_command(["sudo", "chmod", "600", secret_path], check=True)
                 closed.append(secret)
         if closed:
             console.print(f"  [faint]Секреты закрыты (600): {', '.join(closed)}[/faint]")
 
         launcher_path = os.path.join(PROJECT_DIR, "cli_launcher.py")
         if os.path.exists(launcher_path):
-            subprocess.run(["chmod", "+x", launcher_path], check=True)
+            _run_command(["chmod", "+x", launcher_path], check=True)
 
         step_ok(f"Права восстановлены для пользователя {user}.")
 
@@ -2216,7 +2313,17 @@ def clean_project_dir_safe(update_buttons=False, update_img=False, update_redis_
     """Удаляет старый код, сохраняя локальные настройки."""
     step_warn("Очистка проекта перед обновлением...")
 
+    from core import rpc
+
     preserved_paths = {os.path.join(PROJECT_DIR, path) for path in _local_docker_files()}
+    private_files = getattr(rpc, "PRIVATE_STATE_FILES", None)
+    if private_files is None:
+        private_files = [
+            name
+            for name in os.listdir(PROJECT_DIR)
+            if name.startswith(".") and os.path.isfile(os.path.join(PROJECT_DIR, name))
+        ]
+    preserved_paths.update(os.path.join(PROJECT_DIR, name) for name in private_files)
 
     preserved_paths.update([
         os.path.join(PROJECT_DIR, "config.py"),
@@ -2225,9 +2332,6 @@ def clean_project_dir_safe(update_buttons=False, update_img=False, update_redis_
         os.path.join(PROJECT_DIR, "settings", "config.py"),
         os.path.join(PROJECT_DIR, "settings", "texts.py"),
         os.path.join(PROJECT_DIR, ".git"),
-        os.path.join(PROJECT_DIR, ".cli_session"),
-        os.path.join(PROJECT_DIR, ".license_state"),
-        os.path.join(PROJECT_DIR, ".license_lease"),
         os.path.join(PROJECT_DIR, "modules"),
         os.path.join(PROJECT_DIR, "static"),
         os.path.join(PROJECT_DIR, "static", "web_uploads"),
@@ -2267,12 +2371,12 @@ def clean_project_dir_safe(update_buttons=False, update_img=False, update_redis_
             try:
                 os.remove(path)
             except PermissionError:
-                subprocess.run(["sudo", "rm", "-f", path])
+                _run_command(["sudo", "rm", "-f", path])
             except Exception as e:
                 step_fail(f"Не удалось удалить файл: {path}: {e}")
 
-        for dir in dirs:
-            dir_path = os.path.join(root, dir)
+        for directory in dirs:
+            dir_path = os.path.join(root, directory)
 
             if os.path.abspath(dir_path) in [
                 os.path.join(PROJECT_DIR, "handlers"),
@@ -2303,7 +2407,7 @@ def clean_project_dir_safe(update_buttons=False, update_img=False, update_redis_
             try:
                 os.rmdir(dir_path)
             except Exception:
-                subprocess.run(["sudo", "rm", "-rf", dir_path])
+                _run_command(["sudo", "rm", "-rf", dir_path])
 
 
 def install_git_if_needed():
@@ -2313,21 +2417,24 @@ def install_git_if_needed():
 def _pip_install_streamed(cmd, progress, task_id):
     import re as _re
 
-    proc = subprocess.Popen(
-        cmd, cwd=PROJECT_DIR, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1
-    )
-    for line in proc.stdout:
-        line = line.strip()
-        if not line:
-            continue
-        m = _re.match(r"(?:Using cached|Downloading|Collecting)\s+([A-Za-z0-9._-]+)", line)
-        if m:
-            progress.update(task_id, description=f"Зависимости: {m.group(1).split('-')[0]}")
-        elif line.startswith("Installing collected packages"):
-            progress.update(task_id, description="Зависимости: установка пакетов…")
-        elif line.startswith("Building wheel for"):
-            progress.update(task_id, description=f"Зависимости: сборка {line.split('for', 1)[1].strip().split(' ')[0]}")
-    proc.wait()
+    proc = _start_stream(cmd, cwd=PROJECT_DIR, stderr=subprocess.STDOUT)
+    try:
+        for line in proc.stdout:
+            line = line.strip()
+            if not line:
+                continue
+            m = _re.match(r"(?:Using cached|Downloading|Collecting)\s+([A-Za-z0-9._-]+)", line)
+            if m:
+                progress.update(task_id, description=f"Зависимости: {m.group(1).split('-')[0]}")
+            elif line.startswith("Installing collected packages"):
+                progress.update(task_id, description="Зависимости: установка пакетов…")
+            elif line.startswith("Building wheel for"):
+                progress.update(
+                    task_id, description=f"Зависимости: сборка {line.split('for', 1)[1].strip().split(' ')[0]}"
+                )
+        proc.wait()
+    finally:
+        _close_stream(proc)
     if proc.returncode != 0:
         raise subprocess.CalledProcessError(proc.returncode, cmd)
 
@@ -2336,7 +2443,7 @@ def install_dependencies():
     console.print("[title]Установка зависимостей...[/title]")
     install_core_packages_if_needed()
 
-    python312_path = shutil.which("python3.12")
+    python312_path = _find_python312()
     if not python312_path:
         step_fail("Не найден python3.12 в системе")
         step_warn("Установите Python 3.12: sudo apt install python3.12 python3.12-venv")
@@ -2353,7 +2460,7 @@ def install_dependencies():
                 shutil.rmtree("venv")
                 step_warn("Удалён старый venv")
 
-            subprocess.run([python312_path, "-m", "venv", "venv"], check=True)
+            _run_command([python312_path, "-m", "venv", "venv"], check=True)
 
             progress.update(task_id, description="Установка зависимостей...")
             _pip_install_streamed(
@@ -2373,8 +2480,8 @@ def restart_service():
     if ensure_systemd_service():
         console.print("[title]Перезапуск службы...[/title]")
         with console.status("[warn.bold]Перезапуск...[/warn.bold]"):
-            subprocess.run(["sudo", "systemctl", "enable", SERVICE_NAME], check=False)
-            subprocess.run(["sudo", "systemctl", "restart", SERVICE_NAME])
+            _run_command(["sudo", "systemctl", "enable", SERVICE_NAME], check=False)
+            _run_command(["sudo", "systemctl", "restart", SERVICE_NAME])
 
 
 _STARTUP_SUCCESS_MARKERS = (
@@ -2483,12 +2590,12 @@ def _extract_error_summary(lines: list[str]) -> list[str]:
 
 
 def _service_state() -> str:
-    result = subprocess.run(["systemctl", "is-active", SERVICE_NAME], capture_output=True, text=True)
+    result = _run_command(["systemctl", "is-active", SERVICE_NAME], capture_output=True, text=True)
     return (result.stdout or "").strip()
 
 
 def _journal_tail(lines: int = 30) -> list[str]:
-    result = subprocess.run(
+    result = _run_command(
         ["sudo", "journalctl", "-u", SERVICE_NAME, "-n", str(lines), "--no-pager", "-o", "cat"],
         capture_output=True,
         text=True,
@@ -2503,13 +2610,8 @@ def wait_for_bot_startup(timeout: int = 300) -> None:
     console.print(f"[title]Слежу за логами запуска бота (до {timeout} сек)...[/title]")
 
     try:
-        proc = subprocess.Popen(
-            ["sudo", "journalctl", "-u", SERVICE_NAME, "-f", "-n", "0", "--no-pager", "-o", "cat"],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            text=True,
-            bufsize=1,
-        )
+        cmd = ["sudo", "journalctl", "-u", SERVICE_NAME, "-f", "-n", "0", "--no-pager", "-o", "cat"]
+        proc = _start_stream(cmd)
     except Exception as e:
         step_warn(f"journalctl недоступен ({e}) — проверяю только статус службы.")
         sleep(10)
@@ -2557,9 +2659,9 @@ def wait_for_bot_startup(timeout: int = 300) -> None:
                         break
     finally:
         try:
-            proc.terminate()
-        except Exception:
-            pass
+            _close_stream(proc)
+        except Exception as exc:
+            logging.getLogger(__name__).debug("Не удалось завершить чтение журнала (%s)", type(exc).__name__)
 
     if verdict == "ok":
         step_ok("Успешно: бот полностью запущен.")
@@ -2584,7 +2686,7 @@ def wait_for_bot_startup(timeout: int = 300) -> None:
 
 def get_last_update_date():
     try:
-        result = subprocess.run(
+        result = _run_command(
             ["git", "-C", PROJECT_DIR, "log", "-1", "--format=%cd", "--date=format:%Y-%m-%d %H:%M:%S"],
             capture_output=True,
             text=True,
@@ -2593,8 +2695,8 @@ def get_last_update_date():
         value = result.stdout.strip()
         if result.returncode == 0 and value:
             return value
-    except Exception:
-        pass
+    except Exception as exc:
+        logging.getLogger(__name__).debug("Дата последнего обновления недоступна (%s)", type(exc).__name__)
 
     excluded_dirs = {".git", "venv", ".venv", "__pycache__", "build", "dist"}
     latest_mtime = 0.0
@@ -2604,11 +2706,12 @@ def get_last_update_date():
             path = os.path.join(root, file_name)
             try:
                 latest_mtime = max(latest_mtime, os.path.getmtime(path))
-            except Exception:
+            except Exception as exc:
+                logging.getLogger(__name__).debug("Пропускаю файл без времени изменения (%s)", type(exc).__name__)
                 continue
     if latest_mtime <= 0:
         return None
-    return datetime.fromtimestamp(latest_mtime).strftime("%Y-%m-%d %H:%M:%S")
+    return datetime.fromtimestamp(latest_mtime, timezone.utc).astimezone().strftime("%Y-%m-%d %H:%M:%S")
 
 
 def get_remote_commit(branch="main"):
@@ -2619,14 +2722,14 @@ def get_remote_commit(branch="main"):
             commit = response.json().get("sha")
             if isinstance(commit, str) and re.fullmatch(r"[0-9a-fA-F]{40}", commit):
                 return commit[:8]
-    except Exception:
-        pass
+    except Exception as exc:
+        logging.getLogger(__name__).debug("Версия удалённого репозитория недоступна (%s)", type(exc).__name__)
     return None
 
 
 def get_local_commit(project_dir):
     try:
-        result = subprocess.run(
+        result = _run_command(
             ["git", "-C", str(project_dir), "rev-parse", "--short=8", "HEAD"],
             capture_output=True,
             text=True,
@@ -2635,8 +2738,8 @@ def get_local_commit(project_dir):
         commit = result.stdout.strip()
         if result.returncode == 0 and re.fullmatch(r"[0-9a-fA-F]{8}", commit):
             return commit
-    except Exception:
-        pass
+    except Exception as exc:
+        logging.getLogger(__name__).debug("Локальная версия Git недоступна (%s)", type(exc).__name__)
     return None
 
 
@@ -2722,7 +2825,7 @@ def update_from_beta():
 
     try:
         os.chdir(PROJECT_DIR)
-        subprocess.run(["rm", "-rf", TEMP_DIR])
+        _run_command(["rm", "-rf", TEMP_DIR])
 
         clone_result = run_with_status(
             ["git", "clone", "--depth=1000000", "-b", "dev", GITHUB_REPO, TEMP_DIR],
@@ -2731,7 +2834,7 @@ def update_from_beta():
         if clone_result.returncode != 0:
             raise RuntimeError("git clone dev не удался")
 
-        subprocess.run(["sudo", "rm", "-rf", os.path.join(PROJECT_DIR, "venv")])
+        _run_command(["sudo", "rm", "-rf", os.path.join(PROJECT_DIR, "venv")])
         clean_project_dir_safe(
             update_buttons=update_buttons,
             update_img=update_img,
@@ -2747,19 +2850,20 @@ def update_from_beta():
         if rsync_result.returncode != 0:
             raise RuntimeError("rsync обновления не удался")
 
+        _observe_installed_release()
         migrate_settings_layout(PROJECT_DIR, out=console.print)
 
         modules_path = os.path.join(PROJECT_DIR, "modules")
         if not os.path.exists(modules_path):
             try:
                 os.makedirs(modules_path, exist_ok=True)
-            except Exception:
-                pass
+            except Exception as exc:
+                logging.getLogger(__name__).debug("Не удалось создать каталог модулей (%s)", type(exc).__name__)
 
         if os.path.exists(os.path.join(TEMP_DIR, ".git")):
-            subprocess.run(["cp", "-r", os.path.join(TEMP_DIR, ".git"), PROJECT_DIR])
+            _run_command(["cp", "-r", os.path.join(TEMP_DIR, ".git"), PROJECT_DIR])
 
-        subprocess.run(["rm", "-rf", TEMP_DIR])
+        _run_command(["rm", "-rf", TEMP_DIR])
 
         install_dependencies()
         _install_redis_for_system_update(local_version(PROJECT_DIR))
@@ -2785,7 +2889,7 @@ def _do_update_to_tag(tag_name: str, update_buttons: bool, update_img: bool, upd
         step_warn("Обновление отменено. Обновите config и texts и запустите снова.")
         return
 
-    subprocess.run(["rm", "-rf", TEMP_DIR])
+    _run_command(["rm", "-rf", TEMP_DIR])
     run_with_status(
         ["git", "clone", "--branch", tag_name, "--depth", "1", GITHUB_REPO, TEMP_DIR],
         status_text=f"Клонирование тега {tag_name}",
@@ -2793,7 +2897,7 @@ def _do_update_to_tag(tag_name: str, update_buttons: bool, update_img: bool, upd
     )
 
     step_fail("Начинается перезапись файлов бота!")
-    subprocess.run(["sudo", "rm", "-rf", os.path.join(PROJECT_DIR, "venv")])
+    _run_command(["sudo", "rm", "-rf", os.path.join(PROJECT_DIR, "venv")])
     clean_project_dir_safe(
         update_buttons=update_buttons,
         update_img=update_img,
@@ -2809,6 +2913,7 @@ def _do_update_to_tag(tag_name: str, update_buttons: bool, update_img: bool, upd
     if rsync_result.returncode != 0:
         raise RuntimeError(f"rsync тега {tag_name} не удался")
 
+    _observe_installed_release()
     migrate_settings_layout(PROJECT_DIR, out=console.print)
 
     modules_path = os.path.join(PROJECT_DIR, "modules")
@@ -2821,9 +2926,9 @@ def _do_update_to_tag(tag_name: str, update_buttons: bool, update_img: bool, upd
             step_fail(f"Не удалось создать папку modules: {e}")
 
     if os.path.exists(os.path.join(TEMP_DIR, ".git")):
-        subprocess.run(["cp", "-r", os.path.join(TEMP_DIR, ".git"), PROJECT_DIR])
+        _run_command(["cp", "-r", os.path.join(TEMP_DIR, ".git"), PROJECT_DIR])
 
-    subprocess.run(["rm", "-rf", TEMP_DIR])
+    _run_command(["rm", "-rf", TEMP_DIR])
 
     install_dependencies()
     _install_redis_for_system_update(tag_name)
@@ -2931,8 +3036,8 @@ def _get_saved_web_tag() -> str:
             tag = f.read().strip()
         if tag in WEB_TAG_CHOICES:
             return tag
-    except Exception:
-        pass
+    except Exception as exc:
+        logging.getLogger(__name__).debug("Сохранённая версия веба недоступна (%s)", type(exc).__name__)
     return WEB_TAG_DEFAULT
 
 
@@ -2941,8 +3046,8 @@ def _save_web_tag(tag: str) -> None:
         os.makedirs(WEB_DIR, exist_ok=True)
         with open(WEB_TAG_FILE, "w") as f:
             f.write(tag)
-    except Exception:
-        pass
+    except Exception as exc:
+        logging.getLogger(__name__).debug("Не удалось сохранить выбранную версию веба (%s)", type(exc).__name__)
 
 
 def _ensure_web_logs_dir() -> None:
@@ -2952,11 +3057,13 @@ def _ensure_web_logs_dir() -> None:
         os.chown(logs_dir, 1001, 1001)
     except PermissionError:
         try:
-            subprocess.run(["sudo", "chown", "-R", "1001:1001", logs_dir], check=False)
-        except Exception:
-            pass
-    except Exception:
-        pass
+            _run_command(["sudo", "chown", "-R", "1001:1001", logs_dir], check=False)
+        except Exception as exc:
+            logging.getLogger(__name__).debug(
+                "Не удалось изменить владельца журнала через sudo (%s)", type(exc).__name__
+            )
+    except Exception as exc:
+        logging.getLogger(__name__).debug("Не удалось подготовить каталог журналов сайта (%s)", type(exc).__name__)
 
 
 def _ensure_web_custom_element_data_volume(compose_path: str) -> bool:
@@ -3023,10 +3130,10 @@ def _ensure_web_custom_element_data_volume(compose_path: str) -> bool:
     return True
 
 
-def _migrate_web_custom_element_data_to_volume() -> bool:
+def _migrate_web_custom_element_data_to_volume(*, preserve_mount: bool = False) -> bool:
     data_path = "/app/.data/custom-element-builder"
     expected_volume = f"{WEB_CONTAINER_NAME}_custom_element_builder_data"
-    inspected = subprocess.run(
+    inspected = _run_command(
         [
             "docker",
             "inspect",
@@ -3039,7 +3146,7 @@ def _migrate_web_custom_element_data_to_volume() -> bool:
         check=False,
     )
     if inspected.returncode != 0:
-        existing = subprocess.run(
+        existing = _run_command(
             ["docker", "ps", "-a", "--filter", f"name=^{WEB_CONTAINER_NAME}$", "--format", "{{.Names}}"],
             capture_output=True,
             text=True,
@@ -3056,12 +3163,12 @@ def _migrate_web_custom_element_data_to_volume() -> bool:
     inspected_lines = (inspected.stdout or "").splitlines()
     is_running = bool(inspected_lines and inspected_lines[0].strip() == "true")
     current_mount = inspected_lines[1].strip() if len(inspected_lines) > 1 else ""
-    if current_mount == f"volume {expected_volume}":
+    if current_mount == f"volume {expected_volume}" or (preserve_mount and current_mount):
         return True
 
     was_stopped = False
     if is_running:
-        stopped = subprocess.run(
+        stopped = _run_command(
             ["docker", "stop", WEB_CONTAINER_NAME],
             capture_output=True,
             text=True,
@@ -3075,15 +3182,15 @@ def _migrate_web_custom_element_data_to_volume() -> bool:
     def restore_old_container() -> None:
         if was_stopped:
             try:
-                subprocess.run(["docker", "start", WEB_CONTAINER_NAME], capture_output=True, text=True, check=False)
-            except Exception:
-                pass
+                _run_command(["docker", "start", WEB_CONTAINER_NAME], capture_output=True, text=True, check=False)
+            except Exception as exc:
+                logging.getLogger(__name__).debug("Не удалось запустить предыдущий контейнер (%s)", type(exc).__name__)
 
     try:
         with tempfile.TemporaryDirectory(prefix="solo-brick-custom-elements-") as temp_dir:
             source_dir = os.path.join(temp_dir, "custom-element-builder")
             os.makedirs(source_dir, exist_ok=True)
-            copied = subprocess.run(
+            copied = _run_command(
                 ["docker", "cp", f"{WEB_CONTAINER_NAME}:{data_path}/.", source_dir],
                 capture_output=True,
                 text=True,
@@ -3103,7 +3210,7 @@ def _migrate_web_custom_element_data_to_volume() -> bool:
                 return True
 
             step_info("Переношу загрузки и файлы сборок custom elements в постоянный Docker volume...")
-            migrated = subprocess.run(
+            migrated = _run_command(
                 [
                     "docker",
                     "compose",
@@ -3133,6 +3240,9 @@ def _migrate_web_custom_element_data_to_volume() -> bool:
 
             step_ok("Загрузки и файлы сборок custom elements перенесены в постоянный Docker volume.")
             return True
+    except KeyboardInterrupt:
+        restore_old_container()
+        raise
     except Exception as e:
         restore_old_container()
         step_fail(f"Ошибка переноса файлов custom elements: {e}")
@@ -3160,8 +3270,8 @@ def _read_env_value(env_path: str, key: str) -> str:
                 else:
                     value = re.split(r"\s+#", raw, maxsplit=1)[0].strip()
         return value
-    except Exception:
-        pass
+    except Exception as exc:
+        logging.getLogger(__name__).debug("Переменная окружения недоступна (%s)", type(exc).__name__)
     return ""
 
 
@@ -3225,9 +3335,9 @@ def _find_local_web_source() -> str | None:
 
 
 def _copy_local_web_source(src: str, dst: str) -> bool:
-    subprocess.run(["rm", "-rf", dst], check=False)
+    _run_command(["rm", "-rf", dst], check=False)
     if shutil.which("rsync"):
-        result = subprocess.run(
+        result = _run_command(
             [
                 "rsync",
                 "-a",
@@ -3290,7 +3400,7 @@ def _prepare_web_sources(dst: str) -> bool:
 def _pull_web_image(tag: str) -> bool:
     image = _web_image(tag)
     console.print(f"[accent]Загрузка готового образа: {image}[/accent]")
-    result = subprocess.run(
+    result = _run_command(
         ["docker", "pull", image],
         check=False,
     )
@@ -3305,7 +3415,7 @@ def _build_web_image(src_dir: str, tag: str) -> bool:
         step_fail("В исходниках нет Dockerfile")
         return False
     console.print("[accent]Сборка Docker-образа (несколько минут)...[/accent]")
-    result = subprocess.run(
+    result = _run_command(
         ["docker", "build", "-t", _web_image(tag), "."],
         cwd=src_dir,
         check=False,
@@ -3359,8 +3469,8 @@ def _authorize_web_install(code: str, password: str) -> bool:
         from core.rpc import authorize_web_install
 
         return authorize_web_install(code, password, out=console.print)
-    except Exception:
-        pass
+    except Exception as exc:
+        logging.getLogger(__name__).debug("Проверка установки сайта через RPC недоступна (%s)", type(exc).__name__)
 
     if os.path.exists(VENV_PYTHON):
         script = (
@@ -3374,15 +3484,17 @@ def _authorize_web_install(code: str, password: str) -> bool:
             "sys.exit(0 if ok else 1)\n"
         )
         try:
-            result = subprocess.run(
+            result = _run_command(
                 [VENV_PYTHON, "-c", script, PROJECT_DIR],
                 input=json.dumps({"code": code, "password": password}),
                 text=True,
                 cwd=PROJECT_DIR,
             )
             return result.returncode == 0
-        except Exception:
-            pass
+        except Exception as exc:
+            logging.getLogger(__name__).debug(
+                "Проверка установки сайта в отдельном процессе недоступна (%s)", type(exc).__name__
+            )
 
     step_fail("Не удалось загрузить модуль проверки лицензии")
     console.print(
@@ -3395,7 +3507,7 @@ def _docker_daemon_ready(timeout_sec: int = 40) -> bool:
     """Ждёт, пока демон Docker начнёт отвечать."""
     deadline = time_mod.time() + timeout_sec
     while time_mod.time() < deadline:
-        result = subprocess.run(["docker", "info"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        result = _run_command(["docker", "info"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         if result.returncode == 0:
             return True
         sleep(2)
@@ -3404,14 +3516,14 @@ def _docker_daemon_ready(timeout_sec: int = 40) -> bool:
 
 def _compose_plugin_ready() -> bool:
     """Проверяет плагин docker compose и подсказывает, как его поставить."""
-    result = subprocess.run(["docker", "compose", "version"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    result = _run_command(["docker", "compose", "version"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     if result.returncode == 0:
         return True
     step_warn("Docker есть, а плагина docker compose нет — без него контейнеры не поднять.")
     if shutil.which("apt-get") and safe_confirm("Поставить плагин docker compose?", default=True):
-        subprocess.run(["apt-get", "update", "-qq"], check=False)
-        subprocess.run(["apt-get", "install", "-y", "-qq", "docker-compose-plugin"], check=False)
-        result = subprocess.run(["docker", "compose", "version"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        _run_command(["apt-get", "update", "-qq"], check=False)
+        _run_command(["apt-get", "install", "-y", "-qq", "docker-compose-plugin"], check=False)
+        result = _run_command(["docker", "compose", "version"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         if result.returncode == 0:
             step_ok("Плагин docker compose установлен.")
             return True
@@ -3434,19 +3546,20 @@ def _ensure_docker():
     if shutil.which("docker"):
         if not _docker_daemon_ready(timeout_sec=5):
             step_warn("Docker установлен, но не запущен — запускаю.")
-            subprocess.run(["sudo", "systemctl", "start", "docker"], check=False)
+            _run_command(["sudo", "systemctl", "start", "docker"], check=False)
             if not _docker_daemon_ready():
                 step_fail("Демон Docker не отвечает. Проверьте: systemctl status docker")
                 return False
         return _compose_plugin_ready()
     console.print("[accent]Установка Docker...[/accent]")
     try:
-        subprocess.run("curl -fsSL https://get.docker.com | sh", shell=True, check=True)
+        script = _run_command(["curl", "-fsSL", "https://get.docker.com"], check=True, stdout=subprocess.PIPE)
+        _run_command(["sh"], input=script.stdout, check=True)
     except subprocess.CalledProcessError:
         step_fail("Не удалось установить Docker.")
         return False
-    subprocess.run(["sudo", "systemctl", "enable", "docker"], check=False)
-    subprocess.run(["sudo", "systemctl", "start", "docker"], check=False)
+    _run_command(["sudo", "systemctl", "enable", "docker"], check=False)
+    _run_command(["sudo", "systemctl", "start", "docker"], check=False)
     if not _docker_daemon_ready():
         step_fail("Docker установлен, но демон не отвечает. Проверьте: systemctl status docker")
         return False
@@ -3455,7 +3568,7 @@ def _ensure_docker():
 
 def _port_owner(port: int) -> str | None:
     try:
-        result = subprocess.run(
+        result = _run_command(
             ["ss", "-ltnp", f"sport = :{port}"],
             capture_output=True,
             text=True,
@@ -3463,7 +3576,7 @@ def _port_owner(port: int) -> str | None:
         )
         out = (result.stdout or "").strip()
         if result.returncode == 0 and "LISTEN" in out:
-            lines = [l for l in out.splitlines() if "LISTEN" in l]
+            lines = [line for line in out.splitlines() if "LISTEN" in line]
             if lines:
                 match = re.search(r'users:\(\("([^"]+)"', lines[0])
                 return match.group(1) if match else "занят"
@@ -3507,8 +3620,8 @@ def _ensure_nginx():
             status_text="Установка nginx",
             check=True,
         )
-        subprocess.run(["sudo", "systemctl", "enable", "nginx"], check=False)
-        subprocess.run(["sudo", "systemctl", "start", "nginx"], check=False)
+        _run_command(["sudo", "systemctl", "enable", "nginx"], check=False)
+        _run_command(["sudo", "systemctl", "start", "nginx"], check=False)
         return True
     except subprocess.CalledProcessError:
         step_warn("Не удалось установить nginx автоматически.")
@@ -3522,7 +3635,8 @@ def _public_ip() -> str | None:
             ip = (response.text or "").strip()
             if response.status_code == 200 and ip:
                 return ip
-        except Exception:
+        except Exception as exc:
+            logging.getLogger(__name__).debug("Источник внешнего IP недоступен (%s)", type(exc).__name__)
             continue
     return None
 
@@ -3577,7 +3691,7 @@ def _bot_docker_network() -> str | None:
     if not shutil.which("docker"):
         return None
     try:
-        running = subprocess.run(
+        running = _run_command(
             ["docker", "ps", "--filter", "name=^solobot$", "--format", "{{.Names}}"],
             capture_output=True,
             text=True,
@@ -3585,7 +3699,7 @@ def _bot_docker_network() -> str | None:
         )
         if (running.stdout or "").strip() != "solobot":
             return None
-        networks = subprocess.run(
+        networks = _run_command(
             ["docker", "inspect", "-f", "{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}", "solobot"],
             capture_output=True,
             text=True,
@@ -3598,16 +3712,19 @@ def _bot_docker_network() -> str | None:
 
 
 def _wait_for_web_container(web_port: int, timeout_sec: int = 60) -> bool:
-    import socket
+    from http.client import HTTPException
 
-    deadline = time_mod.time() + timeout_sec
-    with console.status(f"[brand]Ожидание контейнера на :{web_port}...[/brand]", spinner="dots"):
-        while time_mod.time() < deadline:
+    deadline = time_mod.monotonic() + timeout_sec
+    url = f"http://127.0.0.1:{web_port}/api/health"
+    with console.status(f"[brand]Проверка сайта на порту {web_port}...[/brand]", spinner="dots"):
+        while time_mod.monotonic() < deadline:
             try:
-                with socket.create_connection(("127.0.0.1", web_port), timeout=2):
+                response = http_get(url, timeout=2)
+                if response.status_code == 200 and response.json().get("status") == "ok":
                     return True
-            except Exception:
-                sleep(2)
+            except (HTTPException, OSError, ValueError, AttributeError):
+                pass
+            sleep(2)
     return False
 
 
@@ -3649,6 +3766,18 @@ def _web_nginx_snippet(domain: str, web_port: int) -> str:
     location = /sw.js {{
         proxy_pass http://127.0.0.1:{web_port};
         add_header Cache-Control "no-cache";
+    }}
+
+    location ~ ^/api/web/packs/(?:inspect|import)-zip/?$ {{
+        client_max_body_size 129m;
+        proxy_pass http://127.0.0.1:{web_port};
+        proxy_http_version 1.1;
+        proxy_request_buffering off;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_read_timeout 300s;
     }}
 
     location / {{
@@ -3694,7 +3823,8 @@ def _nginx_domain_conflict(domain: str) -> str | None:
                 real = os.path.realpath(path)
                 with open(real) as f:
                     text = f.read()
-            except Exception:
+            except Exception as exc:
+                logging.getLogger(__name__).debug("Не удалось проверить конфигурацию nginx (%s)", type(exc).__name__)
                 continue
             for line in text.splitlines():
                 stripped = line.strip()
@@ -3708,6 +3838,14 @@ def _nginx_domain_conflict(domain: str) -> str | None:
     return None
 
 
+def _write_proxy_config(path: str, body: str, *, append: bool = False) -> None:
+    """Передаёт конфигурацию прокси через stdin без общих временных файлов."""
+    options = ["-a"] if append else []
+    _run_command(
+        ["sudo", "tee", *options, "--", path], input=body.encode("utf-8"), stdout=subprocess.DEVNULL, check=True
+    )
+
+
 def _setup_nginx(domain, web_port=3000):
     """Настраивает отдельный блок домена сайта в Nginx."""
     conf = f"""server {{
@@ -3718,12 +3856,10 @@ def _setup_nginx(domain, web_port=3000):
     conf_path = f"/etc/nginx/sites-available/solo-{domain}"
     enabled_path = f"/etc/nginx/sites-enabled/solo-{domain}"
     try:
-        with open("/tmp/_solo_nginx.conf", "w") as f:
-            f.write(conf)
-        subprocess.run(["sudo", "cp", "/tmp/_solo_nginx.conf", conf_path], check=True)
-        subprocess.run(["sudo", "ln", "-sf", conf_path, enabled_path], check=True)
-        subprocess.run(["sudo", "nginx", "-t"], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        subprocess.run(["sudo", "systemctl", "reload", "nginx"], check=True)
+        _write_proxy_config(conf_path, conf)
+        _run_command(["sudo", "ln", "-sf", conf_path, enabled_path], check=True)
+        _run_command(["sudo", "nginx", "-t"], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        _run_command(["sudo", "systemctl", "reload", "nginx"], check=True)
         return True
     except subprocess.CalledProcessError:
         step_warn("Не удалось настроить nginx.")
@@ -3735,7 +3871,7 @@ def _detect_proxies() -> dict:
 
     def _active(svc: str) -> bool:
         try:
-            r = subprocess.run(["systemctl", "is-active", svc], capture_output=True, text=True)
+            r = _run_command(["systemctl", "is-active", svc], capture_output=True, text=True)
             return r.stdout.strip() == "active"
         except Exception:
             return False
@@ -3771,7 +3907,8 @@ def _caddy_domain_conflict(domain: str) -> str | None:
         try:
             with open(path) as f:
                 text = f.read()
-        except Exception:
+        except Exception as exc:
+            logging.getLogger(__name__).debug("Не удалось проверить конфигурацию Caddy (%s)", type(exc).__name__)
             continue
         for line in text.splitlines():
             s = line.strip()
@@ -3806,20 +3943,24 @@ def _ensure_caddy() -> bool:
             status_text="Зависимости Caddy",
             check=True,
         )
-        subprocess.run(
-            "curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/gpg.key' | sudo gpg --dearmor -o /usr/share/keyrings/caddy-stable-archive-keyring.gpg",
-            shell=True,
+        source = "https://dl.cloudsmith.io/public/caddy/stable"
+        key = _run_command(["curl", "-1sLf", f"{source}/gpg.key"], stdout=subprocess.PIPE, check=True)
+        _run_command(
+            ["sudo", "gpg", "--dearmor", "-o", "/usr/share/keyrings/caddy-stable-archive-keyring.gpg"],
+            input=key.stdout,
             check=True,
         )
-        subprocess.run(
-            "curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/debian.deb.txt' | sudo tee /etc/apt/sources.list.d/caddy-stable.list > /dev/null",
-            shell=True,
+        packages = _run_command(["curl", "-1sLf", f"{source}/debian.deb.txt"], stdout=subprocess.PIPE, check=True)
+        _run_command(
+            ["sudo", "tee", "/etc/apt/sources.list.d/caddy-stable.list"],
+            input=packages.stdout,
+            stdout=subprocess.DEVNULL,
             check=True,
         )
         run_with_status(["sudo", "apt-get", "update"], status_text="apt update", check=True)
         run_with_status(["sudo", "apt-get", "install", "-y", "caddy"], status_text="Установка Caddy", check=True)
-        subprocess.run(["sudo", "systemctl", "enable", "caddy"], check=False)
-        subprocess.run(["sudo", "systemctl", "start", "caddy"], check=False)
+        _run_command(["sudo", "systemctl", "enable", "caddy"], check=False)
+        _run_command(["sudo", "systemctl", "start", "caddy"], check=False)
         return True
     except subprocess.CalledProcessError:
         step_warn("Не удалось установить Caddy автоматически.")
@@ -3831,19 +3972,17 @@ def _setup_caddy(domain, web_port=3000) -> bool:
     caddyfile = "/etc/caddy/Caddyfile"
     snippet = _web_caddy_snippet(domain, int(web_port))
     try:
-        subprocess.run(["sudo", "mkdir", "-p", "/etc/caddy"], check=True)
+        _run_command(["sudo", "mkdir", "-p", "/etc/caddy"], check=True)
         if not os.path.isfile(caddyfile):
-            subprocess.run(["sudo", "touch", caddyfile], check=True)
-        with open("/tmp/_solo_caddy.conf", "w") as f:
-            f.write(f"\n# --- Solo web-app ({domain}) ---\n{snippet}\n")
-        subprocess.run(["sudo", "bash", "-c", f"cat /tmp/_solo_caddy.conf >> {caddyfile}"], check=True)
-        subprocess.run(
+            _run_command(["sudo", "touch", caddyfile], check=True)
+        _write_proxy_config(caddyfile, f"\n# --- Solo web-app ({domain}) ---\n{snippet}\n", append=True)
+        _run_command(
             ["sudo", "caddy", "validate", "--adapter", "caddyfile", "--config", caddyfile],
             check=True,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
-        subprocess.run(["sudo", "systemctl", "reload", "caddy"], check=True)
+        _run_command(["sudo", "systemctl", "reload", "caddy"], check=True)
         return True
     except subprocess.CalledProcessError:
         console.print(
@@ -3904,12 +4043,10 @@ def _setup_bot_nginx(domain: str, conf: str) -> bool:
     conf_path = f"/etc/nginx/sites-available/solo-bot-{domain}"
     enabled_path = f"/etc/nginx/sites-enabled/solo-bot-{domain}"
     try:
-        with open("/tmp/_solo_bot_nginx.conf", "w") as f:
-            f.write(conf)
-        subprocess.run(["sudo", "cp", "/tmp/_solo_bot_nginx.conf", conf_path], check=True)
-        subprocess.run(["sudo", "ln", "-sf", conf_path, enabled_path], check=True)
-        subprocess.run(["sudo", "nginx", "-t"], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        subprocess.run(["sudo", "systemctl", "reload", "nginx"], check=True)
+        _write_proxy_config(conf_path, conf)
+        _run_command(["sudo", "ln", "-sf", conf_path, enabled_path], check=True)
+        _run_command(["sudo", "nginx", "-t"], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        _run_command(["sudo", "systemctl", "reload", "nginx"], check=True)
         return True
     except subprocess.CalledProcessError:
         step_warn("Не удалось настроить nginx для бота.")
@@ -3919,19 +4056,17 @@ def _setup_bot_nginx(domain: str, conf: str) -> bool:
 def _setup_bot_caddy(domain: str, block: str) -> bool:
     caddyfile = "/etc/caddy/Caddyfile"
     try:
-        subprocess.run(["sudo", "mkdir", "-p", "/etc/caddy"], check=True)
+        _run_command(["sudo", "mkdir", "-p", "/etc/caddy"], check=True)
         if not os.path.isfile(caddyfile):
-            subprocess.run(["sudo", "touch", caddyfile], check=True)
-        with open("/tmp/_solo_bot_caddy.conf", "w") as f:
-            f.write(f"\n# --- SoloBot ({domain}) ---\n{block}\n")
-        subprocess.run(["sudo", "bash", "-c", f"cat /tmp/_solo_bot_caddy.conf >> {caddyfile}"], check=True)
-        subprocess.run(
+            _run_command(["sudo", "touch", caddyfile], check=True)
+        _write_proxy_config(caddyfile, f"\n# --- SoloBot ({domain}) ---\n{block}\n", append=True)
+        _run_command(
             ["sudo", "caddy", "validate", "--adapter", "caddyfile", "--config", caddyfile],
             check=True,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
-        subprocess.run(["sudo", "systemctl", "reload", "caddy"], check=True)
+        _run_command(["sudo", "systemctl", "reload", "caddy"], check=True)
         return True
     except subprocess.CalledProcessError:
         step_warn("Не удалось настроить Caddy для бота.")
@@ -4053,7 +4188,7 @@ def _ensure_certbot_nginx() -> bool:
             step_warn("Не удалось установить certbot.")
             return False
 
-    plugins = subprocess.run(["sudo", "certbot", "plugins"], capture_output=True, text=True)
+    plugins = _run_command(["sudo", "certbot", "plugins"], capture_output=True, text=True)
     if "nginx" in (plugins.stdout + plugins.stderr):
         return True
 
@@ -4080,7 +4215,7 @@ def _setup_ssl(domain):
     if not _ensure_certbot_nginx():
         return False
     try:
-        subprocess.run(
+        _run_command(
             [
                 "sudo",
                 "certbot",
@@ -4462,9 +4597,9 @@ services:
     if not _migrate_web_custom_element_data_to_volume():
         return
     console.print("[accent]Запуск контейнера...[/accent]")
-    started = subprocess.run(["docker", "compose", "up", "-d"], cwd=WEB_DIR, check=False)
+    started = _run_command(["docker", "compose", "up", "-d"], cwd=WEB_DIR, check=False)
     if started.returncode != 0:
-        subprocess.run(["docker", "start", WEB_CONTAINER_NAME], capture_output=True, text=True, check=False)
+        _run_command(["docker", "start", WEB_CONTAINER_NAME], capture_output=True, text=True, check=False)
         step_fail("Не удалось запустить веб-контейнер. Старый контейнер запущен, если он существовал.")
         return
     _save_web_tag(web_tag)
@@ -4627,7 +4762,7 @@ def _read_env_domain() -> str | None:
 
 def _web_container_status() -> str:
     try:
-        result = subprocess.run(
+        result = _run_command(
             ["docker", "compose", "ps", "--format", "{{.State}}"],
             cwd=WEB_DIR,
             capture_output=True,
@@ -4657,7 +4792,7 @@ def uninstall_website():
             f"[err.bold]Вы собираетесь полностью удалить сайт.[/err.bold]\n\n"
             f"[text]Будет удалено:[/text]\n"
             f"  • Docker-контейнеры и volumes (данные кабинета)\n"
-            f"  • Docker-образ {_web_image(_get_saved_web_tag())}\n"
+            f"  • Docker-образ {_web_image(_get_saved_web_tag())} и локальная точка отката\n"
             f"  • Папка проекта [bold]{WEB_DIR}[/bold] (.env, логи)\n"
             + (f"  • Nginx-конфиг [bold]/etc/nginx/sites-*/solo-{domain}[/bold]\n" if domain else "")
             + (f"  • SSL-сертификат для [bold]{domain}[/bold]\n" if domain else "")
@@ -4692,34 +4827,308 @@ def uninstall_website():
             ["docker", "image", "rm", "-f", _web_image(tag)],
             status_text=f"Удаление образа {_web_image(tag)}",
         )
-    except Exception:
-        pass
+    except Exception as exc:
+        logging.getLogger(__name__).debug("Не удалось остановить сервисы сайта (%s)", type(exc).__name__)
+
+    try:
+        previous = _web_previous_release()
+        if previous:
+            _web_drop_pin(previous[0])
+    except (OSError, RuntimeError):
+        step_warn("Не удалось прочитать локальную точку отката сайта.")
 
     if domain:
         for path in (
             f"/etc/nginx/sites-enabled/solo-{domain}",
             f"/etc/nginx/sites-available/solo-{domain}",
         ):
-            subprocess.run(["sudo", "rm", "-f", path], check=False)
-        subprocess.run(["sudo", "systemctl", "reload", "nginx"], check=False)
+            _run_command(["sudo", "rm", "-f", path], check=False)
+        _run_command(["sudo", "systemctl", "reload", "nginx"], check=False)
 
         if shutil.which("certbot"):
-            subprocess.run(
+            _run_command(
                 ["sudo", "certbot", "delete", "--non-interactive", "--cert-name", domain],
                 check=False,
             )
 
-    subprocess.run(["sudo", "rm", "-rf", WEB_DIR], check=False)
+    _run_command(["sudo", "rm", "-rf", WEB_DIR], check=False)
 
     if domain:
         vapid_file = os.path.expanduser(f"~/.solobot_vapid_{domain}.txt")
         if os.path.exists(vapid_file):
             try:
                 os.remove(vapid_file)
-            except Exception:
-                pass
+            except Exception as exc:
+                logging.getLogger(__name__).debug("Не удалось удалить файл VAPID (%s)", type(exc).__name__)
 
     step_ok("Сайт удалён.")
+
+
+def _web_command(*args: str, timeout: int = 15) -> str:
+    """Запускает Docker в каталоге сайта."""
+    result = _run_command(["docker", *args], cwd=WEB_DIR, capture_output=True, text=True, timeout=timeout, check=False)
+    if result.returncode:
+        action = " ".join(args[:2])
+        raise RuntimeError(f"Не удалось выполнить docker {action} для сайта.")
+    return (result.stdout or "").strip()
+
+
+def _web_write(path: str, value: str) -> None:
+    """Заменяет файл целиком с сохранением прав."""
+    path = os.path.realpath(path)
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=os.path.dirname(path), delete=False) as tmp:
+        name = tmp.name
+        try:
+            if os.path.exists(path):
+                os.chmod(name, os.stat(path).st_mode & 0o777)
+            tmp.write(value)
+            tmp.flush()
+            os.fsync(tmp.fileno())
+            os.replace(name, path)
+        finally:
+            if os.path.exists(name):
+                os.unlink(name)
+
+
+def _web_release(image_id: str, tag: str) -> tuple[str, str]:
+    """Проверяет локальный идентификатор образа и канал."""
+    if (
+        not isinstance(image_id, str)
+        or not re.fullmatch(r"sha256:[0-9a-f]{64}", image_id)
+        or tag not in WEB_TAG_CHOICES
+    ):
+        raise RuntimeError("Некорректный ID образа или канал сайта.")
+    return image_id, tag
+
+
+def _web_current_release() -> tuple[str, str] | None:
+    """Берёт ID из контейнера до обновления подвижного тега."""
+    container = _web_command("compose", "ps", "--all", "--quiet", "web")
+    if not container:
+        return None
+    if not re.fullmatch(r"[a-f0-9]{6,64}", container):
+        raise RuntimeError("Не удалось однозначно определить контейнер web.")
+    data = _web_command("container", "inspect", "--format", "{{.Image}} {{.Config.Image}}", container)
+    image_id, _, reference = data.partition(" ")
+    channel = next((tag for tag in WEB_TAG_CHOICES if _web_image(tag) == reference), _get_saved_web_tag())
+    return _web_release(image_id, channel)
+
+
+def _web_previous_release() -> tuple[str, str] | None:
+    """Читает сохранённую точку отката сайта."""
+    try:
+        with open(os.path.join(WEB_DIR, ".image-rollback.json"), encoding="utf-8") as file:
+            state = json.load(file)
+    except FileNotFoundError:
+        return None
+    except ValueError as exc:
+        raise RuntimeError("Повреждена запись о предыдущей версии сайта.") from exc
+    if not isinstance(state, dict):
+        raise RuntimeError("Не удалось прочитать точку отката сайта.")
+    return _web_release(state.get("image_id"), state.get("channel"))
+
+
+def _web_local_tag(image_id: str) -> str:
+    return f"{WEB_CONTAINER_NAME}:rollback-{image_id.removeprefix('sha256:')}"
+
+
+def _web_release_text(release: tuple[str, str]) -> str:
+    image_id, tag = release
+    label = _docker_label("image", image_id)
+    suffix = f" · {label}" if label and _parse_solo_brick_semver(label) else ""
+    return f"{tag}{suffix} · {image_id[7:19]}"
+
+
+def _web_service() -> dict:
+    """Читает действующие параметры web с учётом файлов переопределений."""
+    config = json.loads(_web_command("compose", "config", "--format", "json"))
+    service = config.get("services", {}).get("web", {})
+    if service.get("image") not in {_web_image(tag) for tag in WEB_TAG_CHOICES}:
+        raise RuntimeError("В Compose для web указан собственный образ. Сохранены ваши настройки.")
+    return service
+
+
+def _web_port(service: dict) -> int:
+    for binding in service.get("ports") or []:
+        if str(binding.get("target")) == "3000" and binding.get("published"):
+            port = binding["published"]
+            break
+    else:
+        port = _read_env_value(os.path.join(WEB_DIR, ".env"), "WEB_PORT") or 3000
+    if not str(port).isdecimal() or not 1 <= int(port) <= 65535:
+        raise RuntimeError("Не удалось определить порт сайта для проверки /api/health.")
+    return int(port)
+
+
+def _web_compose_for_channel(compose: str, tag: str, add_host: bool) -> str:
+    """Меняет только управляемые параметры сервиса web."""
+    lines = compose.splitlines(keepends=True)
+    start = next((i for i, line in enumerate(lines) if line.rstrip() == "  web:"), None)
+    if start is None:
+        return compose
+    end = next(
+        (i for i in range(start + 1, len(lines)) if lines[i].strip() and not lines[i].startswith("    ")),
+        len(lines),
+    )
+    pattern = re.compile(
+        r"""^(    image:\s*)(["']?)""" + re.escape(WEB_IMAGE_REPO) + r""":(?:latest|dev)\2(?=\s*(?:#.*)?$)"""
+    )
+    for i in range(start + 1, end):
+        if pattern.match(lines[i]):
+            lines[i] = pattern.sub(lambda m: m[1] + m[2] + _web_image(tag) + m[2], lines[i])
+            break
+    if add_host and not any(line.startswith("    extra_hosts:") for line in lines[start:end]):
+        if not lines[end - 1].endswith("\n"):
+            lines[end - 1] += "\n"
+        lines.insert(end, '    extra_hosts:\n      - "host.docker.internal:host-gateway"\n')
+    return "".join(lines)
+
+
+def _web_start(release: tuple[str, str], port: int) -> None:
+    """Запускает только web из локального образа и проверяет результат."""
+    _web_command(
+        "compose", "up", "-d", "--no-deps", "--no-build", "--pull", "never", "--force-recreate", "web", timeout=180
+    )
+    if not _wait_for_web_container(port, timeout_sec=60) or _web_current_release() != release:
+        raise RuntimeError("Новый контейнер не прошёл проверку образа или /api/health.")
+
+
+def _web_drop_pin(image_id: str) -> None:
+    """Снимает служебный тег без принудительного удаления образа."""
+    try:
+        _web_command("image", "rm", _web_local_tag(image_id))
+    except (RuntimeError, OSError, subprocess.SubprocessError):
+        step_warn("Не удалось снять старый служебный тег образа сайта.")
+
+
+def _apply_web_release(tag: str | None) -> None:
+    """Обновляет образ сайта или возвращает предыдущую рабочую версию."""
+    rollback = tag is None
+    try:
+        previous = _web_previous_release()
+    except RuntimeError:
+        if rollback:
+            raise
+        step_warn("Запись о прошлой версии повреждена. После успешного обновления будет сохранена новая.")
+        previous = None
+    if rollback and not previous:
+        step_warn("Пока нет сохранённой версии. Точка отката появится после обновления через пункт 5.")
+        return
+    service = _web_service()
+    port = _web_port(service)
+    current = _web_current_release()
+    if current is None:
+        try:
+            local = _web_command("image", "inspect", "--format", "{{.Id}}", service["image"])
+        except RuntimeError:
+            step_warn("Контейнер и локальный образ сайта отсутствуют. Новая точка отката не будет создана.")
+        else:
+            current = _web_release(local, service["image"].rsplit(":", 1)[-1])
+            step_info("Контейнер отсутствует. Для возврата использую локальный образ из Compose.")
+    if current:
+        step_info(f"Текущий образ — {_web_release_text(current)}")
+        if service["image"] != _web_image(current[1]):
+            raise RuntimeError("Канал контейнера отличается от image в Compose. Проверьте конфигурацию сайта.")
+    if rollback and previous:
+        image_id, tag = previous
+        try:
+            stored = _web_command("image", "inspect", "--format", "{{.Id}}", _web_local_tag(image_id))
+        except RuntimeError as exc:
+            raise RuntimeError("Предыдущий образ сайта не найден локально.") from exc
+        if stored != image_id:
+            raise RuntimeError("ID сохранённого образа отличается от записи о предыдущей версии.")
+        step_info(f"Для отката сохранён образ {_web_release_text(previous)}.")
+        step_info("Перезапустится только веб-приложение. Бот, БД, настройки, тома и наборы останутся прежними.")
+        if not safe_confirm("Вернуть предыдущую версию веб-приложения?", default=False):
+            step_info("Откат отменён.")
+            return
+
+    path = os.path.join(WEB_DIR, "docker-compose.yml")
+    state_path = os.path.join(WEB_DIR, ".image-rollback.json")
+    with open(path, encoding="utf-8", newline="") as file:
+        original = file.read()
+    prepared = patched = original
+    mounted = any(v.get("target") == "/app/.data/custom-element-builder" for v in service.get("volumes") or [])
+    old_channel = _get_saved_web_tag()
+    if current:
+        _web_command("image", "tag", current[0], _web_local_tag(current[0]))
+    started = False
+    saved = False
+    try:
+        if not rollback:
+            if not _ensure_web_image(os.path.join(WEB_DIR, "src"), tag, force_pull=True):
+                raise RuntimeError("Не удалось получить новый образ сайта.")
+            image_id = _web_command("image", "inspect", "--format", "{{.Id}}", _web_image(tag))
+            if not mounted:
+                if not _ensure_web_custom_element_data_volume(path):
+                    raise RuntimeError("Не удалось подготовить постоянное хранилище сайта.")
+                with open(path, encoding="utf-8", newline="") as file:
+                    prepared = file.read()
+            _ensure_web_logs_dir()
+
+        target = _web_release(image_id, tag)
+        patched = _web_compose_for_channel(prepared, tag, not rollback and not service.get("extra_hosts"))
+        if patched != prepared:
+            _web_write(path, patched)
+        if _web_service().get("image") != _web_image(tag):
+            raise RuntimeError("Compose задаёт другой образ web. Проверьте параметр image и файлы переопределений.")
+        if rollback:
+            _web_command("image", "tag", image_id, _web_image(tag))
+        elif not _migrate_web_custom_element_data_to_volume(preserve_mount=mounted):
+            raise RuntimeError("Не удалось перенести файлы сайта.")
+
+        started = True
+        _web_start(target, port)
+        _web_write(WEB_TAG_FILE, tag)
+        if current and current[0] != target[0]:
+            _web_write(state_path, json.dumps({"image_id": current[0], "channel": current[1]}))
+            saved = True
+    except (Exception, KeyboardInterrupt):
+        try:
+            if current:
+                _web_command("image", "tag", current[0], _web_image(current[1]))
+            restore = prepared if started else original
+            if patched != restore or prepared != original:
+                _web_write(path, restore)
+            if started and current:
+                step_warn("Возвращаю образ, который работал до переключения.")
+                _web_start(current, port)
+                _web_write(WEB_TAG_FILE, old_channel)
+                step_ok("Прежняя версия сайта восстановлена и отвечает.")
+            elif started:
+                _web_command("compose", "stop", "web", timeout=60)
+                step_warn("Веб-приложение остановлено. Предыдущего локального образа нет.")
+        except Exception:
+            if current:
+                step_fail(f"Восстановление не удалось. Сохранён локальный образ {_web_local_tag(current[0])}.")
+            raise
+        if current and (not previous or current[0] != previous[0]):
+            _web_drop_pin(current[0])
+        raise
+
+    step_ok(f"Сайт работает на образе {_web_release_text(target)}.")
+    if saved:
+        step_info(f"Вернуть {_web_release_text(current)} можно в пункте 11.")
+        if previous and previous[0] != current[0]:
+            _web_drop_pin(previous[0])
+    elif current and (not previous or current[0] != previous[0]):
+        _web_drop_pin(current[0])
+
+
+def _switch_web_release(tag: str | None) -> None:
+    """Исключает одновременную замену образа в двух сеансах CLI."""
+    import fcntl
+
+    try:
+        with open(os.path.join(WEB_DIR, ".image.lock"), "a", encoding="utf-8") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                step_warn("В другом сеансе уже идёт обновление сайта.")
+                return
+            _apply_web_release(tag)
+    except Exception as error:
+        step_fail(f"Переключение версии сайта не выполнено. {error}")
 
 
 def manage_website():
@@ -4756,7 +5165,8 @@ def manage_website():
             (
                 "Обслуживание",
                 [
-                    ("5", "↑", "Обновить: пересборка и перезапуск", True, ""),
+                    ("5", "↑", "Обновить веб-приложение", True, ""),
+                    ("11", "↶", "Откатить веб-приложение", True, ""),
                     ("6", "⚙", "Изменить настройки (.env)", True, ""),
                     ("7", "≡", "Показать .env", True, ""),
                     ("8", "⭯", "Переустановить", True, ""),
@@ -4773,88 +5183,36 @@ def manage_website():
         subtitle=tag,
     )
 
-    choice = ask_choice(10, "Действие")
+    choice = ask_choice(11, "Действие")
 
     if choice == "1":
-        subprocess.run(["docker", "compose", "ps"], cwd=WEB_DIR)
+        _run_command(["docker", "compose", "ps"], cwd=WEB_DIR)
     elif choice == "2":
         step_info("Живой поток логов. Выход — Ctrl+C.")
         try:
-            subprocess.run(["docker", "compose", "logs", "--tail", "80", "-f"], cwd=WEB_DIR)
+            _run_command(["docker", "compose", "logs", "--tail", "80", "-f"], cwd=WEB_DIR)
         except KeyboardInterrupt:
             pass
         console.print()
         step_ok("Просмотр логов завершён.")
     elif choice == "3":
-        subprocess.run(["docker", "compose", "restart"], cwd=WEB_DIR)
+        _run_command(["docker", "compose", "restart"], cwd=WEB_DIR)
         step_ok("Перезапущено")
     elif choice == "4":
-        subprocess.run(["docker", "compose", "down"], cwd=WEB_DIR)
+        _run_command(["docker", "compose", "down"], cwd=WEB_DIR)
         step_warn("Сайт остановлен")
     elif choice == "5":
-        src_dir = os.path.join(WEB_DIR, "src")
-        show_website_version_banner()
-        current_tag = _get_saved_web_tag()
-        console.print(f"[faint]Текущий канал: [ok]{current_tag}[/ok][/faint]")
-        web_tag = _ask_web_tag(default=current_tag)
-        if not safe_confirm("Продолжить обновление?", default=True):
-            return
-        console.print("[accent]Обновление образа...[/accent]")
-        if not _ensure_web_image(src_dir, web_tag, force_pull=True):
-            return
-        compose_path = os.path.join(WEB_DIR, "docker-compose.yml")
-        if web_tag != current_tag:
-            try:
-                with open(compose_path) as f:
-                    compose = f.read()
-                compose = compose.replace(
-                    f"image: {_web_image(current_tag)}",
-                    f"image: {_web_image(web_tag)}",
-                    1,
-                )
-                with open(compose_path, "w") as f:
-                    f.write(compose)
-            except Exception as e:
-                step_warn(f"Не удалось обновить docker-compose.yml: {e}")
-        try:
-            with open(compose_path) as f:
-                compose = f.read()
-            if "host.docker.internal:host-gateway" not in compose:
-                patched = compose.replace(
-                    "    restart: unless-stopped\n",
-                    '    restart: unless-stopped\n    extra_hosts:\n      - "host.docker.internal:host-gateway"\n',
-                    1,
-                )
-                if patched != compose:
-                    with open(compose_path, "w") as f:
-                        f.write(patched)
-                    console.print(
-                        "[faint]docker-compose.yml: добавлен extra_hosts: host.docker.internal → host-gateway[/faint]"
-                    )
-        except Exception as e:
-            step_warn(f"Не удалось пропатчить extra_hosts в docker-compose.yml: {e}")
-        if not _ensure_web_custom_element_data_volume(compose_path):
-            return
-        if not _migrate_web_custom_element_data_to_volume():
-            return
-        _ensure_web_logs_dir()
-        updated = subprocess.run(
-            ["docker", "compose", "up", "-d", "--force-recreate"],
-            cwd=WEB_DIR,
-            check=False,
-        )
-        if updated.returncode != 0:
-            subprocess.run(["docker", "start", WEB_CONTAINER_NAME], capture_output=True, text=True, check=False)
-            step_fail("Не удалось обновить веб-контейнер. Старый контейнер запущен, если он существовал.")
-            return
-        _save_web_tag(web_tag)
-        step_ok(f"Обновлено до канала {web_tag}")
+        web_tag = _ask_web_tag(default=tag)
+        if safe_confirm("Продолжить обновление?", default=True):
+            _switch_web_release(web_tag)
+    elif choice == "11":
+        _switch_web_release(None)
     elif choice == "6":
         env_path = os.path.join(WEB_DIR, ".env")
         editor = os.environ.get("EDITOR", "nano")
-        subprocess.run([editor, env_path])
+        _run_command([editor, env_path])
         if safe_confirm("Перезапустить сайт с новыми настройками?", default=True):
-            subprocess.run(["docker", "compose", "restart"], cwd=WEB_DIR)
+            _run_command(["docker", "compose", "restart"], cwd=WEB_DIR)
     elif choice == "7":
         env_path = os.path.join(WEB_DIR, ".env")
         if not os.path.isfile(env_path):
@@ -4935,7 +5293,7 @@ def _parse_solo_brick_semver(tag: str):
 def _docker_label(kind: str, ref: str) -> str | None:
     """Читает метку версии образа или контейнера Docker."""
     try:
-        result = subprocess.run(
+        result = _run_command(
             [
                 "docker",
                 kind,
@@ -4985,11 +5343,11 @@ def fetch_latest_ghcr_tag(image: str, channel: str = "") -> str | None:
         token = str(token_resp.json().get("token") or "").strip()
         if not token:
             return None
-        req = Request(
+        with _open_http(
             f"https://ghcr.io/v2/{image}/tags/list",
             headers={"Authorization": f"Bearer {token}", "Accept": "application/json"},
-        )
-        with urlopen(req, timeout=10) as resp:
+            timeout=10,
+        ) as resp:
             payload = json.loads(resp.read().decode("utf-8"))
         tags = payload.get("tags") or []
         versions = []
@@ -5038,7 +5396,7 @@ def show_website_version_banner():
 def _dc(*args: str, capture: bool = False, check: bool = False):
     """Выполняет команду Compose в папке проекта."""
     cmd = ["docker", "compose", *args]
-    return subprocess.run(
+    return _run_command(
         cmd,
         cwd=PROJECT_DIR,
         capture_output=capture,
@@ -5048,7 +5406,7 @@ def _dc(*args: str, capture: bool = False, check: bool = False):
 
 
 def _validate_bot_docker_config() -> bool:
-    """Проверяет сервисы и постоянное хранилище паков."""
+    """Проверяет сервисы и постоянные хранилища бота."""
     try:
         result = _dc("config", "--format", "json", capture=True)
     except OSError:
@@ -5067,29 +5425,28 @@ def _validate_bot_docker_config() -> bool:
         if not _docker_redis_is_external() and "redis" not in services:
             step_fail("В Compose нет сервиса redis. Добавьте его или настройте внешний Redis в .env.")
             return False
-        pack_path = "/app/static/web_packs"
         mounts = list(bot.get("volumes", []))
         tmpfs = bot.get("tmpfs") or []
         if isinstance(tmpfs, str):
             tmpfs = [tmpfs]
         mounts += [{"type": "tmpfs", "target": entry.split(":", 1)[0]} for entry in tmpfs]
-        covering = []
-        for mount in mounts:
-            target = os.path.normpath(str(mount.get("target", "")))
-            if target.startswith("/") and (pack_path == target or pack_path.startswith(target.rstrip("/") + "/")):
-                covering.append((target, mount))
-        if covering:
-            _, mount = max(covering, key=lambda item: (len(item[0]), item[1].get("type") == "tmpfs"))
-            if mount.get("type") in ("bind", "volume") and mount.get("source") and not mount.get("read_only"):
-                return True
+        for path in ("/app/static/web_packs", "/app/data/.license"):
+            covering = []
+            for mount in mounts:
+                target = os.path.normpath(str(mount.get("target", "")))
+                if target.startswith("/") and (path == target or path.startswith(target.rstrip("/") + "/")):
+                    covering.append((target, mount))
+            if covering:
+                _, mount = max(covering, key=lambda item: (len(item[0]), item[1].get("type") == "tmpfs"))
+                if mount.get("type") in ("bind", "volume") and mount.get("source") and not mount.get("read_only"):
+                    continue
+            required = "/app/data" if path.endswith("/.license") else path
+            step_fail(f"В сервисе bot нужен постоянный том с записью в {required}. Контейнер не пересоздан.")
+            return False
+        return True
     except (ValueError, AttributeError, TypeError):
         step_fail("Не удалось прочитать конфигурацию Compose. Контейнер не пересоздан.")
         return False
-    step_fail(
-        "В сервисе bot нужен постоянный том с записью в /app/static/web_packs. "
-        "Добавьте его в Compose или docker-compose.override.yml; контейнер не пересоздан."
-    )
-    return False
 
 
 def _docker_bot_state() -> tuple[str, str]:
@@ -5127,7 +5484,8 @@ def _branch_bot_major(branch: str) -> int | None:
         url = f"https://raw.githubusercontent.com/Vladless/Solo_bot/{branch}/{path}"
         try:
             response = http_get(url, timeout=10)
-        except Exception:
+        except Exception as exc:
+            logging.getLogger(__name__).debug("Не удалось узнать версию ветки (%s)", type(exc).__name__)
             continue
         if getattr(response, "status_code", 0) != 200:
             continue
@@ -5272,7 +5630,7 @@ def _docker_redis_is_external() -> bool:
 
 def _docker_redis_is_running() -> bool:
     try:
-        result = subprocess.run(
+        result = _run_command(
             ["docker", "inspect", "-f", "{{.State.Status}}", "solobot-redis"],
             capture_output=True,
             text=True,
@@ -5292,7 +5650,7 @@ def _start_docker_redis_service() -> bool:
         step_fail("Не удалось запустить Redis-контейнер.")
         return False
     for _ in range(30):
-        chk = subprocess.run(
+        chk = _run_command(
             ["docker", "exec", "solobot-redis", "redis-cli", "ping"],
             capture_output=True,
             text=True,
@@ -5305,9 +5663,75 @@ def _start_docker_redis_service() -> bool:
     return False
 
 
+def _docker_state_snapshot(container: str, directory: str) -> dict[str, str]:
+    """Читает только обычные файлы прежней установки в память."""
+    import base64
+    import io
+    import tarfile
+
+    files = {}
+    for name in (".license_state", ".license_lease", ".license_proof", ".license_install.key"):
+        result = _run_command(["docker", "cp", f"{container}:{directory}/{name}", "-"], capture_output=True)
+        if result.returncode:
+            if b"could not find the file" in result.stderr.lower():
+                continue
+            raise OSError("Не удалось прочитать состояние контейнера")
+        with tarfile.open(fileobj=io.BytesIO(result.stdout)) as archive:
+            entry = archive.next()
+            if not entry or not entry.isfile() or entry.name != name or not 0 < entry.size <= 8 * 1024 * 1024:
+                raise ValueError("Недопустимый файл состояния")
+            files[name] = base64.b64encode(archive.extractfile(entry).read()).decode("ascii")
+    return files
+
+
+def _migrate_docker_state() -> bool:
+    """Переносит состояние до замены контейнера, в том числе остановленного."""
+    import tarfile
+
+    try:
+        result = _dc("ps", "--all", "--quiet", "bot", capture=True)
+        containers = result.stdout.split()
+        if result.returncode or len(containers) > 1:
+            raise OSError("Не удалось определить контейнер")
+        files = {}
+        if containers:
+            files = _docker_state_snapshot(containers[0], "/app/data/.license")
+            if not files:
+                files = _docker_state_snapshot(containers[0], "/app")
+        result = _run_command(
+            [
+                "docker",
+                "compose",
+                "run",
+                "--rm",
+                "--no-deps",
+                "-T",
+                "--entrypoint",
+                "/app/venv/bin/python",
+                "bot",
+                "-B",
+                "-c",
+                "from core.rpc import import_container_state; import_container_state()",
+            ],
+            cwd=PROJECT_DIR,
+            input=json.dumps(files),
+            text=True,
+            capture_output=True,
+        )
+        if result.returncode:
+            raise OSError("Не удалось проверить сохранение состояния")
+        return True
+    except (OSError, ValueError, tarfile.TarError):
+        step_fail(
+            "Не удалось перенести состояние установки. Проверьте прежний контейнер и том /app/data. "
+            "Контейнер не пересоздан."
+        )
+        return False
+
+
 def _migrate_docker_web_packs_to_volume() -> bool:
     pack_path = "/app/static/web_packs"
-    mounts = subprocess.run(
+    mounts = _run_command(
         ["docker", "inspect", "--format", "{{range .Mounts}}{{println .Destination}}{{end}}", "solobot"],
         capture_output=True,
         text=True,
@@ -5319,7 +5743,7 @@ def _migrate_docker_web_packs_to_volume() -> bool:
     with tempfile.TemporaryDirectory(prefix="solobot-web-packs-") as temp_dir:
         source_dir = os.path.join(temp_dir, "packs")
         os.makedirs(source_dir, exist_ok=True)
-        copied = subprocess.run(
+        copied = _run_command(
             ["docker", "cp", f"solobot:{pack_path}/.", source_dir],
             capture_output=True,
             text=True,
@@ -5366,7 +5790,7 @@ def _wait_for_bot_container(timeout_sec: int = 120) -> bool:
     last_state = ""
     with console.status("[brand]Жду, пока бот поднимется...[/brand]", spinner="dots"):
         while time_mod.time() < deadline:
-            result = subprocess.run(
+            result = _run_command(
                 ["docker", "inspect", "-f", "{{.State.Status}} {{.RestartCount}}", "solobot"],
                 capture_output=True,
                 text=True,
@@ -5380,7 +5804,7 @@ def _wait_for_bot_container(timeout_sec: int = 120) -> bool:
             restarts = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 0
             if last_state == "running" and restarts == 0:
                 sleep(3)
-                again = subprocess.run(
+                again = _run_command(
                     ["docker", "inspect", "-f", "{{.State.Status}} {{.RestartCount}}", "solobot"],
                     capture_output=True,
                     text=True,
@@ -5515,8 +5939,8 @@ def install_bot_docker():
         else:
             _write_config_value("PG_HOST", "postgres")
         _write_config_value("BACK_DIR", "/app/backups")
-        _write_config_value("API_HOST", "0.0.0.0")
-        _write_config_value("WEBAPP_HOST", "0.0.0.0")
+        _write_config_value("API_HOST", DOCKER_BIND_HOST)
+        _write_config_value("WEBAPP_HOST", DOCKER_BIND_HOST)
 
         step_rule(5, total, "Redis")
         console.print(
@@ -5555,7 +5979,7 @@ def install_bot_docker():
         if result.returncode != 0:
             step_fail("Сборка образа не удалась. Действующий контейнер не пересоздавался.")
             return
-        if not _migrate_docker_web_packs_to_volume():
+        if not _migrate_docker_web_packs_to_volume() or not _migrate_docker_state():
             return
         result = _dc(*_compose_up_args())
         if result.returncode != 0:
@@ -5592,13 +6016,13 @@ def update_bot_docker():
     if not _validate_bot_docker_config():
         return
     _write_docker_state(branch=branch)
-    _write_config_value("API_HOST", "0.0.0.0")
-    _write_config_value("WEBAPP_HOST", "0.0.0.0")
+    _write_config_value("API_HOST", DOCKER_BIND_HOST)
+    _write_config_value("WEBAPP_HOST", DOCKER_BIND_HOST)
     result = _dc("build", "bot")
     if result.returncode != 0:
         step_fail("Сборка образа не удалась. Действующий контейнер не пересоздавался.")
         return
-    if not _migrate_docker_web_packs_to_volume():
+    if not _migrate_docker_web_packs_to_volume() or not _migrate_docker_state():
         return
     if not _docker_redis_is_external():
         if not _start_docker_redis_service():
@@ -5657,7 +6081,9 @@ def manage_bot_docker():
             if _read_docker_state().get("external_data") and not _docker_redis_is_external():
                 if not _start_docker_redis_service():
                     continue
-            _dc(*_compose_up_args())
+            args = _compose_up_args()
+            args.insert(1, "--no-recreate")
+            _dc(*args)
             if _wait_for_bot_container(timeout_sec=60):
                 step_ok("Контейнеры запущены.")
             else:
@@ -5826,9 +6252,9 @@ def _parse_cli_args(argv: list[str]) -> dict | None:
 def main():
     os.chdir(PROJECT_DIR)
     if sys.version_info[:2] != (3, 12):
-        python312 = shutil.which("python3.12")
+        python312 = _find_python312()
         if python312 and os.path.realpath(python312) != os.path.realpath(sys.executable):
-            os.execv(python312, [python312] + sys.argv)
+            _restart_cli(__file__, python=python312)
 
     job = _parse_cli_args(sys.argv[1:])
     if job is not None:
@@ -5847,7 +6273,7 @@ def main():
             choice = ask_choice(12)
             if choice == "1":
                 if is_service_exists(SERVICE_NAME):
-                    subprocess.run(["sudo", "systemctl", "start", SERVICE_NAME])
+                    _run_command(["sudo", "systemctl", "start", SERVICE_NAME])
                     wait_for_bot_startup()
                 else:
                     step_warn(f"Служба {SERVICE_NAME} не найдена.")
@@ -5860,7 +6286,7 @@ def main():
                         install_bot()
                     continue
                 try:
-                    ver_out = subprocess.run(
+                    ver_out = _run_command(
                         [VENV_PYTHON, "-c", "import sys; print(sys.version_info[:2])"],
                         capture_output=True,
                         text=True,
@@ -5872,28 +6298,30 @@ def main():
                         )
                         if not safe_confirm("Запустить всё равно?", default=False):
                             continue
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logging.getLogger(__name__).debug(
+                        "Не удалось определить версию Python в окружении (%s)", type(exc).__name__
+                    )
                 if safe_confirm("Вы действительно хотите запустить main.py вручную?"):
-                    subprocess.run(["venv/bin/python", "main.py"])
+                    _run_command(["venv/bin/python", "main.py"])
             elif choice == "3":
                 if is_service_exists(SERVICE_NAME):
                     if safe_confirm("Вы действительно хотите перезапустить бота?"):
-                        subprocess.run(["sudo", "systemctl", "restart", SERVICE_NAME])
+                        _run_command(["sudo", "systemctl", "restart", SERVICE_NAME])
                         wait_for_bot_startup()
                 else:
                     step_fail(f"Служба {SERVICE_NAME} не найдена.")
             elif choice == "4":
                 if is_service_exists(SERVICE_NAME):
                     if safe_confirm("Вы уверены, что хотите остановить бота?"):
-                        subprocess.run(["sudo", "systemctl", "stop", SERVICE_NAME])
+                        _run_command(["sudo", "systemctl", "stop", SERVICE_NAME])
                 else:
                     step_fail(f"Служба {SERVICE_NAME} не найдена.")
             elif choice == "5":
                 if is_service_exists(SERVICE_NAME):
                     step_info("Живой поток логов. Выход — Ctrl+C.")
                     try:
-                        subprocess.run([
+                        _run_command([
                             "sudo",
                             "journalctl",
                             "-u",
@@ -5911,7 +6339,7 @@ def main():
                     step_fail(f"Служба {SERVICE_NAME} не найдена.")
             elif choice == "6":
                 if is_service_exists(SERVICE_NAME):
-                    subprocess.run(["sudo", "systemctl", "status", SERVICE_NAME])
+                    _run_command(["sudo", "systemctl", "status", SERVICE_NAME])
                 else:
                     step_fail(f"Служба {SERVICE_NAME} не найдена.")
             elif choice == "7":

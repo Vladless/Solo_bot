@@ -38,6 +38,7 @@ from services.payments.checkout_intent import (
     autopay_terms_for_tariff,
     checkout_flow,
     checkout_key_snapshot,
+    checkout_operation_metadata,
     freeze_checkout_intent,
     prepare_checkout_completion,
 )
@@ -286,7 +287,7 @@ async def _create_checkout_payment(
             payment_id=payment_id,
             status="pending",
             currency="RUB",
-            metadata={"autopay_attempt_id": attempt_id},
+            metadata={"autopay_attempt_id": attempt_id, **checkout_operation_metadata(checkout)},
         )
     attempt_id = attempt.id
     await _commit(session)

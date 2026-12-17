@@ -91,9 +91,26 @@ class AccountKeyActionResponse(BaseModel):
     message: str = ""
 
 
-class AccountKeyRenewRequest(BaseModel):
-    tariff_id: int | None = None
+class WebPaymentInput(BaseModel):
     provider_id: str | None = None
+    provider_input: dict | None = Field(
+        default=None,
+        exclude=True,
+        repr=False,
+        description="Форма выбранной кассы с ревизией revision, полями fields и согласиями consents",
+    )
+
+    def payment_payload(self) -> dict:
+        """Добавляет данные кассы только для хеша, сохраняя прежние ключи повторов."""
+        data = self.model_dump(mode="json")
+        if self.provider_input is not None:
+            data["provider_input"] = self.provider_input
+        return data
+
+
+class AccountKeyRenewRequest(WebPaymentInput):
+    quote_token: str | None = Field(None, pattern=r"^[a-f0-9]{64}$")
+    tariff_id: int | None = None
     payhot_customer_phone: str | None = Field(None, max_length=32)
     payhot_method: Literal["card", "sbp"] | None = None
     autopay_consent: bool = False
@@ -109,6 +126,10 @@ class AccountKeyRenewRequest(BaseModel):
 
 
 class AccountKeyRenewResponse(AccountKeyActionResponse):
+    quote_token: str | None = None
+    payment_providers: list[str] = Field(default_factory=list)
+    operation_id: str | None = None
+    new_expiry_time: int | None = None
     cashback: CheckoutCashbackPreview | None = None
     client_id: str
     tariff_id: int
@@ -145,6 +166,20 @@ class AccountKeyRenewResponse(AccountKeyActionResponse):
     carried_addons_rub: int = 0
     carried_device_limit: int | None = None
     carried_traffic_gb: int | None = None
+
+
+SubscriptionOperationState = Literal[
+    "processing", "payment_required", "paid", "succeeded", "failed", "cancelled", "review"
+]
+
+
+class RenewalOperationStatus(BaseModel):
+    operation_id: str
+    client_id: str
+    status: SubscriptionOperationState
+    payment_status: str | None = None
+    result: AccountKeyRenewResponse | None = None
+    message: str
 
 
 class AccountKeyResetHwidResponse(AccountKeyActionResponse):
@@ -184,12 +219,12 @@ class AccountKeyAddonOptionResponse(BaseModel):
     label: str = ""
 
 
-class AccountKeyAddonsPreviewRequest(BaseModel):
+class AccountKeyAddonsPreviewRequest(WebPaymentInput):
+    quote_token: str | None = Field(None, pattern=r"^[a-f0-9]{64}$")
     selected_device_limit: int | None = None
     selected_traffic_gb: int | None = None
     include_device: bool | None = None
     include_traffic: bool | None = None
-    provider_id: str | None = None
     payhot_customer_phone: str | None = Field(None, max_length=32)
     payhot_method: Literal["card", "sbp"] | None = None
     autopay_consent: bool = False
@@ -203,6 +238,12 @@ class AccountKeyAddonsPreviewRequest(BaseModel):
 
 
 class AccountKeyAddonsPreviewResponse(BaseModel):
+    quote_token: str | None = None
+    payment_providers: list[str] = Field(default_factory=list)
+    payment_required: bool = False
+    required_amount_rub: int = 0
+    new_device_limit: int | None = None
+    new_traffic_gb: int | None = None
     cashback: CheckoutCashbackPreview | None = None
     client_id: str
     tariff_id: int
@@ -224,6 +265,10 @@ class AccountKeyAddonsPreviewResponse(BaseModel):
 
 
 class AccountKeyApplyAddonsResponse(AccountKeyActionResponse):
+    operation_id: str | None = None
+    quote_token: str | None = None
+    new_device_limit: int | None = None
+    new_traffic_gb: int | None = None
     client_id: str
     tariff_id: int
     total_price_rub: int = 0
@@ -237,6 +282,15 @@ class AccountKeyApplyAddonsResponse(AccountKeyActionResponse):
     required_amount_rub: int = 0
     payment_id: str | None = None
     payment_url: str | None = None
+
+
+class AddonsOperationStatus(BaseModel):
+    operation_id: str
+    client_id: str
+    status: SubscriptionOperationState
+    payment_status: str | None = None
+    result: AccountKeyApplyAddonsResponse | None = None
+    message: str
 
 
 class AccountKeyActionsConfigResponse(BaseModel):
@@ -284,11 +338,8 @@ class TariffConfigPriceResponse(BaseModel):
     price_rub: int
 
 
-class TariffPurchaseRequest(BaseModel):
-    tariff_id: int = Field(..., ge=1)
-    selected_device_limit: int | None = None
-    selected_traffic_gb: int | None = None
-    provider_id: str | None = None
+class CheckoutPaymentRequest(WebPaymentInput):
+    quote_token: str | None = Field(None, pattern=r"^[a-f0-9]{64}$")
     payhot_customer_phone: str | None = Field(None, max_length=32)
     payhot_method: Literal["card", "sbp"] | None = None
     autopay_consent: bool = False
@@ -298,10 +349,23 @@ class TariffPurchaseRequest(BaseModel):
     autopay_accepted_period_days: int | None = Field(None, ge=1)
     success_url: str | None = None
     failure_url: str | None = None
+
+
+class TariffPurchaseRequest(CheckoutPaymentRequest):
+    tariff_id: int = Field(..., ge=1)
+    selected_device_limit: int | None = None
+    selected_traffic_gb: int | None = None
     coupon_code: str | None = None
 
 
 class TariffPurchaseResponse(BaseModel):
+    operation_id: str | None = None
+    tariff_id: int | None = None
+    client_id: str | None = None
+    new_expiry_time: int | None = None
+    balance_rub: float | None = None
+    quote_token: str | None = None
+    payment_providers: list[str] = Field(default_factory=list)
     cashback: CheckoutCashbackPreview | None = None
     ok: bool = True
     message: str = ""
@@ -325,23 +389,48 @@ class TariffPurchaseResponse(BaseModel):
     payment_url: str | None = None
 
 
-class GiftCreateRequest(BaseModel):
+class PurchaseOperationStatus(BaseModel):
+    operation_id: str
+    tariff_id: int
+    status: SubscriptionOperationState
+    payment_status: str | None = None
+    result: TariffPurchaseResponse | None = None
+    message: str
+
+
+class TrialActivationResponse(TariffPurchaseResponse):
+    tariff_id: int
+    tariff_name: str
+    duration_days: int
+    extra_days: int
+    device_limit: int | None = None
+    traffic_limit: int | None = None
+    quote_token: str
+
+
+class TrialOperationStatus(BaseModel):
+    operation_id: str
+    target: Literal["trial"]
+    status: SubscriptionOperationState
+    payment_status: str | None = None
+    result: TrialActivationResponse | None = None
+    message: str
+
+
+class GiftCreateRequest(CheckoutPaymentRequest):
     tariff_id: int = Field(..., ge=1)
     selected_device_limit: int | None = None
     selected_traffic_gb: int | None = None
-    provider_id: str | None = None
-    payhot_customer_phone: str | None = Field(None, max_length=32)
-    payhot_method: Literal["card", "sbp"] | None = None
-    autopay_consent: bool = False
-    autopay_accepted_amount: float | None = Field(None, gt=0)
-    autopay_accepted_gross_amount: float | None = Field(None, gt=0)
-    accepted_gross_amount: float | None = Field(None, gt=0)
-    autopay_accepted_period_days: int | None = Field(None, ge=1)
-    success_url: str | None = None
-    failure_url: str | None = None
 
 
 class GiftCreatePreviewResponse(BaseModel):
+    quote_token: str
+    tariff_id: int
+    selected_device_limit: int | None = None
+    selected_traffic_gb: int | None = None
+    payment_required: bool
+    required_amount_rub: int
+    payment_providers: list[str] = Field(default_factory=list)
     cashback: CheckoutCashbackPreview | None = None
     ok: bool = True
     price_rub: int = 0
@@ -367,6 +456,24 @@ class GiftCreateResponse(BaseModel):
     required_amount_rub: int = 0
     payment_id: str | None = None
     payment_url: str | None = None
+
+
+class GiftCreateOperationResult(GiftCreateResponse):
+    operation_id: str
+    quote_token: str
+    tariff_id: int
+    price_rub: int
+    selected_device_limit: int | None = None
+    selected_traffic_gb: int | None = None
+
+
+class GiftCreateOperationStatus(BaseModel):
+    operation_id: str
+    tariff_id: int
+    status: SubscriptionOperationState
+    payment_status: str | None = None
+    result: GiftCreateOperationResult | None = None
+    message: str
 
 
 class GiftUsageEntry(BaseModel):
@@ -402,6 +509,22 @@ class MyGiftsResponse(BaseModel):
 
 class GiftRedeemRequest(BaseModel):
     gift_code: str = Field(..., min_length=1)
+    quote_token: str | None = Field(None, pattern=r"^[a-f0-9]{64}$")
+
+
+class GiftRedeemPreviewResponse(BaseModel):
+    ok: bool = True
+    gift_hash: str
+    quote_token: str
+    tariff_id: int
+    tariff_name: str
+    duration_days: int
+    expiry_time: str | None = None
+    selected_device_limit: int | None = None
+    selected_traffic_gb: int | None = None
+    payment_required: Literal[False] = False
+    required_amount_rub: Literal[0] = 0
+    payment_providers: list[str] = Field(default_factory=list)
 
 
 class GiftRedeemResponse(BaseModel):
@@ -410,6 +533,25 @@ class GiftRedeemResponse(BaseModel):
     gift_id: str = ""
     tariff_id: int = 0
     duration_days: int = 0
+
+
+class GiftRedeemOperationResult(GiftRedeemResponse):
+    operation_id: str
+    gift_hash: str
+    quote_token: str
+    tariff_name: str
+    client_id: str
+    payment_required: Literal[False] = False
+    required_amount_rub: Literal[0] = 0
+
+
+class GiftRedeemOperationStatus(BaseModel):
+    operation_id: str
+    gift_hash: str
+    status: SubscriptionOperationState
+    payment_status: str | None = None
+    result: GiftRedeemOperationResult | None = None
+    message: str
 
 
 class ReferralApplyRequest(BaseModel):
@@ -536,6 +678,8 @@ class PartnerInvitedResponse(BaseModel):
 
 class CouponApplyRequest(BaseModel):
     code: str = Field(..., min_length=1, max_length=128)
+    client_id: str | None = Field(None, min_length=1, max_length=256)
+    quote_token: str | None = Field(None, pattern=r"^[a-f0-9]{64}$")
 
 
 class CouponApplyResponse(BaseModel):
@@ -544,6 +688,57 @@ class CouponApplyResponse(BaseModel):
     coupon_code: str = ""
     amount: int = 0
     balance: float = 0.0
+
+
+class CouponKeyChoice(BaseModel):
+    client_id: str
+    label: str
+    expiry_time: int
+
+
+class CouponTerms(BaseModel):
+    ok: bool = True
+    message: str
+    action: Literal["apply", "drop"]
+    kind: Literal["balance", "percent", "days"]
+    code_hash: str
+    amount: int = 0
+    balance: float
+    percent: int | None = None
+    max_discount_amount: int | None = None
+    min_order_amount: int | None = None
+    days: int | None = None
+    client_id: str | None = None
+    current_expiry_time: int | None = None
+    new_expiry_time: int | None = None
+    held: bool = False
+    payment_required: Literal[False] = False
+    required_amount_rub: Literal[0] = 0
+
+
+class CouponPreviewResponse(CouponTerms):
+    quote_token: str | None
+    requires_key_selection: bool
+    keys: list[CouponKeyChoice] = Field(default_factory=list)
+    payment_providers: list[str] = Field(default_factory=list)
+    replaces_held_coupon: bool
+    new_users_only: bool
+
+
+class CouponOperationResult(CouponTerms):
+    operation_id: str
+    quote_token: str
+    coupon_code: str
+    requires_key_selection: Literal[False] = False
+
+
+class CouponOperationStatus(BaseModel):
+    operation_id: str
+    code_hash: str
+    status: Literal["processing", "succeeded", "failed", "review"]
+    payment_status: None = None
+    result: CouponOperationResult | None = None
+    message: str
 
 
 class PartnerPayoutRequestCreate(BaseModel):
@@ -614,6 +809,8 @@ class DailyBonusStateResponse(BaseModel):
     page_slug: str | None = None
     tab_group: str | None = None
     tab_id: str | None = None
+    screen_group: str | None = None
+    screen_id: str | None = None
     attention_dot: bool = False
     attention_dot_color: str = ""
 

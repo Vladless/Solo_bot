@@ -1,7 +1,5 @@
 import uuid
 
-from datetime import datetime
-
 from sqlalchemy import (
     JSON,
     BigInteger,
@@ -17,6 +15,8 @@ from sqlalchemy import (
     text,
 )
 from sqlalchemy.dialects.postgresql import JSONB
+
+from database.timestamps import utc_now_naive
 
 from ._base import Base, DictLikeMixin
 
@@ -35,8 +35,8 @@ class PayHotSavedMethod(DictLikeMixin, Base):
     is_active = Column(Boolean, nullable=False, default=True)
     deleted_at = Column(DateTime, nullable=True)
     revoked_at = Column(DateTime, nullable=True)
-    created_at = Column(DateTime, default=datetime.utcnow)
-    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+    created_at = Column(DateTime, default=utc_now_naive)
+    updated_at = Column(DateTime, default=utc_now_naive, onupdate=utc_now_naive)
 
     def to_dict(self):
         return {
@@ -75,8 +75,8 @@ class PayHotSubscription(DictLikeMixin, Base):
     retry_count = Column(Integer, default=0, nullable=False)
     is_active = Column(Boolean, default=True, nullable=False, index=True)
     canceled_at = Column(DateTime, nullable=True)
-    created_at = Column(DateTime, default=datetime.utcnow)
-    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+    created_at = Column(DateTime, default=utc_now_naive)
+    updated_at = Column(DateTime, default=utc_now_naive, onupdate=utc_now_naive)
 
 
 class PayHotAutopayAttempt(DictLikeMixin, Base):
@@ -112,8 +112,8 @@ class PayHotAutopayAttempt(DictLikeMixin, Base):
     review_reason = Column(String, nullable=True)
     dispatch_attempts = Column(Integer, nullable=False, default=0)
     dispatched_at = Column(DateTime, nullable=True)
-    created_at = Column(DateTime, default=datetime.utcnow)
-    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+    created_at = Column(DateTime, default=utc_now_naive)
+    updated_at = Column(DateTime, default=utc_now_naive, onupdate=utc_now_naive)
 
 
 class PayHotAutopayLog(DictLikeMixin, Base):
@@ -123,4 +123,4 @@ class PayHotAutopayLog(DictLikeMixin, Base):
     attempt_id = Column(String(36), ForeignKey("payhot_autopay_attempts.id"), nullable=False, index=True)
     status = Column(String(32), nullable=False)
     reason = Column(String, nullable=True)
-    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    created_at = Column(DateTime, default=utc_now_naive, nullable=False)

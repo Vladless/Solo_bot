@@ -220,6 +220,31 @@ async def create_tariff(session: AsyncSession, data: dict):
     return result.scalar_one()
 
 
+async def remove_admin_tariff(session: AsyncSession, tariff_id: int, replacement_id: int | None = None) -> bool:
+    """Проверяет замену тарифа подарков и отвязывает пустую группу."""
+    from database.models import Gift
+    from database.servers import _invalidate_servers_cache
+
+    tariff = await session.scalar(select(Tariff).where(Tariff.id == tariff_id).with_for_update())
+    if tariff is None:
+        return False
+    group = tariff.group_code
+    if await session.scalar(select(Gift.gift_id).where(Gift.tariff_id == tariff_id).limit(1)):
+        if not replacement_id or replacement_id == tariff_id or group != "gifts":
+            return False
+        if not await session.scalar(
+            select(Tariff.id).where(Tariff.id == replacement_id, Tariff.group_code == "gifts").with_for_update()
+        ):
+            return False
+        await session.execute(update(Gift).where(Gift.tariff_id == tariff_id).values(tariff_id=replacement_id))
+    if not await delete_tariff(session, tariff_id):
+        return False
+    if group and not await session.scalar(select(Tariff.id).where(Tariff.group_code == group).limit(1)):
+        await session.execute(update(Server).where(Server.tariff_group == group).values(tariff_group=None))
+        await _invalidate_servers_cache(session)
+    return True
+
+
 async def delete_tariff(session: AsyncSession, tariff_id: int):
     """Сохраняет условия подписок перед удалением тарифа."""
     from database.access.resolution import UserId

@@ -1,3 +1,5 @@
+import re
+
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -97,6 +99,19 @@ async def _delete_ref(bot, ref) -> None:
     ref.last_error = None
 
 
+def _client_ticket_keyboard(ticket_id: str) -> InlineKeyboardMarkup | None:
+    """Ведёт из бота поддержки к обращению в основном приложении клиента."""
+    from services.web.navigation import navigation_url
+    from settings.buttons import WEB_CABINET
+
+    if not re.fullmatch(r"[a-zA-Z0-9_-]{1,36}", ticket_id):
+        return None
+    url = navigation_url("support", {"ticket": ticket_id})
+    if not url:
+        return None
+    return InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text=WEB_CABINET, url=url)]])
+
+
 async def send_message_parts(
     session,
     msg: TicketMessage,
@@ -149,6 +164,10 @@ async def send_message_parts(
         if ref is not None and ref.applied_revision == msg.revision:
             continue
         kwargs = {"chat_id": chat_id, "parse_mode": None}
+        if not topic_id and chat_id > 0 and msg.author == "agent" and index == next(iter(parts)):
+            keyboard = _client_ticket_keyboard(msg.ticket_id)
+            if keyboard is not None:
+                kwargs["reply_markup"] = keyboard
         if ref is not None:
             try:
                 if kind == "text":
@@ -159,6 +178,7 @@ async def send_message_parts(
                     ]
                     await bot.edit_message_media(
                         chat_id=chat_id,
+                        reply_markup=kwargs.get("reply_markup"),
                         message_id=ref.telegram_message_id,
                         media=cls(media=FSInputFile(value), parse_mode=None),
                     )

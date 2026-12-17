@@ -1,5 +1,4 @@
-import base64
-import hashlib
+import hmac
 import json
 
 from aiohttp import web
@@ -10,6 +9,7 @@ from core.webhook_abuse import (
     record_webhook_signature_failure,
 )
 from logger import logger
+from services.payments.heleket.signature import heleket_signature
 from services.payments.owner_refs import parse_payment_owner
 from services.payments.pipeline import (
     ParsedPayment,
@@ -30,7 +30,7 @@ def verify_heleket_signature(data: dict) -> bool:
             return False
 
         received_signature = data.get("sign")
-        if not received_signature:
+        if not isinstance(received_signature, str) or not received_signature:
             logger.error("Heleket webhook: отсутствует подпись")
             return False
 
@@ -39,15 +39,11 @@ def verify_heleket_signature(data: dict) -> bool:
 
         json_data = json.dumps(data_without_sign, ensure_ascii=False, separators=(",", ":"))
         json_data = json_data.replace("/", "\\/")
-        base64_data = base64.b64encode(json_data.encode("utf-8")).decode("utf-8")
-        sign_string = base64_data + HELEKET_API_KEY
-        calculated_signature = hashlib.md5(sign_string.encode("utf-8")).hexdigest()
-        is_valid = calculated_signature.lower() == received_signature.lower()
+        calculated_signature = heleket_signature(json_data, HELEKET_API_KEY)
+        is_valid = hmac.compare_digest(calculated_signature, received_signature.lower())
 
         if not is_valid:
-            logger.error(
-                f"Heleket webhook: неверная подпись. Ожидалось: {calculated_signature}, получено: {received_signature}"
-            )
+            logger.error("Heleket webhook: неверная подпись")
         else:
             logger.info("Heleket webhook: подпись успешно проверена")
         return is_valid

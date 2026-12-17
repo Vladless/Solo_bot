@@ -4,7 +4,7 @@ import uuid as uuid_mod
 
 from datetime import UTC, datetime
 from pathlib import Path as FsPath
-from typing import BinaryIO
+from typing import Annotated, BinaryIO
 
 from fastapi import APIRouter, Depends, File, HTTPException, Path, Query, Request, UploadFile
 from fastapi.responses import StreamingResponse
@@ -19,6 +19,7 @@ from api.depends import (
     verify_identity_agent,
     verify_identity_token,
 )
+from api.shared.redis_stream import redis_subscription
 from core.executor import run_io
 from core.settings.modes_config import MODES_CONFIG
 from database import async_session_maker
@@ -331,7 +332,7 @@ def _save_ticket_image(source: BinaryIO, suffix: str, content_type: str) -> str:
 @router.post("/tickets/upload")
 async def upload_ticket_attachment(
     request: Request,
-    file: UploadFile = File(...),
+    file: Annotated[UploadFile, File()],
     session: AsyncSession = Depends(get_session),
     identity: Identity = Depends(verify_identity_token),
 ) -> dict:
@@ -376,7 +377,7 @@ async def create_ticket(
             if e.reason == "too_many_open"
             else "Вы только что создали обращение — подождите немного"
         )
-        raise HTTPException(status_code=429, detail=detail)
+        raise HTTPException(status_code=429, detail=detail) from e
     await svc.notify_agents_new_ticket(session, ticket=ticket)
     return _ticket_dict(ticket)
 
@@ -572,39 +573,21 @@ async def agent_canned_replies(identity=Depends(verify_identity_agent)) -> dict:
 
 def _sse_response(request: Request, channel: str) -> StreamingResponse:
     async def event_generator():
-        redis_client = None
-        pubsub = None
         try:
-            from redis.asyncio import from_url
-
-            redis_client = from_url(REDIS_URL, encoding="utf-8", decode_responses=True, max_connections=4)
-            pubsub = redis_client.pubsub(ignore_subscribe_messages=True)
-            await pubsub.subscribe(channel)
-            yield "retry: 3000\n\n"
-            yield ": connected\n\n"
-            while True:
-                if await request.is_disconnected():
-                    break
-                message = await pubsub.get_message(ignore_subscribe_messages=True, timeout=15.0)
-                if message and message.get("type") == "message":
-                    yield "data: changed\n\n"
-                    continue
-                yield ": keepalive\n\n"
-                await asyncio.sleep(0.1)
+            async with redis_subscription(REDIS_URL, channel, max_connections=4) as pubsub:
+                yield "retry: 3000\n\n"
+                yield ": connected\n\n"
+                while True:
+                    if await request.is_disconnected():
+                        break
+                    message = await pubsub.get_message(ignore_subscribe_messages=True, timeout=15.0)
+                    if message and message.get("type") == "message":
+                        yield "data: changed\n\n"
+                        continue
+                    yield ": keepalive\n\n"
+                    await asyncio.sleep(0.1)
         except Exception as e:
             logger.warning("[Site:Tickets] Поток обновлений оборвался: {}", e)
-        finally:
-            if pubsub is not None:
-                try:
-                    await pubsub.unsubscribe(channel)
-                    await pubsub.close()
-                except Exception:
-                    pass
-            if redis_client is not None:
-                try:
-                    await redis_client.aclose()
-                except Exception:
-                    pass
 
     return StreamingResponse(
         event_generator(),
@@ -670,6 +653,12 @@ async def agent_reply(
     identity=Depends(verify_identity_agent),
     session: AsyncSession = Depends(get_session),
 ) -> dict:
+    ticket, msg = await send_agent_reply(session, ticket_id, payload, getattr(identity, "tg_id", None), identity.id)
+    return (await _message_dicts(session, ticket, [msg], identity, await resolve_identity_role(session, identity)))[0]
+
+
+async def send_agent_reply(session, ticket_id, payload, agent_tg_id, identity_id=None):
+    """Сохраняет ответ оператора и запускает штатную доставку."""
     body = (payload.body or "").strip()
     attachments = _clean_attachments(payload.attachments)
     if not body and not attachments:
@@ -681,8 +670,8 @@ async def agent_reply(
         author="note" if is_note else "agent",
         body=body[:MAX_BODY],
         attachments=None if is_note else attachments,
-        agent_tg_id=getattr(identity, "tg_id", None),
-        author_identity_id=identity.id,
+        agent_tg_id=agent_tg_id,
+        author_identity_id=identity_id,
     )
     if msg is None:
         raise HTTPException(status_code=404, detail="Тикет не найден")
@@ -692,7 +681,7 @@ async def agent_reply(
     if svc.forum_enabled() and ticket is not None:
         prefix = "🔒 Заметка (веб)" if is_note else "🛟 Оператор (веб)"
         await svc.post_system(ticket, f"{prefix}:\n{body[:MAX_BODY]}", session=session, message=msg)
-    return (await _message_dicts(session, ticket, [msg], identity, await resolve_identity_role(session, identity)))[0]
+    return ticket, msg
 
 
 @admin_router.patch("/tickets/{ticket_id}/messages/{message_id}")

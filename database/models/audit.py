@@ -1,5 +1,3 @@
-from datetime import datetime
-
 from sqlalchemy import (
     BigInteger,
     Column,
@@ -12,6 +10,8 @@ from sqlalchemy import (
     text as sql_text,
 )
 from sqlalchemy.dialects.postgresql import JSONB
+
+from database.timestamps import utc_now_naive
 
 from ._base import Base, DictLikeMixin
 
@@ -41,4 +41,4 @@ class AuditEvent(DictLikeMixin, Base):
     reason = Column(Text, nullable=True)
     metadata_ = Column("metadata", JSONB, nullable=True)
     request_id = Column(String(64), nullable=True, index=True)
-    created_at = Column(DateTime, default=datetime.utcnow, index=True)
+    created_at = Column(DateTime, default=utc_now_naive, index=True)

@@ -1,5 +1,6 @@
 import json
 
+from typing import Any
 from urllib.parse import urlsplit
 
 from requests import Session
@@ -55,7 +56,7 @@ def validate_push_endpoint(endpoint: str) -> str:
 
 
 class _PushSession(Session):
-    def post(self, url, **kwargs):
+    def post(self, url, **kwargs: Any):
         """Запрещает перенаправления за пределы выбранного push-сервиса."""
         validate_push_endpoint(url)
         kwargs["allow_redirects"] = False

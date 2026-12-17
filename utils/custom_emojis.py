@@ -34,6 +34,14 @@ _HTML_ENTITY_TYPES = {
 }
 
 
+def strip_emoji_markers(text: str) -> str:
+    """Убирает служебные метки Premium emoji для текстовых каналов."""
+    plain = _MARKER_RE.sub("", text)
+    if plain == text:
+        return text
+    return re.sub(r" *\n *", "\n", re.sub(r" {2,}", " ", plain)).strip()
+
+
 def _utf16_len(text: str) -> int:
     """Возвращает длину строки в кодовых единицах UTF-16."""
     return len(text.encode("utf-16-le")) // 2

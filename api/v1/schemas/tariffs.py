@@ -1,7 +1,6 @@
 from datetime import datetime
-from typing import Any
 
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict
 
 
 class TariffBase(BaseModel):
@@ -34,8 +33,7 @@ class TariffResponse(TariffBase):
     created_at: datetime | None = None
     updated_at: datetime | None = None
 
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
 
 
 class TariffUpdate(BaseModel):
@@ -62,5 +60,4 @@ class TariffUpdate(BaseModel):
     traffic_step_rub: int | None = None
     traffic_overrides: dict[str, int] | None = None
 
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)

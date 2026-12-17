@@ -316,23 +316,31 @@ async def adjust_user_balance(
     user = await get_user_by_id(session, UserId(user_ref))
     if user is None:
         raise HTTPException(status_code=404, detail="Пользователь не найден")
+    return await apply_balance_adjustment(session, identity, user.id, body)
+
+
+async def apply_balance_adjustment(
+    session, identity, user_id: int, body: UserBalanceRequest, *, payment_id: str | None = None
+):
+    """Проводит ручную корректировку и сохраняет идентификатор операции."""
     amount = float(body.amount)
-    balance = await update_balance(session, UserId(user.id), amount)
+    balance = await update_balance(session, UserId(user_id), amount)
     if balance is None:
         raise HTTPException(status_code=409, detail="Недостаточно средств для списания")
     await add_payment(
         session=session,
-        legacy_user_ref=UserId(user.id),
+        legacy_user_ref=UserId(user_id),
         amount=amount,
         payment_system="admin",
+        payment_id=payment_id,
         status="success",
     )
     await record_admin_user_event(
         session,
         identity=identity,
-        user_id=user.id,
+        user_id=user_id,
         event_type="admin_user_balance_adjusted",
-        path=f"/users/{user.id}/balance",
+        path=f"/users/{user_id}/balance",
         metadata={
             "amount": amount,
             "currency": "RUB",

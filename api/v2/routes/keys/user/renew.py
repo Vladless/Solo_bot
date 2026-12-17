@@ -1,13 +1,34 @@
-from datetime import UTC
+from datetime import UTC, datetime, timedelta, timezone
+from typing import Annotated
 
-from fastapi import HTTPException
+from fastapi import Depends, HTTPException, Query, Request, Response
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
 
+from api.depends import get_session, validate_redirect_url, verify_identity_token, verify_session_identity
 from api.shared.billing_actor import resolve_billing_user_id
 from api.shared.http import resolve_default_web_payment_provider, resolve_public_base_url
+from api.shared.subscription_operations import (
+    IdempotencyKey,
+    check_invoice_confirmation,
+    check_invoice_input,
+    check_provider_selection,
+    submission_owner,
+    verify_submission_identity,
+    web_payment_providers,
+)
 from api.v2.schemas.cashback import CheckoutCashbackPreview
+from api.v2.schemas.web_public import AccountKeyRenewRequest, AccountKeyRenewResponse, RenewalOperationStatus
+from core.bootstrap import PAYMENTS_CONFIG
+from database.models import Identity, Key
+from database.tariffs import get_tariff_by_id
+from database.web_operations import operation_digest
+from logger import logger
 from services.errors import ValidationError
 from services.keys import normalize_expiry_ms, renewal_key_snapshot
-from services.payments.checkout_intent import autopay_terms_for_tariff
+from services.payments.checkout_intent import autopay_terms_for_tariff, checkout_key_snapshot
+from services.payments.payment_links import PaymentLinkRequest, create_payment_link, store_provider_checkout
+from services.payments.providers import get_web_link_provider_ids
 from services.renewal_access import (
     resolve_key_renewal_scope,
     resolve_key_renewal_tariff,
@@ -20,11 +41,51 @@ from services.tariffs.renewal_window import is_renewal_available, renewal_availa
 from services.tariffs.visibility import is_tariff_visible_for
 from settings.texts import RENEWAL_AVAILABLE_FROM, RENEWAL_FROZEN_UNAVAILABLE, RENEWAL_TARIFF_UNAVAILABLE
 
-from .._common import *
 from .._common import _key_actions_config, user_router
+from .renew_operations import read_renewal_status, run_renewal
 
 
-@user_router.post("/{client_id}/renew", response_model=AccountKeyRenewResponse)
+@user_router.post("/{client_id}/renew", response_model=AccountKeyRenewResponse, name="user_key_renew")
+async def submit_key_renewal(
+    client_id: str,
+    body: AccountKeyRenewRequest,
+    request: Request,
+    session: Annotated[AsyncSession, Depends(get_session)],
+    identity: Annotated[Identity, Depends(verify_submission_identity)],
+    force_web: bool = Query(False),
+    preview: bool = Query(False),
+    idempotency_key: IdempotencyKey = None,
+):
+    """Подтверждает продление по ключу операции или обрабатывает прежний запрос."""
+    if preview or not idempotency_key:
+        return await user_key_renew(client_id, body, request, force_web, preview, session, identity)
+    owner = await submission_owner(request, identity, session)
+    return await run_renewal(
+        session,
+        request,
+        identity.id,
+        owner,
+        idempotency_key,
+        client_id,
+        force_web,
+        body,
+        lambda: user_key_renew(client_id, body, request, force_web, False, session, identity, owner),
+    )
+
+
+@user_router.get("/{client_id}/renew/operations/{operation_id}", response_model=RenewalOperationStatus)
+async def get_renewal_operation(
+    client_id: str,
+    operation_id: str,
+    response: Response,
+    session: Annotated[AsyncSession, Depends(get_session)],
+    identity: Annotated[Identity, Depends(verify_session_identity)],
+):
+    """Возвращает владельцу состояние ранее подтверждённого продления."""
+    response.headers["Cache-Control"] = "private, no-store"
+    return await read_renewal_status(session, identity, client_id, operation_id)
+
+
 async def user_key_renew(
     client_id: str,
     body: AccountKeyRenewRequest,
@@ -33,18 +94,21 @@ async def user_key_renew(
     preview: bool = Query(False),
     session: AsyncSession = Depends(get_session),
     identity=Depends(verify_identity_token),
+    reserved_owner: int | None = None,
 ):
     from api.ratelimit import enforce_rate_limit
     from services.errors import ServiceError
     from services.keys import calculate_renewal_pricing, execute_renewal
 
-    if not preview:
+    if not preview and reserved_owner is None:
         await enforce_rate_limit(request, session, bucket="key_renew", max_per_window=10, window_sec=60)
 
     actions = _key_actions_config()
     if not force_web and not actions.renew_enabled:
         raise HTTPException(status_code=403, detail="Продление подписки отключено в настройках")
-    billing_user_id = await resolve_billing_user_id(request, identity, session)
+    billing_user_id = (
+        reserved_owner if reserved_owner is not None else await resolve_billing_user_id(request, identity, session)
+    )
     db_key = (
         await session.execute(select(Key).where(Key.user_id == billing_user_id, Key.client_id == client_id).limit(1))
     ).scalar_one_or_none()
@@ -136,7 +200,7 @@ async def user_key_renew(
             selected_traffic_limit=body.selected_traffic_limit,
         )
     except ServiceError as e:
-        raise HTTPException(status_code=400, detail=e.message)
+        raise HTTPException(status_code=400, detail=e.message) from e
 
     from services.keys import compute_renewal_quote
 
@@ -173,7 +237,51 @@ async def user_key_renew(
     required_amount = max(0, int(round(net_cost - pricing.balance)))
     payment_required = required_amount > 0
 
+    quote_token = operation_digest({
+        "owner": int(billing_user_id),
+        "key": quoted_key_snapshot,
+        "tariff": effective_tariff_id,
+        "price": net_cost,
+        "due": required_amount,
+        "base_price": pricing.base_price_rub,
+        "discount": pricing.discount_rub,
+        "coupon": pricing.applied_coupon_code,
+        "terms": {
+            field: getattr(quote, field, None)
+            for field in (
+                "is_switch",
+                "keeps_period",
+                "duration_days",
+                "selected_device_limit",
+                "selected_traffic_limit",
+                "total_gb",
+                "new_full_price_rub",
+                "coupon_id",
+                "credit_rub",
+                "refund_to_balance_rub",
+                "cashback_withheld_rub",
+                "carried_device_limit",
+                "carried_traffic_limit",
+            )
+        },
+    })
+    if not preview and body.quote_token is not None and body.quote_token != quote_token:
+        raise HTTPException(
+            409,
+            detail={
+                "code": "quote_changed",
+                "message": "Условия продления изменились. Проверьте новый расчёт перед подтверждением.",
+            },
+        )
+
     if preview:
+        payment_providers = (
+            await web_payment_providers(
+                PAYMENTS_CONFIG, get_web_link_provider_ids(), flow="key_renewal", amount_rub=required_amount
+            )
+            if payment_required
+            else []
+        )
         autopay_terms = autopay_terms_for_tariff(
             renew_tariff, quote.selected_device_limit, quote.selected_traffic_limit
         )
@@ -189,6 +297,8 @@ async def user_key_renew(
         return AccountKeyRenewResponse(
             ok=True,
             message="Расчет обновлен",
+            quote_token=quote_token,
+            payment_providers=payment_providers,
             cashback=CheckoutCashbackPreview.for_checkout(quote.cashback_operation, net_cost, required_amount),
             client_id=str(client_id),
             tariff_id=effective_tariff_id,
@@ -225,6 +335,7 @@ async def user_key_renew(
             carried_traffic_gb=quote.carried_traffic_limit,
         )
 
+    check_provider_selection(body, required_amount)
     if payment_required:
         provider_id = str(body.provider_id or resolve_default_web_payment_provider() or "").strip().upper()
         if not provider_id:
@@ -247,14 +358,22 @@ async def user_key_renew(
             "applied_coupon_code": quote.applied_coupon_code,
             "coupon_id": quote.coupon_id,
         }
+        checkout_data = {
+            **renewal_data,
+            "required_amount": required_amount,
+            "new_expiry_time": int(quote.new_expiry_ms),
+        }
         payment_request = PaymentLinkRequest(
             legacy_user_ref=billing_user_id,
             amount=required_amount,
             currency="RUB",
             provider_id=provider_id,
+            provider_input=body.provider_input,
             success_url=success_url,
             failure_url=failure_url,
             accepted_gross_amount=body.accepted_gross_amount,
+            expected_checkout={"state": "waiting_for_renewal_payment", "data": checkout_data},
+            expected_key_snapshot=checkout_key_snapshot(db_key),
             metadata={
                 "payment_flow": "key_renewal",
                 "payhot_customer_phone": body.payhot_customer_phone,
@@ -266,18 +385,17 @@ async def user_key_renew(
                 **renewal_data,
             },
         )
+        await check_invoice_input(payment_request)
         await store_provider_checkout(
             session,
             billing_user_id,
             "waiting_for_renewal_payment",
-            {
-                **renewal_data,
-                "required_amount": required_amount,
-                "new_expiry_time": int(quote.new_expiry_ms),
-            },
+            checkout_data,
             provider_id=provider_id,
         )
         payment_result = await create_payment_link(session, payment_request)
+        if reserved_owner is not None:
+            check_invoice_confirmation(payment_result)
         if not payment_result.success or not payment_result.payment_url or not payment_result.payment_id:
             raise HTTPException(status_code=400, detail=payment_result.error or "Не удалось создать ссылку оплаты")
         logger.info(
@@ -291,6 +409,7 @@ async def user_key_renew(
         return AccountKeyRenewResponse(
             ok=True,
             message="Требуется оплата для продления подписки",
+            quote_token=quote_token,
             client_id=str(client_id),
             tariff_id=effective_tariff_id,
             charged_rub=0,
@@ -341,7 +460,7 @@ async def user_key_renew(
             client_id,
             e.message,
         )
-        raise HTTPException(status_code=400, detail=e.message)
+        raise HTTPException(status_code=400, detail=e.message) from e
     logger.info(
         "[Site:Subs] Клиент {} продлил подписку {}: тариф {}, списано {} ₽, {}",
         billing_user_id,
@@ -353,6 +472,7 @@ async def user_key_renew(
     return AccountKeyRenewResponse(
         ok=True,
         message="Подписка продлена",
+        new_expiry_time=getattr(result, "new_expiry_time", None),
         client_id=result.client_id,
         tariff_id=result.tariff_id,
         charged_rub=result.charged_rub,

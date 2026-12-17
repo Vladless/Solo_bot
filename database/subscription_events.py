@@ -17,6 +17,7 @@ from database.models import (
     SubscriptionEvent,
     User,
 )
+from database.timestamps import utc_now_naive
 from database.users import exclude_shadow_placeholders
 from logger import logger
 
@@ -33,7 +34,7 @@ async def _already_recorded(session: AsyncSession, event_type: str, client_id, e
     if event_type not in _DEDUP_EVENT_TYPES or not client_id or expiry_time is None:
         return False
     try:
-        since = datetime.utcnow() - timedelta(seconds=_DEDUP_WINDOW_SEC)
+        since = utc_now_naive() - timedelta(seconds=_DEDUP_WINDOW_SEC)
         for pending in reversed(list(session.new)):
             if (
                 isinstance(pending, SubscriptionEvent)
@@ -263,10 +264,10 @@ async def backfill_from_payments(session: AsyncSession) -> int:
 
 async def snapshot_daily_metrics(session: AsyncSession) -> None:
     """Сохраняет суточную статистику подписок."""
-    now = datetime.utcnow()
+    now = utc_now_naive()
     now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
     target_date = (now - timedelta(days=1)).date()
-    day_start = datetime(target_date.year, target_date.month, target_date.day)
+    day_start = datetime.combine(target_date, datetime.min.time())
     day_end = day_start + timedelta(days=1)
 
     active = (await session.scalar(select(func.count()).select_from(Key).where(Key.expiry_time > now_ms))) or 0
@@ -325,7 +326,7 @@ async def snapshot_daily_metrics(session: AsyncSession) -> None:
 
 async def get_subscription_dynamics(session: AsyncSession, days: int) -> dict:
     """Возвращает динамику событий и активных подписок."""
-    since = datetime.utcnow() - timedelta(days=days)
+    since = utc_now_naive() - timedelta(days=days)
 
     day = func.date_trunc("day", SubscriptionEvent.created_at).label("day")
     ev_rows = (
@@ -370,7 +371,7 @@ async def get_retention_metrics(session: AsyncSession, days: int) -> dict:
     """Рассчитывает удержание, отток и доходность клиентов."""
     from collections import defaultdict
 
-    now = datetime.utcnow()
+    now = utc_now_naive()
     since = now - timedelta(days=days)
     now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
 

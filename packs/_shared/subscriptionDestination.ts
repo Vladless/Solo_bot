@@ -42,7 +42,7 @@ export function resolveSubscriptionConnect(key: SubscriptionConnectKey | null | 
   }
   const raw = key.key?.trim() || "";
   if (!isUsableLink(raw)) return null;
-  const clientCommand = /^(happ|incy|v2raytun|uxway):\/\//i.test(raw);
+  const clientCommand = /^(happ|incy|v2raytun|uxway|dodoapp):\/\//i.test(raw);
   if (!clientCommand && !isWebUrl(raw) && !/^(?:vless|vmess|trojan|ss|ssr):\/\/.+/i.test(raw)) {
     const protocol = /^([a-z][a-z0-9+.-]*:)\/\/.+/i.exec(raw)?.[1].toLowerCase();
     if (!protocol || !SUBSCRIPTION_IMPORT_SCHEMES.includes(protocol)) return null;

@@ -14,6 +14,7 @@ from database.models import (
     Key,
     User,
 )
+from database.timestamps import utc_now_naive
 
 
 UNFINISHED_STATUSES = ("prepared", "unknown", "pending", "succeeded", "manual_review")
@@ -181,7 +182,7 @@ async def upsert_subscription(
             KassaISubscription.client_id == client_id,
             KassaISubscription.is_active.is_(True),
         )
-        .values(is_active=False, canceled_at=datetime.utcnow())
+        .values(is_active=False, canceled_at=utc_now_naive())
     )
     subscription = KassaISubscription(
         user_id=user_id,
@@ -191,7 +192,7 @@ async def upsert_subscription(
         amount=amount,
         period_days=period_days,
         next_payment_date=next_payment_date,
-        consent={**consent, "accepted_at": datetime.utcnow().isoformat()},
+        consent={**consent, "accepted_at": utc_now_naive().isoformat()},
         is_active=True,
         retry_count=0,
     )
@@ -228,7 +229,7 @@ async def cancel_subscription(session: AsyncSession, user_id: int, subscription_
     result = await session.execute(
         update(KassaISubscription)
         .where(KassaISubscription.user_id == user_id, KassaISubscription.id == subscription_id)
-        .values(is_active=False, canceled_at=datetime.utcnow())
+        .values(is_active=False, canceled_at=utc_now_naive())
     )
     await session.flush()
     return bool(result.rowcount)
@@ -239,7 +240,7 @@ async def deactivate_method(session: AsyncSession, user_id: int, method_id: str)
     method = await get_owned_method(session, user_id, method_id)
     if method is None:
         return False
-    method.is_active, method.deleted_at, method.revoke_pending = False, datetime.utcnow(), True
+    method.is_active, method.deleted_at, method.revoke_pending = False, utc_now_naive(), True
     await session.execute(
         update(KassaIAutopayAttempt)
         .where(KassaIAutopayAttempt.user_id == user_id, KassaIAutopayAttempt.method_id == method_id)
@@ -248,7 +249,7 @@ async def deactivate_method(session: AsyncSession, user_id: int, method_id: str)
     await session.execute(
         update(KassaISubscription)
         .where(KassaISubscription.user_id == user_id, KassaISubscription.method_id == method_id)
-        .values(is_active=False, canceled_at=datetime.utcnow())
+        .values(is_active=False, canceled_at=utc_now_naive())
     )
     await session.flush()
     return True
@@ -262,7 +263,7 @@ async def list_due_subscriptions(session: AsyncSession) -> list[KassaISubscripti
                 .where(
                     KassaISubscription.user_id.is_not(None),
                     KassaISubscription.is_active.is_(True),
-                    KassaISubscription.next_payment_date <= datetime.utcnow(),
+                    KassaISubscription.next_payment_date <= utc_now_naive(),
                 )
                 .order_by(KassaISubscription.next_payment_date)
             )
@@ -377,7 +378,7 @@ async def transfer_recurring_user_data(session: AsyncSession, src_uid: int, dst_
     await session.execute(
         update(KassaISubscription)
         .where(KassaISubscription.user_id.in_((src_uid, dst_uid)))
-        .values(is_active=False, canceled_at=datetime.utcnow())
+        .values(is_active=False, canceled_at=utc_now_naive())
     )
     await session.execute(
         update(KassaIAutopayAttempt)
@@ -394,12 +395,12 @@ async def delete_recurring_user_data(session: AsyncSession, user_id: int) -> Non
     await session.execute(
         update(KassaISavedMethod)
         .where(KassaISavedMethod.user_id == user_id)
-        .values(is_active=False, deleted_at=datetime.utcnow(), revoke_pending=True)
+        .values(is_active=False, deleted_at=utc_now_naive(), revoke_pending=True)
     )
     await session.execute(
         update(KassaISubscription)
         .where(KassaISubscription.user_id == user_id)
-        .values(is_active=False, canceled_at=datetime.utcnow())
+        .values(is_active=False, canceled_at=utc_now_naive())
     )
     await session.execute(
         update(KassaIAutopayAttempt)

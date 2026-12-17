@@ -1,6 +1,6 @@
 import asyncio
 
-from datetime import datetime
+from datetime import UTC, datetime
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -9,9 +9,9 @@ from database.access.resolution import UserId, panel_identity_fields, subscripti
 from database.users import mark_trial_started_if_eligible
 from hooks.processors import process_extract_cryptolink_from_result
 from logger import (
-    CLOGGER as logger,
     PANEL_REMNA,
     PANEL_XUI,
+    colored_logger as logger,
 )
 from panels._3xui import (
     ClientConfig,
@@ -154,7 +154,7 @@ async def create_key_on_cluster(
                 if not logged_in:
                     logger.error(f"{PANEL_REMNA} Не удалось войти в Remnawave API")
                 else:
-                    expire_at = datetime.utcfromtimestamp(expiry_timestamp / 1000).isoformat() + "Z"
+                    expire_at = datetime.fromtimestamp(expiry_timestamp / 1000, UTC).isoformat().replace("+00:00", "Z")
                     inbound_ids = [s.get("inbound_id") for s in remnawave_servers if s.get("inbound_id")]
                     if inbound_ids:
                         short_uuid = panel_subscription_short_uuid(remnawave_link, email)

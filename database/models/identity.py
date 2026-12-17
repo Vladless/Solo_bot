@@ -1,7 +1,5 @@
 import uuid
 
-from datetime import datetime
-
 from sqlalchemy import (
     JSON,
     BigInteger,
@@ -13,6 +11,7 @@ from sqlalchemy import (
 )
 
 from core.client_origin import signup_invites as current_signup_invites
+from database.timestamps import utc_now_naive
 
 from ._base import Base, DictLikeMixin
 
@@ -39,8 +38,8 @@ class Identity(DictLikeMixin, Base):
     onboarding_stage = Column(String(32), nullable=True)
     signup_invites = Column(JSON(none_as_null=True), nullable=True, default=current_signup_invites)
     signup_origin = Column(String(16), nullable=True)
-    created_at = Column(DateTime, default=datetime.utcnow)
-    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+    created_at = Column(DateTime, default=utc_now_naive)
+    updated_at = Column(DateTime, default=utc_now_naive, onupdate=utc_now_naive)
 
     @property
     def onboarding_completed(self) -> bool:

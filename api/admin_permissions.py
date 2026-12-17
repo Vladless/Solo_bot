@@ -90,8 +90,8 @@ async def _admin_access(session, principal) -> tuple[AdminActionAccess, frozense
         if tg_id is None and not isinstance(principal, Admin) and getattr(principal, "is_admin", False):
             return AdminActionAccess(True, frozenset()), frozenset()
         raise HTTPException(status_code=403, detail=ADMIN_ACTION_PERMISSION_DENIED)
-    role = (admin.role or "admin").strip().lower()
-    if role == "designer":
+    role = (admin.role or "").strip().lower()
+    if role not in {"admin", "superadmin", "moderator"}:
         raise HTTPException(status_code=403, detail=ADMIN_ACTION_PERMISSION_DENIED)
     permissions = frozenset(normalize_permissions(admin.permissions))
     return AdminActionAccess(role != "moderator", permissions), permissions

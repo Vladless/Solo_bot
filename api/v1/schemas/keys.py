@@ -1,4 +1,4 @@
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from database.access.resolution import public_tg_id
 
@@ -30,8 +30,7 @@ class KeyBase(BaseModel):
 class KeyResponse(KeyBase):
     _public_tg_id = field_validator("tg_id")(public_tg_id)
 
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
 
 
 class KeyDetailsResponse(BaseModel):
@@ -63,8 +62,7 @@ class KeyDetailsResponse(BaseModel):
 
     _public_tg_id = field_validator("tg_id")(public_tg_id)
 
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
 
 
 class KeyUpdate(BaseModel):
@@ -86,8 +84,7 @@ class KeyUpdate(BaseModel):
     current_device_limit: int | None = None
     current_traffic_limit: int | None = None
 
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
 
 
 class KeyCreateRequest(BaseModel):

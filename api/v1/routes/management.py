@@ -5,6 +5,7 @@ from sqlalchemy import distinct, exists, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from api.depends import get_session, verify_admin_token, verify_admin_token_short
+from api.shared import broadcast_schedules
 from api.shared.broadcast_admin import (
     BroadcastLaunchPayload,
     DomainChange,
@@ -13,7 +14,6 @@ from api.shared.broadcast_admin import (
     ScheduledBroadcastUpdatePayload,
     get_broadcast_bot,
     require_future_schedule,
-    resolve_update_payload,
     restart_bot_process,
 )
 from core.bootstrap import MANAGEMENT_CONFIG
@@ -21,15 +21,11 @@ from core.executor import spawn
 from core.settings.management_config import update_management_config
 from database.models import Key, Server, User
 from database.scheduled_broadcasts import (
-    cancel_scheduled_broadcast,
     create_scheduled_broadcast,
-    get_scheduled_broadcast,
-    list_scheduled_broadcasts,
     mark_scheduled_broadcast_cancelled,
     mark_scheduled_broadcast_failed,
     mark_scheduled_broadcast_sent,
     start_scheduled_broadcast,
-    update_scheduled_broadcast,
 )
 from handlers.admin.sender.scheduled_service import (
     execute_broadcast_payload,
@@ -207,9 +203,7 @@ async def list_broadcast_schedules(
     limit: int = Query(20, ge=1, le=100),
     offset: int = Query(0, ge=0),
 ):
-    statuses = [item.strip() for item in (status or "").split(",") if item.strip()] or None
-    items = await list_scheduled_broadcasts(session, statuses=statuses, limit=limit, offset=offset)
-    return {"items": [scheduled_broadcast_to_dict(item) for item in items], "limit": limit, "offset": offset}
+    return await broadcast_schedules.list_schedules(session, status, limit, offset)
 
 
 @router.get("/broadcast/scheduled/{broadcast_id}")
@@ -218,10 +212,7 @@ async def get_broadcast_schedule(
     admin=Depends(verify_admin_token),
     session: AsyncSession = Depends(get_session),
 ):
-    item = await get_scheduled_broadcast(session, broadcast_id)
-    if item is None:
-        raise HTTPException(status_code=404, detail="Scheduled broadcast not found")
-    return {"item": scheduled_broadcast_to_dict(item)}
+    return await broadcast_schedules.get_schedule(session, broadcast_id)
 
 
 @router.patch("/broadcast/scheduled/{broadcast_id}")
@@ -231,17 +222,7 @@ async def update_broadcast_schedule(
     admin=Depends(verify_admin_token_short),
     session: AsyncSession = Depends(get_session),
 ):
-    current = await get_scheduled_broadcast(session, broadcast_id)
-    if current is None:
-        raise HTTPException(status_code=404, detail="Scheduled broadcast not found")
-    try:
-        values = resolve_update_payload(payload, current)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    updated = await update_scheduled_broadcast(session, broadcast_id, **values)
-    if updated is None:
-        raise HTTPException(status_code=409, detail="Scheduled broadcast can no longer be edited")
-    return {"success": True, "item": scheduled_broadcast_to_dict(updated)}
+    return await broadcast_schedules.update_schedule(session, broadcast_id, payload)
 
 
 @router.post("/broadcast/scheduled/{broadcast_id}/cancel")
@@ -250,10 +231,7 @@ async def cancel_broadcast_schedule(
     admin=Depends(verify_admin_token_short),
     session: AsyncSession = Depends(get_session),
 ):
-    item = await cancel_scheduled_broadcast(session, broadcast_id)
-    if item is None:
-        raise HTTPException(status_code=409, detail="Scheduled broadcast can no longer be cancelled")
-    return {"success": True, "item": scheduled_broadcast_to_dict(item)}
+    return await broadcast_schedules.cancel_schedule(session, broadcast_id)
 
 
 @router.post("/broadcast/scheduled/{broadcast_id}/send-now")

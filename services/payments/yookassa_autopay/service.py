@@ -42,6 +42,7 @@ from services.payments.checkout_intent import (
     autopay_terms_for_tariff,
     checkout_flow,
     checkout_key_snapshot,
+    checkout_operation_metadata,
     freeze_checkout_intent,
     normalize_legacy_checkout_intent,
     prepare_checkout_completion,
@@ -467,7 +468,11 @@ async def _save_provider_result(attempt_id: str, data: dict) -> PipelineResult:
                 payment_id=data["id"],
                 status="pending",
                 currency="RUB",
-                metadata={"autopay_attempt_id": attempt_id, **({YOOKASSA_AMOUNTS: quote.metadata()} if quote else {})},
+                metadata={
+                    "autopay_attempt_id": attempt_id,
+                    **checkout_operation_metadata((attempt.intent or {}).get("checkout")),
+                    **({YOOKASSA_AMOUNTS: quote.metadata()} if quote else {}),
+                },
             )
         await _commit(session)
     return await reconcile_payment(data["id"])

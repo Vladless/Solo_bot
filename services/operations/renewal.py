@@ -1,6 +1,6 @@
 import asyncio
 
-from datetime import datetime
+from datetime import UTC, datetime
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -18,9 +18,9 @@ from database.keys import resolve_key_operation_owner
 from database.traffic_notifications import reset_traffic_notification_state
 from hooks.processors import process_get_cryptolink_after_renewal
 from logger import (
-    CLOGGER as logger,
     PANEL_REMNA,
     PANEL_XUI,
+    colored_logger as logger,
 )
 from panels._3xui import extend_client_key, get_xui_instance
 from panels.remnawave_runtime import invalidate_remnawave_profile_cache, with_remnawave_api
@@ -70,7 +70,7 @@ async def renew_on_remnawave(
         return False
     hwid_device_limit = int(hwid_device_limit or 0)
 
-    expire_iso = datetime.utcfromtimestamp(new_expiry_time // 1000).isoformat() + "Z"
+    expire_iso = datetime.fromtimestamp(new_expiry_time // 1000, UTC).isoformat().replace("+00:00", "Z")
     traffic_limit_bytes = bytes_from_gb(total_gb)
     active_inbounds = [s["inbound_id"] for s in remnawave_nodes]
 
@@ -284,7 +284,7 @@ async def renew_key_in_cluster(
     try:
         if expiry_only and addons_only:
             raise ValidationError("Нельзя одновременно изменять срок и опции подписки")
-        kd = await get_key_details(session, email)
+        kd = await get_key_details(session, email, fresh=True) if addons_only else await get_key_details(session, email)
         if not kd or kd.get("client_id") != client_id:
             logger.error(f"Не найден ключ по email={email} и client_id={client_id}")
             return False

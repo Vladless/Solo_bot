@@ -1,8 +1,9 @@
 from __future__ import annotations
 
+import re
 import uuid
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING, Any
@@ -27,11 +28,13 @@ from database.gifts import (
 from database.models import Gift, GiftUsage, Identity, User
 from database.models.gifts import GiftCashbackRule
 from database.tariffs import get_tariff_by_id
+from database.timestamps import utc_now_naive
 from database.web_notifications import notify_web
 from logger import logger
 from services.formatting import format_duration_days, get_gift_link, get_plural_form, get_site_gift_link
 from services.invitation_registration import register_invited_user
 from services.payments import cashback_metadata, credit_cashback, record_paid_purchase
+from services.resource_events import defer_resource_change
 
 from .errors import InsufficientFundsError, NotFoundError, ValidationError
 
@@ -46,6 +49,7 @@ class GiftRedeemResult:
     gift_id: str
     tariff_id: int
     duration_days: int
+    client_id: str | None = None
 
 
 @dataclass
@@ -221,14 +225,14 @@ def gift_cashback_status(gift: Gift) -> str | None:
     offer = gift.cashback_offer
     if not offer or not offer["reward_rub"]:
         return None
-    if offer["status"] == "pending" and gift.expiry_time and gift.expiry_time <= datetime.utcnow():
+    if offer["status"] == "pending" and gift.expiry_time and gift.expiry_time <= utc_now_naive():
         return "expired"
     return offer["status"]
 
 
 async def gift_claim_error(session: AsyncSession, gift: Gift, recipient_id: int) -> str | None:
     """Проверяет получателя, срок и число доступных активаций подарка."""
-    if gift.expiry_time and gift.expiry_time <= datetime.utcnow():
+    if gift.expiry_time and gift.expiry_time <= utc_now_naive():
         return "Срок действия подарка истёк"
     if gift.sender_user_id == recipient_id:
         return "Нельзя активировать подарок, который вы создали сами"
@@ -289,19 +293,29 @@ async def complete_gift_activation(session: AsyncSession, gift: Gift, user_id: i
     await update_trial(session, UserId(user_id), 1)
     await record_gift_usage(session, gift.gift_id, user_id, tg_id)
     await mark_gift_redeemed_if_complete(session, gift, user_id, tg_id)
+    defer_resource_change(session, "core.gifts", user_id=gift.sender_user_id)
 
 
-async def redeem_gift(
+async def resolve_gift_claim(
     session: AsyncSession,
     gift_code: str,
     billing_user_ref: int,
-) -> GiftRedeemResult:
-    """Активирует подарок и создаёт ключ для получателя."""
+    *,
+    lock: bool,
+) -> tuple[Gift, User, dict]:
+    """Проверяет подарок и получателя, блокируя подарок только при активации."""
     code = normalize_gift_code(gift_code)
     if not code:
         raise ValidationError("Укажите ссылку или код подарка")
 
-    gift_info = await get_gift_locked(session, code)
+    async def find_gift(key: str) -> Gift | None:
+        return await get_gift_locked(session, key) if lock else await session.get(Gift, key)
+
+    gift_info = await find_gift(code)
+    if gift_info is None:
+        fallback = normalize_gift_code(gift_code.lower())
+        if fallback != code and re.fullmatch(r"[a-f0-9]{32}", fallback):
+            gift_info = await find_gift(fallback)
     if not gift_info:
         raise NotFoundError("Подарок не найден или срок ссылки истёк")
 
@@ -316,6 +330,20 @@ async def redeem_gift(
     tariff = await get_tariff_by_id(session, int(gift_info.tariff_id)) if gift_info.tariff_id else None
     if not tariff:
         raise NotFoundError("Тариф, связанный с подарком, не найден")
+    return gift_info, wu, tariff
+
+
+async def redeem_gift(
+    session: AsyncSession,
+    gift_code: str,
+    billing_user_ref: int,
+    *,
+    check_claim: Callable[[Gift, dict], None] | None = None,
+) -> GiftRedeemResult:
+    """Сверяет условия под блокировкой и выдаёт подписку получателю."""
+    gift_info, wu, tariff = await resolve_gift_claim(session, gift_code, billing_user_ref, lock=True)
+    if check_claim is not None:
+        check_claim(gift_info, tariff)
 
     from services.keys import create_vpn_key_headless
 
@@ -326,7 +354,7 @@ async def redeem_gift(
     selected_traffic_gb = getattr(gift_info, "selected_traffic_gb", None)
     selected_price_rub = getattr(gift_info, "selected_price_rub", None)
 
-    await create_vpn_key_headless(
+    created = await create_vpn_key_headless(
         session=session,
         tg_id=UserId(wu.id),
         expiry_time=expiry_time,
@@ -368,6 +396,7 @@ async def redeem_gift(
         gift_id=gift_info.gift_id,
         tariff_id=int(tariff["id"]),
         duration_days=duration_days,
+        client_id=getattr(created, "client_id", None),
     )
 
 
@@ -396,7 +425,7 @@ async def create_gift(
             )
 
     duration_days = int(tariff["duration_days"] or 0)
-    expiry_time = datetime.utcnow() + timedelta(days=duration_days)
+    expiry_time = utc_now_naive() + timedelta(days=duration_days)
     gift_id = uuid.uuid4().hex
     gift_link = get_gift_link(sender_user_ref, gift_id)
     site_gift_link = get_site_gift_link(gift_id)

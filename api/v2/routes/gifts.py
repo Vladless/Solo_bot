@@ -1,11 +1,12 @@
 from base64 import b64encode
-from datetime import datetime, timedelta
+from datetime import timedelta
 from io import BytesIO
 from math import ceil
+from typing import Annotated
 
 import qrcode
 
-from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request
+from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request, Response
 from sqlalchemy import Text, cast, delete, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -15,16 +16,33 @@ from api.depends import (
     validate_redirect_url,
     verify_identity_admin,
     verify_identity_token,
+    verify_session_identity,
 )
 from api.shared.http import resolve_default_web_payment_provider, resolve_public_base_url
+from api.shared.subscription_operations import (
+    IdempotencyKey,
+    check_invoice_confirmation,
+    check_invoice_input,
+    check_provider_selection,
+    default_quoted_provider,
+    submission_owner,
+    verify_submission_identity,
+    web_payment_providers,
+)
 from api.v2.base_crud import generate_crud_router
+from api.v2.routes.gift_operations import check_gift_quote, gift_create, gift_hash, gift_redeem, redemption_quote
 from api.v2.schemas import GiftBase, GiftResponse, GiftUpdate, GiftUsageResponse
 from api.v2.schemas.cashback import CheckoutCashbackPreview
 from api.v2.schemas.web_public import (
+    GiftCreateOperationResult,
+    GiftCreateOperationStatus,
     GiftCreatePreviewResponse,
     GiftCreateRequest,
     GiftCreateResponse,
     GiftQrResponse,
+    GiftRedeemOperationResult,
+    GiftRedeemOperationStatus,
+    GiftRedeemPreviewResponse,
     GiftRedeemRequest,
     GiftRedeemResponse,
     GiftUsageEntry,
@@ -32,23 +50,30 @@ from api.v2.schemas.web_public import (
     MyGiftsResponse,
 )
 from core.bootstrap import BUTTONS_CONFIG
+from core.settings.payments_config import PAYMENTS_CONFIG
 from database import (
     get_balance,
     identities as idb,
 )
-from database.access.resolution import TelegramId, public_tg_id, resolve_user_optional
-from database.models import Gift, GiftUsage, Payment, Tariff, User
+from database.access.resolution import TelegramId, UserId, public_tg_id, resolve_user_optional
+from database.models import Gift, GiftUsage, Identity, Payment, Tariff
 from database.tariffs import get_tariff_by_id
+from database.timestamps import utc_now_naive
+from database.users import get_checkout_balance
+from database.web_operations import operation_digest
 from logger import logger
-from services.errors import NotFoundError, ValidationError
+from services.errors import InsufficientFundsError, NotFoundError, ValidationError
 from services.formatting import get_site_gift_link
 from services.gifts import (
     create_gift as service_create_gift,
     gift_cashback_status,
     redeem_gift as service_redeem_gift,
+    resolve_gift_claim,
 )
 from services.payments.payment_links import PaymentLinkRequest, create_payment_link, store_provider_checkout
+from services.payments.providers import get_web_link_provider_ids
 from services.tariffs import ConfigOptionRejected, calculate_config_price, ensure_allowed_config
+from services.tariffs.visibility import is_tariff_visible_for
 from settings import texts
 from settings.config import GIFT_BUTTON
 
@@ -113,7 +138,7 @@ async def gift_stats(
     session: AsyncSession = Depends(get_session),
 ):
     """Метрики подарков: создано / погашено / конверсия / выручка / активаций за период."""
-    since = datetime.utcnow() - timedelta(days=days)
+    since = utc_now_naive() - timedelta(days=days)
     total = int((await session.execute(select(func.count()).select_from(Gift))).scalar() or 0)
     redeemed = int(
         (await session.execute(select(func.count()).select_from(Gift).where(Gift.is_used.is_(True)))).scalar() or 0
@@ -144,52 +169,165 @@ def _check_gifts_enabled():
         raise HTTPException(status_code=403, detail="Подарки отключены")
 
 
-@router.post("/create", tags=["Gifts"])
+@router.post(
+    "/create",
+    tags=["Gifts"],
+    name="create_gift_for_user",
+    response_model=GiftCreatePreviewResponse | GiftCreateOperationResult | GiftCreateResponse,
+)
+async def submit_gift_create(
+    body: GiftCreateRequest,
+    request: Request,
+    session: Annotated[AsyncSession, Depends(get_session)],
+    identity: Annotated[Identity, Depends(verify_submission_identity)],
+    preview: bool = Query(False),
+    idempotency_key: IdempotencyKey = None,
+):
+    """Рассчитывает подарок или выполняет одно подтверждение покупки."""
+    if not preview and not idempotency_key and not body.quote_token:
+        return await create_gift_for_user(body, request, False, session, identity)
+    owner = await submission_owner(request, identity, session)
+    if preview or not idempotency_key:
+        return await create_gift_for_user(body, request, preview, session, identity, owner)
+    return await gift_create.run(
+        session,
+        request,
+        identity.id,
+        owner,
+        idempotency_key,
+        str(body.tariff_id),
+        operation_digest(body.payment_payload()),
+        lambda: create_gift_for_user(body, request, False, session, identity, owner, idempotency_key),
+    )
+
+
+@router.get("/create/operations/{operation_id}", tags=["Gifts"], response_model=GiftCreateOperationStatus)
+async def get_gift_create_operation(
+    operation_id: str,
+    response: Response,
+    session: Annotated[AsyncSession, Depends(get_session)],
+    identity: Annotated[Identity, Depends(verify_session_identity)],
+):
+    """Возвращает покупателю состояние оплаты и выдачи подарка."""
+    response.headers["Cache-Control"] = "private, no-store"
+    target, fields = await gift_create.read(session, identity, operation_id)
+    return GiftCreateOperationStatus(tariff_id=int(target), **fields)
+
+
 async def create_gift_for_user(
     body: GiftCreateRequest,
     request: Request,
     preview: bool = Query(False),
     session: AsyncSession = Depends(get_session),
     identity=Depends(verify_identity_token),
+    reserved_owner: UserId | None = None,
+    operation_id: str | None = None,
 ):
     from api.ratelimit import enforce_rate_limit
 
-    if not preview:
+    if not preview and not operation_id:
         await enforce_rate_limit(request, session, bucket="gift_create", max_per_window=10, window_sec=60)
     _check_gifts_enabled()
-    actor = get_request_actor(request)
-    billing_user_id = actor.billing_user_id if actor and actor.billing_user_id is not None else None
+    billing_user_id = reserved_owner
+    if billing_user_id is None:
+        actor = get_request_actor(request)
+        billing_user_id = actor.billing_user_id if actor else None
     if billing_user_id is None:
         billing_user_id = await idb.ensure_billing_user_for_identity(session, identity)
 
     tariff = await get_tariff_by_id(session, body.tariff_id)
     if not tariff or tariff.get("group_code") != "gifts" or not tariff.get("is_active", True):
         raise HTTPException(status_code=404, detail="Тариф не найден")
+    if not await is_tariff_visible_for(session, billing_user_id, tariff):
+        raise HTTPException(status_code=404, detail="Тариф недоступен")
 
     try:
-        ensure_allowed_config(tariff, body.selected_device_limit, body.selected_traffic_gb)
+        devices, traffic = ensure_allowed_config(tariff, body.selected_device_limit, body.selected_traffic_gb)
     except ConfigOptionRejected as e:
         raise HTTPException(status_code=400, detail=str(e)) from None
-    price = int(calculate_config_price(tariff, body.selected_device_limit, body.selected_traffic_gb))
-    balance = float(await get_balance(session, billing_user_id))
-
+    price = int(calculate_config_price(tariff, devices, traffic))
+    duration = int(tariff.get("duration_days") or 0)
+    if duration <= 0 or price < 0:
+        raise HTTPException(400, detail="Некорректные условия подарка")
+    if reserved_owner is None:
+        balance = float(await get_balance(session, billing_user_id))
+    else:
+        balance = await get_checkout_balance(session, reserved_owner, lock=not preview)
+        if balance is None:
+            raise HTTPException(404, detail="Пользователь не найден")
     required_amount = int(max(0, ceil(float(price) - balance)))
-
+    data = {
+        "payment_flow": "gift_create",
+        "tariff_id": body.tariff_id,
+        "required_amount": required_amount,
+        "selected_price_rub": price,
+        "selected_device_limit": devices,
+        "selected_traffic_gb": traffic,
+    }
+    cashback = CheckoutCashbackPreview.for_checkout("gift_create", price, required_amount)
+    token = operation_digest({
+        "owner": int(billing_user_id),
+        "gift": data,
+        "duration": duration,
+        "name": tariff.get("name"),
+        "devices": tariff.get("device_limit"),
+        "traffic": tariff.get("traffic_limit"),
+        "cashback": cashback.model_dump(mode="json", exclude={"refresh_after_ms"}) if cashback else None,
+    })
+    if not preview:
+        check_gift_quote(body.quote_token, token)
+    providers = (
+        await web_payment_providers(
+            PAYMENTS_CONFIG, get_web_link_provider_ids(), flow="gift_create", amount_rub=required_amount
+        )
+        if required_amount and (preview or operation_id or body.quote_token)
+        else []
+    )
+    providers = [provider for provider in providers if provider != "PAYHOT_AUTOPAY"]
     if preview:
         return GiftCreatePreviewResponse(
-            cashback=CheckoutCashbackPreview.for_checkout("gift_create", price, required_amount),
+            quote_token=token,
+            tariff_id=body.tariff_id,
+            selected_device_limit=devices,
+            selected_traffic_gb=traffic,
+            payment_required=required_amount > 0,
+            required_amount_rub=required_amount,
+            payment_providers=providers,
+            cashback=cashback,
             ok=True,
             price_rub=price,
             balance_rub=balance,
             sufficient_funds=balance >= price,
             tariff_name=str(tariff.get("name", "")),
-            duration_days=int(tariff.get("duration_days") or 0),
+            duration_days=duration,
         )
 
+    def result_for_user(result: GiftCreateResponse) -> GiftCreateResponse:
+        if not operation_id:
+            return result
+        return GiftCreateOperationResult(
+            **result.model_dump(),
+            operation_id=operation_id,
+            quote_token=token,
+            price_rub=price,
+            tariff_id=body.tariff_id,
+            selected_device_limit=devices,
+            selected_traffic_gb=traffic,
+        )
+
+    check_provider_selection(body, required_amount)
     if required_amount > 0:
         provider_id = str(body.provider_id or resolve_default_web_payment_provider() or "").strip().upper()
+        if operation_id or body.quote_token:
+            if not body.provider_id:
+                provider_id = default_quoted_provider(provider_id, providers, get_web_link_provider_ids())
+            enabled_id = "YOOKASSA_AUTOPAY" if provider_id == "YOOKASSA_AUTOPAY_WEB" else provider_id
+            if enabled_id not in providers:
+                raise HTTPException(400, detail="Способ оплаты недоступен")
         if not provider_id:
             raise HTTPException(status_code=503, detail="Нет доступных провайдеров оплаты")
+        if operation_id:
+            data.update(gift_create_operation_id=operation_id, selected_duration_days=duration)
         base_url = resolve_public_base_url(request)
         success_url = validate_redirect_url(str(body.success_url or ""), f"{base_url}/payment-success")
         failure_url = validate_redirect_url(str(body.failure_url or ""), f"{base_url}/payment-failure")
@@ -198,58 +336,55 @@ async def create_gift_for_user(
             amount=required_amount,
             currency="RUB",
             provider_id=provider_id,
+            provider_input=body.provider_input,
             success_url=success_url,
             failure_url=failure_url,
             accepted_gross_amount=body.accepted_gross_amount,
+            expected_checkout={"state": "waiting_for_payment", "data": data} if operation_id else None,
             metadata={
-                "payment_flow": "gift_create",
+                **data,
                 "payhot_customer_phone": body.payhot_customer_phone,
                 "payhot_method": body.payhot_method,
                 "autopay_consent": body.autopay_consent,
                 "autopay_accepted_amount": body.autopay_accepted_amount,
                 "autopay_accepted_gross_amount": body.autopay_accepted_gross_amount,
                 "autopay_accepted_period_days": body.autopay_accepted_period_days,
-                "tariff_id": int(body.tariff_id),
-                "selected_device_limit": body.selected_device_limit,
-                "selected_traffic_gb": body.selected_traffic_gb,
-                "selected_price_rub": int(price),
             },
         )
+        await check_invoice_input(payment_request)
         await store_provider_checkout(
             session,
             billing_user_id,
             "waiting_for_payment",
-            {
-                "payment_flow": "gift_create",
-                "tariff_id": int(body.tariff_id),
-                "required_amount": int(required_amount),
-                "selected_price_rub": int(price),
-                "selected_device_limit": body.selected_device_limit,
-                "selected_traffic_gb": body.selected_traffic_gb,
-            },
+            data,
             provider_id=provider_id,
         )
         payment_result = await create_payment_link(session, payment_request)
+        if operation_id:
+            check_invoice_confirmation(payment_result, gift_create.messages["review"])
         if not payment_result.success or not payment_result.payment_url or not payment_result.payment_id:
             raise HTTPException(status_code=400, detail=payment_result.error or "Не удалось создать ссылку оплаты")
-        return GiftCreateResponse(
-            ok=True,
-            message="Требуется оплата для создания подарка",
-            payment_required=True,
-            required_amount_rub=required_amount,
-            payment_id=payment_result.payment_id,
-            payment_url=payment_result.payment_url,
+        return result_for_user(
+            GiftCreateResponse(
+                ok=True,
+                message="Требуется оплата для создания подарка",
+                tariff_name=str(tariff.get("name") or ""),
+                duration_days=duration,
+                balance_rub=balance,
+                payment_required=True,
+                required_amount_rub=required_amount,
+                payment_id=payment_result.payment_id,
+                payment_url=payment_result.payment_url,
+            )
         )
-
-    from services.errors import InsufficientFundsError, NotFoundError
 
     try:
         result = await service_create_gift(
             session=session,
             sender_user_ref=billing_user_id,
             tariff_id=body.tariff_id,
-            selected_device_limit=body.selected_device_limit,
-            selected_traffic_gb=body.selected_traffic_gb,
+            selected_device_limit=devices,
+            selected_traffic_gb=traffic,
             selected_price_rub=price,
         )
     except InsufficientFundsError as e:
@@ -257,7 +392,11 @@ async def create_gift_for_user(
     except NotFoundError as e:
         raise HTTPException(status_code=404, detail=str(e)) from None
 
-    new_balance = float(await get_balance(session, billing_user_id))
+    new_balance = (
+        await get_checkout_balance(session, reserved_owner)
+        if reserved_owner is not None
+        else float(await get_balance(session, billing_user_id))
+    )
     message = f"Подарок создан — {result.tariff_name} на {result.duration_text}"
     if result.cashback_rub:
         message += ". " + texts.CASHBACK_GIFT_CREDITED_PLAIN.format(reward=result.cashback_rub)
@@ -268,18 +407,20 @@ async def create_gift_for_user(
             else texts.CASHBACK_GIFT_PENDING_PLAIN
         )
         message += ". " + pending_text.format(reward=result.pending_cashback_rub)
-    return GiftCreateResponse(
-        ok=True,
-        message=message,
-        gift_id=result.gift_id,
-        site_gift_link=result.site_gift_link,
-        tariff_name=result.tariff_name,
-        duration_days=result.duration_days,
-        price_charged=result.price_charged,
-        cashback_rub=result.cashback_rub,
-        pending_cashback_rub=result.pending_cashback_rub,
-        gift_rule=result.gift_rule,
-        balance_rub=new_balance,
+    return result_for_user(
+        GiftCreateResponse(
+            ok=True,
+            message=message,
+            gift_id=result.gift_id,
+            site_gift_link=result.site_gift_link,
+            tariff_name=result.tariff_name,
+            duration_days=result.duration_days,
+            price_charged=result.price_charged,
+            cashback_rub=result.cashback_rub,
+            pending_cashback_rub=result.pending_cashback_rub,
+            gift_rule=result.gift_rule,
+            balance_rub=new_balance,
+        )
     )
 
 
@@ -428,46 +569,117 @@ gift_router = generate_crud_router(
 )
 
 
-@router.post("/redeem", response_model=GiftRedeemResponse, tags=["Gifts"])
+@router.post("/redeem/preview", tags=["Gifts"], response_model=GiftRedeemPreviewResponse)
+async def preview_gift_redemption(
+    body: GiftRedeemRequest,
+    request: Request,
+    session: Annotated[AsyncSession, Depends(get_session)],
+    identity: Annotated[Identity, Depends(verify_session_identity)],
+):
+    """Проверяет условия по ссылке без активации и блокировки подарка."""
+    from api.ratelimit import enforce_rate_limit
+
+    await enforce_rate_limit(request, session, bucket="gift_redeem_preview", max_per_window=10, window_sec=60)
+    _check_gifts_enabled()
+    owner = await submission_owner(request, identity, session)
+    try:
+        gift, _, tariff = await resolve_gift_claim(session, body.gift_code, owner, lock=False)
+    except ValidationError as exc:
+        raise HTTPException(400, detail=str(exc)) from None
+    except NotFoundError as exc:
+        raise HTTPException(404, detail=str(exc)) from None
+    return redemption_quote(owner, gift_hash(body.gift_code), gift, tariff)
+
+
+@router.post(
+    "/redeem",
+    tags=["Gifts"],
+    response_model=GiftRedeemPreviewResponse | GiftRedeemOperationResult | GiftRedeemResponse,
+)
 async def redeem_gift(
     body: GiftRedeemRequest,
     request: Request,
-    session: AsyncSession = Depends(get_session),
-    identity=Depends(verify_identity_token),
+    session: Annotated[AsyncSession, Depends(get_session)],
+    identity: Annotated[Identity, Depends(verify_submission_identity)],
+    preview: bool = False,
+    idempotency_key: IdempotencyKey = None,
 ):
+    """Проверяет подарок или активирует его по подтверждённым условиям."""
     from api.ratelimit import enforce_rate_limit
 
-    await enforce_rate_limit(request, session, bucket="gift_redeem", max_per_window=10, window_sec=60)
-    _check_gifts_enabled()
-    actor = get_request_actor(request)
-    billing_user_id = actor.billing_user_id if actor and actor.billing_user_id is not None else None
-    if billing_user_id is None:
-        billing_user_id = await idb.ensure_billing_user_for_identity(session, identity)
-    try:
-        result = await service_redeem_gift(session, body.gift_code, billing_user_id)
-    except ValidationError as e:
-        logger.warning("[Site:Pay] Подарок {} активировать нельзя: {}", body.gift_code, e)
-        raise HTTPException(status_code=400, detail=str(e)) from None
-    except NotFoundError as e:
-        logger.warning("[Site:Pay] Подарок {} не найден: {}", body.gift_code, e)
-        raise HTTPException(status_code=404, detail=str(e)) from None
-    except Exception:
-        logger.exception("[Site:Pay] Активация подарка {} сорвалась", body.gift_code)
-        raise HTTPException(status_code=500, detail="Не удалось активировать подарок") from None
-    logger.info(
-        "[Site:Pay] Клиент {} активировал подарок {}: тариф {}, {} дн.",
-        billing_user_id,
-        body.gift_code,
-        result.tariff_id,
-        result.duration_days,
+    if preview:
+        return await preview_gift_redemption(body, request, session, identity)
+    owner = await submission_owner(request, identity, session)
+    target = gift_hash(body.gift_code)
+
+    async def execute():
+        _check_gifts_enabled()
+        quote = None
+
+        def verify(gift: Gift, tariff: dict) -> None:
+            nonlocal quote
+            quote = redemption_quote(owner, target, gift, tariff)
+            check_gift_quote(body.quote_token, quote.quote_token)
+
+        try:
+            result = await service_redeem_gift(session, body.gift_code, owner, check_claim=verify)
+        except ValidationError as exc:
+            raise HTTPException(400, detail=str(exc)) from None
+        except NotFoundError as exc:
+            raise HTTPException(404, detail=str(exc)) from None
+        except HTTPException:
+            raise
+        except Exception:
+            logger.exception("[Site:Pay] Активация подарка для клиента {} сорвалась", owner)
+            raise HTTPException(500, detail="Не удалось активировать подарок") from None
+
+        logger.info("[Site:Pay] Клиент {} активировал подарок на {} дн.", owner, result.duration_days)
+        response = GiftRedeemResponse(
+            ok=True,
+            message=result.message,
+            gift_id=result.gift_id,
+            tariff_id=result.tariff_id,
+            duration_days=result.duration_days,
+        )
+        if not idempotency_key:
+            return response
+        if not result.client_id or quote is None:
+            raise HTTPException(500, detail=gift_redeem.messages["review"])
+        return GiftRedeemOperationResult(
+            **response.model_dump(),
+            operation_id=idempotency_key,
+            gift_hash=target,
+            quote_token=quote.quote_token,
+            tariff_name=quote.tariff_name,
+            client_id=result.client_id,
+        )
+
+    if not idempotency_key:
+        await enforce_rate_limit(request, session, bucket="gift_redeem", max_per_window=10, window_sec=60)
+        return await execute()
+    return await gift_redeem.run(
+        session,
+        request,
+        identity.id,
+        owner,
+        idempotency_key,
+        target,
+        operation_digest({"gift_hash": target, "quote_token": body.quote_token}),
+        execute,
     )
-    return GiftRedeemResponse(
-        ok=True,
-        message=result.message,
-        gift_id=result.gift_id,
-        tariff_id=result.tariff_id,
-        duration_days=result.duration_days,
-    )
+
+
+@router.get("/redeem/operations/{operation_id}", tags=["Gifts"], response_model=GiftRedeemOperationStatus)
+async def get_gift_redeem_operation(
+    operation_id: str,
+    response: Response,
+    session: Annotated[AsyncSession, Depends(get_session)],
+    identity: Annotated[Identity, Depends(verify_session_identity)],
+):
+    """Возвращает получателю результат активации без передачи кода в URL."""
+    response.headers["Cache-Control"] = "private, no-store"
+    target, fields = await gift_redeem.read(session, identity, operation_id)
+    return GiftRedeemOperationStatus(gift_hash=target, **fields)
 
 
 @router.get("/by_tg_id/{tg_id}", response_model=list[GiftResponse], tags=["Gifts"])

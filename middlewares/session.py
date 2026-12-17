@@ -2,7 +2,8 @@ from __future__ import annotations
 
 import time
 
-from contextlib import asynccontextmanager
+from collections.abc import Generator
+from contextlib import asynccontextmanager, suppress
 from typing import Any
 
 from aiogram import BaseMiddleware
@@ -78,22 +79,20 @@ class _PendingCall:
         self._method = method
         self._awaited = False
 
-    def __await__(self):
+    def __await__(self) -> Generator[Any, None, Any]:
         self._awaited = True
         return self._coro.__await__()
 
     def __del__(self) -> None:
         if self._awaited:
             return
-        try:
+        with suppress(Exception):
             self._coro.close()
             logger.error(
                 "Сессия отпущена: результат session.{}() не дождались — операция до БД не дошла. "
                 "Нужен `await` на вызове",
                 self._method,
             )
-        except Exception:
-            pass
 
 
 class _SessionProxy:
@@ -104,6 +103,11 @@ class _SessionProxy:
         self._maker = maker
         self._released = False
         self._data = data
+
+    @property
+    def commits_each_call(self) -> bool:
+        """После досрочного освобождения каждый вызов завершается собственным коммитом."""
+        return self._released
 
     async def release_early(self) -> bool:
         if self._released:
@@ -131,13 +135,13 @@ class _SessionProxy:
         await _flush_cache_purges(self._session)
         try:
             await self._session.close()
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("[Session] Не удалось закрыть освобождённую сессию ({})", type(exc).__name__)
         self._session = None
         self._data["_session_released_early"] = True
         return True
 
-    async def _with_short_session(self, method: str, *args, **kwargs):
+    async def _with_short_session(self, method: str, *args: Any, **kwargs: Any) -> Any:
         import asyncio
 
         async with self._maker() as s:
@@ -151,12 +155,12 @@ class _SessionProxy:
                 await s.rollback()
                 raise
 
-    def __getattr__(self, name: str):
+    def __getattr__(self, name: str) -> Any:
         if name in ("_session", "_maker", "_released", "_data", "release_early", "_with_short_session"):
             raise AttributeError(name)
         if self._released:
 
-            def _short(*a, **k):
+            def _short(*a: Any, **k: Any) -> _PendingCall:
                 return _PendingCall(self._with_short_session(name, *a, **k), name)
 
             return _short
@@ -179,7 +183,7 @@ class SessionMiddleware(BaseMiddleware):
                 exc_info=True,
             )
 
-    async def __call__(self, handler, event, data):
+    async def __call__(self, handler, event, data) -> Any:
         if data.get("session"):
             return await handler(event, data)
 
@@ -188,10 +192,7 @@ class SessionMiddleware(BaseMiddleware):
         t0 = time.perf_counter() if LOG_SESSION_DURATION else None
 
         async with self.sessionmaker() as session:
-            try:
-                await session.rollback()
-            except Exception:
-                pass
+            await self._rollback(session, "initialization")
             proxy = _SessionProxy(session, self.sessionmaker, data)
             data["session"] = proxy
             committed = False
@@ -236,10 +237,7 @@ class SessionMiddleware(BaseMiddleware):
                 raise
             finally:
                 if not committed and not data.get("_session_released_early"):
-                    try:
-                        await session.rollback()
-                    except Exception:
-                        pass
+                    await self._rollback(session, "cleanup")
                 if t0 is not None:
                     duration_ms = int((time.perf_counter() - t0) * 1000)
                     logger.debug(

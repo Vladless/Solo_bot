@@ -1,5 +1,3 @@
-import base64
-import hashlib
 import json
 import time
 
@@ -17,7 +15,6 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from database import register_pending_payment
 from database.access.resolution import TelegramId
 from database.payments import resolve_payment_creation_owner
-from services.payments.checkout_snapshot import capture_payment_checkout
 from database.users import get_user_language
 from handlers.payments.access import balance_topup_enabled
 from handlers.payments.keyboards import (
@@ -29,13 +26,15 @@ from handlers.payments.keyboards import (
 )
 from handlers.utils import edit_or_send_message
 from logger import logger
+from services.payments.checkout_snapshot import capture_payment_checkout
 from services.payments.currency_rates import (
     format_for_user,
     get_rub_rate,
     pick_currency,
     to_rub,
 )
-from services.payments.owner_refs import payment_owner_token
+from services.payments.heleket.signature import heleket_signature
+from services.payments.owner_refs import payment_order_id, payment_owner_token
 from services.payments.payment_links import register_payment_creator
 from settings.buttons import BACK, HELEKET, PAY_2
 from settings.config import (
@@ -365,9 +364,7 @@ async def generate_heleket_payment_link(
                 data["to_currency"] = method["to_currency"]
 
             json_data = json.dumps(data, separators=(",", ":"))
-            base64_data = base64.b64encode(json_data.encode("utf-8")).decode("utf-8")
-            sign_string = base64_data + HELEKET_API_KEY
-            signature = hashlib.md5(sign_string.encode("utf-8")).hexdigest()
+            signature = heleket_signature(json_data, HELEKET_API_KEY)
 
             headers = {
                 "merchant": HELEKET_MERCHANT_ID,
@@ -430,7 +427,7 @@ async def create_link(
     if not method or not method.get("enable"):
         raise ValueError("Heleket недоступен")
     amount_int = int(amount)
-    order_id = f"{int(time.time())}_{payment_owner_token(tg_id)}"
+    order_id = payment_order_id(f"{int(time.time())}_{payment_owner_token(tg_id)}", metadata)
     if amount_int < 10:
         raise ValueError("Минимальная сумма для Heleket — 10₽")
     url = await generate_heleket_payment_link(

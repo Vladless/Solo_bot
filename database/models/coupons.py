@@ -1,5 +1,3 @@
-from datetime import datetime
-
 from sqlalchemy import (
     BigInteger,
     Boolean,
@@ -10,6 +8,8 @@ from sqlalchemy import (
     String,
     text as sql_text,
 )
+
+from database.timestamps import utc_now_naive
 
 from ._base import Base, DictLikeMixin
 
@@ -37,7 +37,7 @@ class CouponUsage(DictLikeMixin, Base):
     coupon_id = Column(Integer, ForeignKey("coupons.id", ondelete="CASCADE"), primary_key=True)
     user_id = Column(BigInteger, ForeignKey("users.id", ondelete="CASCADE"), primary_key=True)
     tg_id = Column(BigInteger, nullable=True, index=True)
-    used_at = Column(DateTime, default=datetime.utcnow)
+    used_at = Column(DateTime, default=utc_now_naive)
 
 
 class CouponHold(DictLikeMixin, Base):
@@ -45,4 +45,4 @@ class CouponHold(DictLikeMixin, Base):
 
     user_id = Column(BigInteger, ForeignKey("users.id", ondelete="CASCADE"), primary_key=True)
     coupon_id = Column(Integer, ForeignKey("coupons.id", ondelete="CASCADE"), nullable=False, index=True)
-    created_at = Column(DateTime, default=datetime.utcnow)
+    created_at = Column(DateTime, default=utc_now_naive)

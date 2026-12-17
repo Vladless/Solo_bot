@@ -454,37 +454,9 @@ async def reset_disabled_payout_methods(
 ):
     """Сбрасывает реквизиты для отключённых способов вывода."""
 
-    try:
-        from modules.partner_program import buttons as B
-        from modules.partner_program.settings import (
-            ENABLE_PAYOUT_CARD,
-            ENABLE_PAYOUT_SBP,
-            ENABLE_PAYOUT_TON,
-            ENABLE_PAYOUT_USDT,
-        )
-    except Exception:
-        ENABLE_PAYOUT_CARD = True
-        ENABLE_PAYOUT_USDT = True
-        ENABLE_PAYOUT_TON = True
-        ENABLE_PAYOUT_SBP = True
-        B = None
+    from api.shared.partners import reset_disabled_methods
 
-    disabled = []
-    if not ENABLE_PAYOUT_CARD and B:
-        disabled.append(B.METHOD_CARD)
-    if not ENABLE_PAYOUT_USDT and B:
-        disabled.append(B.METHOD_USDT)
-    if not ENABLE_PAYOUT_TON and B:
-        disabled.append(B.METHOD_TON)
-    if not ENABLE_PAYOUT_SBP and B:
-        disabled.append(B.METHOD_SBP)
-
-    if not disabled:
-        return ORJSONResponse(content={"success": True, "message": "Отключённых методов нет"}, status_code=200)
-
-    await pdb.reset_payout_methods(session, disabled)
-
-    return ORJSONResponse(content={"success": True, "message": "Отключённые методы сброшены"}, status_code=200)
+    return await reset_disabled_methods(session)
 
 
 @router.get("/{tg_id}/export")

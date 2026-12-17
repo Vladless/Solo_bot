@@ -12,7 +12,14 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from api.depends import get_request_actor, get_session, verify_identity_admin, verify_identity_token
 from api.shared.http import resolve_public_base_url
-from api.shared.partners import default_partner_percent, parse_percent, partner_feature_enabled, row_dt_iso
+from api.shared.partners import (
+    default_partner_percent,
+    parse_percent,
+    partner_feature_enabled,
+    partner_payout_helpers,
+    partner_settings as load_partner_settings,
+    row_dt_iso,
+)
 from api.v2.schemas.web_public import (
     PartnerApplyRequest,
     PartnerApplyResponse,
@@ -203,7 +210,7 @@ async def partner_conditions(
     identity=Depends(verify_identity_token),
 ):
     try:
-        from modules.partner_program import settings as partner_settings
+        partner_settings = load_partner_settings()
     except Exception:
         partner_settings = None
     mode = str(getattr(partner_settings, "REFERRAL_REWARD_MODE", "percent_only") or "percent_only")
@@ -304,28 +311,37 @@ async def partner_payouts_me(
 
 
 def _payout_method_options() -> list[PartnerPayoutMethodOption]:
-    try:
-        from modules.partner_program import (
-            buttons as B,
-            settings as S,
-        )
-    except Exception:
+    from api.shared.partners import partner_payout_config
+
+    config = partner_payout_config()
+    if config is None:
         return []
+    buttons, settings = config
     defs = [
-        (B.METHOD_CARD, B.BTN_METHOD_CARD, bool(getattr(S, "ENABLE_PAYOUT_CARD", False)), "16 цифр номера карты"),
         (
-            B.METHOD_SBP,
-            B.BTN_METHOD_SBP,
-            bool(getattr(S, "ENABLE_PAYOUT_SBP", False)),
+            buttons.METHOD_CARD,
+            buttons.BTN_METHOD_CARD,
+            bool(getattr(settings, "ENABLE_PAYOUT_CARD", False)),
+            "16 цифр номера карты",
+        ),
+        (
+            buttons.METHOD_SBP,
+            buttons.BTN_METHOD_SBP,
+            bool(getattr(settings, "ENABLE_PAYOUT_SBP", False)),
             "Номер телефона и название банка",
         ),
         (
-            B.METHOD_USDT,
-            B.BTN_METHOD_USDT,
-            bool(getattr(S, "ENABLE_PAYOUT_USDT", False)),
+            buttons.METHOD_USDT,
+            buttons.BTN_METHOD_USDT,
+            bool(getattr(settings, "ENABLE_PAYOUT_USDT", False)),
             "USDT-адрес сети TRC20 (начинается с T)",
         ),
-        (B.METHOD_TON, B.BTN_METHOD_TON, bool(getattr(S, "ENABLE_PAYOUT_TON", False)), "Адрес TON-кошелька"),
+        (
+            buttons.METHOD_TON,
+            buttons.BTN_METHOD_TON,
+            bool(getattr(settings, "ENABLE_PAYOUT_TON", False)),
+            "Адрес TON-кошелька",
+        ),
     ]
     return [PartnerPayoutMethodOption(key=key, label=label, hint=hint) for key, label, enabled, hint in defs if enabled]
 
@@ -334,17 +350,19 @@ def _payout_method_options() -> list[PartnerPayoutMethodOption]:
 async def partner_payout_method_me(
     request: Request, session: AsyncSession = Depends(get_session), identity=Depends(verify_identity_token)
 ):
+    helpers = await run_io(partner_payout_helpers)
+    if helpers is None:
+        return PartnerPayoutMethodState()
     user_id, _ = await _resolve_partner_user(session, request, identity)
     profile = await pdb.get_partner_profile(session, user_id)
     method, card = profile["payout_method"], profile["card_number"]
     configured = bool(card and str(card).strip())
-    from modules.partner_program.handlers.utils import mask_requisites, method_label
 
     return PartnerPayoutMethodState(
         configured=configured,
         method=method if configured else None,
-        method_label=method_label(method) if configured else None,
-        masked=mask_requisites(method, card) if configured else None,
+        method_label=helpers.method_label(method) if configured else None,
+        masked=helpers.mask_requisites(method, card) if configured else None,
         methods=_payout_method_options(),
     )
 
@@ -356,25 +374,22 @@ async def partner_set_payout_method(
     session: AsyncSession = Depends(get_session),
     identity=Depends(verify_identity_token),
 ):
+    helpers = await run_io(partner_payout_helpers)
+    if helpers is None:
+        raise HTTPException(status_code=404, detail="Партнёрская программа недоступна")
     user_id, _ = await _resolve_partner_user(session, request, identity)
-    from modules.partner_program.handlers.utils import (
-        _method_enabled,
-        mask_requisites,
-        method_label,
-        validate_requisites,
-    )
 
     method, requisites = body.method.strip(), body.requisites.strip()
-    if not _method_enabled(method):
+    if not helpers._method_enabled(method):
         raise HTTPException(status_code=400, detail="Способ вывода недоступен")
-    if not validate_requisites(method, requisites):
+    if not helpers.validate_requisites(method, requisites):
         raise HTTPException(status_code=400, detail="Некорректные реквизиты для выбранного способа")
     await pdb.update_partner_profile(session, user_id, payout_method=method, card_number=requisites)
     return PartnerPayoutMethodState(
         configured=True,
         method=method,
-        method_label=method_label(method),
-        masked=mask_requisites(method, requisites),
+        method_label=helpers.method_label(method),
+        masked=helpers.mask_requisites(method, requisites),
         methods=_payout_method_options(),
     )
 
@@ -391,16 +406,17 @@ async def partner_create_payout_request(
     balance, requested = round(float(profile["partner_balance"]), 2), round(float(body.amount_rub), 2)
     if requested <= 0:
         raise HTTPException(status_code=400, detail="Сумма должна быть больше нуля")
+    from api.shared.partners import partner_settings
+
     try:
-        from modules.partner_program.settings import (
-            ENABLE_CUSTOM_WITHDRAW_AMOUNT,
-            MIN_PARTNER_PAYOUT,
-            PARTNER_PAYOUT_FEE_RATE,
-        )
+        settings = partner_settings()
+        custom_amount = settings.ENABLE_CUSTOM_WITHDRAW_AMOUNT
+        minimum = settings.MIN_PARTNER_PAYOUT
+        configured_rate = settings.PARTNER_PAYOUT_FEE_RATE
     except Exception:
-        ENABLE_CUSTOM_WITHDRAW_AMOUNT, MIN_PARTNER_PAYOUT, PARTNER_PAYOUT_FEE_RATE = True, 0, 0.0
-    min_payout = float(MIN_PARTNER_PAYOUT or 0)
-    if not bool(ENABLE_CUSTOM_WITHDRAW_AMOUNT):
+        custom_amount, minimum, configured_rate = True, 0, 0.0
+    min_payout = float(minimum or 0)
+    if not bool(custom_amount):
         requested = balance
     if requested > balance:
         raise HTTPException(status_code=400, detail="Недостаточно партнерского баланса")
@@ -414,7 +430,7 @@ async def partner_create_payout_request(
     destination = profile["card_number"]
     if not (destination and str(destination).strip()):
         raise HTTPException(status_code=400, detail="Сначала укажите способ вывода и реквизиты")
-    fee_rate = float(PARTNER_PAYOUT_FEE_RATE or 0.0)
+    fee_rate = float(configured_rate or 0.0)
     fee = round(requested * fee_rate, 2) if fee_rate > 0 else 0.0
     net_amount = round(requested - fee, 2)
     if not 0 < net_amount <= requested:
@@ -732,33 +748,9 @@ async def reset_disabled_payout_methods(
     session: AsyncSession = Depends(get_session),
 ):
     """Сбрасывает реквизиты для отключённых способов вывода."""
-    try:
-        from modules.partner_program import buttons as B
-        from modules.partner_program.settings import (
-            ENABLE_PAYOUT_CARD,
-            ENABLE_PAYOUT_SBP,
-            ENABLE_PAYOUT_TON,
-            ENABLE_PAYOUT_USDT,
-        )
-    except Exception:
-        ENABLE_PAYOUT_CARD = True
-        ENABLE_PAYOUT_USDT = True
-        ENABLE_PAYOUT_TON = True
-        ENABLE_PAYOUT_SBP = True
-        B = None
-    disabled = []
-    if not ENABLE_PAYOUT_CARD and B:
-        disabled.append(B.METHOD_CARD)
-    if not ENABLE_PAYOUT_USDT and B:
-        disabled.append(B.METHOD_USDT)
-    if not ENABLE_PAYOUT_TON and B:
-        disabled.append(B.METHOD_TON)
-    if not ENABLE_PAYOUT_SBP and B:
-        disabled.append(B.METHOD_SBP)
-    if not disabled:
-        return ORJSONResponse(content={"success": True, "message": "Отключённых методов нет"}, status_code=200)
-    await pdb.reset_payout_methods(session, disabled)
-    return ORJSONResponse(content={"success": True, "message": "Отключённые методы сброшены"}, status_code=200)
+    from api.shared.partners import reset_disabled_methods
+
+    return await reset_disabled_methods(session)
 
 
 @router.get("/{tg_id}/export")

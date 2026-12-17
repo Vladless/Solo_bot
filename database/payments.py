@@ -20,15 +20,83 @@ from database.access.resolution import (
 )
 from database.cache_purge import defer_purge, defer_purge_patterns
 from database.db import async_session_maker
-from database.models import Gift, Payment, PaymentOperationReceipt, SubscriptionEvent, TemporaryData, User
+from database.models import (
+    AddonsReceipt,
+    Gift,
+    Payment,
+    PaymentOperationReceipt,
+    PurchaseReceipt,
+    SubscriptionEvent,
+    TemporaryData,
+    User,
+    WebOperation,
+)
 from database.temporary_data import get_temporary_data
+from database.timestamps import utc_now_naive
 from logger import logger
+from services.resource_events import defer_resource_change, write_resource_rows
 
 
 MOSCOW_TZ = timezone("Europe/Moscow")
 PAYMENT_CHECKOUT_SNAPSHOT = "payment_checkout_snapshot"
 PAYMENT_CHECKOUT_OPERATION = "payment_checkout_operation"
+WEB_PAYMENT_METHOD = "web_payment_method"
 YOOMONEY_OPERATIONS_SINCE = "yoomoney_operations_since"
+PROVIDERS_WITH_OWN_EXPIRY = (
+    "YOOKASSA_AUTOPAY",
+    "YOOKASSA_AUTOPAY_WEB",
+    "KASSAI_AUTOPAY",
+    "OVERPAY_AUTOPAY",
+    "PAYHOT_AUTOPAY",
+    "2328",
+    "PAYRED",
+    "PAYHOT",
+    "PAYHOT_CARDS",
+    "PAYHOT_SBP",
+    "PAYHOT_SBERPAY",
+)
+_GIFT_ORDER_FIELDS = (
+    "payment_flow",
+    "gift_create_operation_id",
+    "tariff_id",
+    "selected_device_limit",
+    "selected_traffic_gb",
+    "selected_price_rub",
+    "selected_duration_days",
+    "required_amount",
+)
+_TRIAL_ORDER_FIELDS = (
+    "payment_flow",
+    "trial_operation_id",
+    "tariff_id",
+    "selected_price_rub",
+    "selected_duration_days",
+    "required_amount",
+)
+
+
+def gift_order_metadata(data: dict) -> dict:
+    """Выбирает условия подарка, привязанные к счёту до оплаты."""
+    return {field: data.get(field) for field in _GIFT_ORDER_FIELDS}
+
+
+def trial_order_metadata(data: dict) -> dict:
+    """Сохраняет тариф, цену и оплаченный срок пробного периода вместе с номером операции."""
+    return {field: data.get(field) for field in _TRIAL_ORDER_FIELDS}
+
+
+def matches_checkout_terms(metadata: dict, snapshot: dict | None) -> bool:
+    """Сверяет условия счёта подарка или пробного периода со снимком корзины."""
+    if not isinstance(snapshot, dict) or snapshot.get("state") != "waiting_for_payment":
+        return False
+    data = snapshot.get("data")
+    if not isinstance(data, dict):
+        return False
+    if "trial_operation_id" in metadata:
+        return metadata.get("payment_flow") == "trial_purchase" and trial_order_metadata(
+            metadata
+        ) == trial_order_metadata(data)
+    return metadata.get("payment_flow") == "gift_create" and gift_order_metadata(metadata) == gift_order_metadata(data)
 
 
 async def lock_payment_operation(
@@ -55,7 +123,7 @@ def canonical_payment_provider(provider: str) -> str:
     for base, suffixes in {
         "wata": ("ru", "int"),
         "kassai": ("cards", "sbp"),
-        "platega": ("cards", "sbp", "crypto"),
+        "platega": ("cards", "sbp", "int", "crypto"),
         "overpay": ("cards", "sbp"),
         "paritypay": ("sbp",),
         "payhot": ("cards", "sbp", "sberpay"),
@@ -143,6 +211,7 @@ async def apply_yookassa_refund(
     await session.execute(
         update(User).where(User.id == user.id).values(balance=func.coalesce(User.balance, 0) - float(debit))
     )
+    defer_resource_change(session, "core.balance", "core.payments", user_id=user.id)
     keys = [
         cache_key(prefix, ref)
         for ref in (user.id, user.tg_id)
@@ -243,6 +312,129 @@ def saved_renewal_checkout(metadata: dict | None, amount: float) -> dict | None:
     return snapshot
 
 
+async def matches_web_order(
+    session: AsyncSession,
+    owner: int,
+    amount: float,
+    metadata: dict | None,
+    data: dict,
+    *,
+    current: bool,
+    addons: bool,
+) -> bool:
+    """Проверяет связь снимка заказа с владельцем, операцией и оплаченным счётом."""
+    identifier = data.get("addons_operation_id" if addons else "purchase_operation_id")
+    flow = "key_addons" if addons else "tariff_purchase"
+    price = data.get("final_price_rub" if addons else "selected_price_rub")
+    creation = (metadata or {}).get(PAYMENT_CHECKOUT_OPERATION)
+    if (
+        not isinstance(identifier, str)
+        or not identifier
+        or (metadata or {}).get("payment_flow", flow) != flow
+        or data.get("payment_flow", flow) != flow
+        or data.get("required_amount") != amount
+        or type(price) is not int
+        or price <= 0
+    ):
+        return False
+    if addons:
+        key = creation.get("key_snapshot") if isinstance(creation, dict) else data.get("addons_key_snapshot")
+        if (
+            (metadata is not None and not isinstance(creation, dict))
+            or not isinstance(key, dict)
+            or not isinstance(data.get("addons_mode"), str)
+            or type(data.get("total_price_rub")) is not int
+            or data["total_price_rub"] < 0
+            or not all(
+                data.get(field) and data[field] == key.get(field) for field in ("client_id", "email", "tariff_id")
+            )
+            or not all(
+                type(data.get(field)) is int and data[field] >= 0 for field in ("new_device_limit", "new_traffic_gb")
+            )
+        ):
+            return False
+    elif (
+        not isinstance(creation, dict)
+        or not all(creation.get(field) for field in ("client_id", "email", "cluster"))
+        or not isinstance(data.get("selected_duration_days"), int)
+        or data["selected_duration_days"] <= 0
+    ):
+        return False
+    user_id = await user_id_from_legacy_ref(session, owner)
+    payment_id = session.info.get("cashback_invoice_id")
+    if user_id is None or not payment_id:
+        return False
+    matches = (
+        await session.execute(
+            select(WebOperation, Payment)
+            .join(Payment, Payment.user_id == WebOperation.user_id)
+            .where(
+                WebOperation.user_id == user_id,
+                WebOperation.operation_id == identifier,
+                WebOperation.kind == ("subscriptions.addons" if addons else "subscriptions.purchase"),
+                WebOperation.target == str(data.get("client_id" if addons else "tariff_id")),
+                Payment.payment_id == payment_id,
+            )
+            .limit(2)
+        )
+    ).all()
+    if len(matches) != 1:
+        return False
+    record, invoice = matches[0]
+    saved = invoice.metadata_ or {}
+    if invoice.status != "success":
+        return False
+    if addons and (
+        invoice.amount != amount
+        or saved.get("payment_flow", flow) != flow
+        or (metadata is None and saved.get("addons_operation_id") != identifier)
+    ):
+        return False
+    if metadata is not None and (
+        saved.get(PAYMENT_CHECKOUT_SNAPSHOT) != metadata.get(PAYMENT_CHECKOUT_SNAPSHOT)
+        or saved.get(PAYMENT_CHECKOUT_OPERATION) != creation
+    ):
+        return False
+    if record.status == "processing":
+        if not current:
+            return False
+    else:
+        result = record.result or {}
+        order_id = saved.get("platega_order_id") if invoice.payment_system == "platega" else None
+        if (
+            record.status not in {"payment_required", "paid", "review"}
+            or not result.get("payment_id")
+            or result["payment_id"] not in (payment_id, order_id)
+            or result.get("tariff_id") != data.get("tariff_id")
+            or result.get("final_price_rub") != price
+            or result.get("required_amount_rub") != amount
+            or (
+                addons
+                and any(
+                    result.get(field) != data[field] for field in ("client_id", "new_device_limit", "new_traffic_gb")
+                )
+            )
+        ):
+            return False
+    if addons:
+        issued = await session.scalar(
+            select(AddonsReceipt.invoice_payment_id).where(
+                AddonsReceipt.user_id == user_id, AddonsReceipt.operation_id == identifier
+            )
+        )
+        return issued is None
+    issued = await session.scalar(
+        select(PurchaseReceipt.invoice_payment_id)
+        .join(Payment, Payment.id == PurchaseReceipt.invoice_payment_id)
+        .where(
+            PurchaseReceipt.user_id == user_id,
+            Payment.metadata_[PAYMENT_CHECKOUT_SNAPSHOT]["data"]["purchase_operation_id"].as_string() == identifier,
+        )
+        .limit(1)
+    )
+    return issued is None
+
+
 async def paid_checkout_options(
     session: AsyncSession,
     owner: int,
@@ -252,10 +444,30 @@ async def paid_checkout_options(
     enabled: bool = True,
     allow_saved_renewal: bool = True,
 ) -> dict:
-    """Выбирает текущую корзину или условия продления из оплаченного счёта."""
+    """Выбирает текущую корзину или проверенные условия оплаченного счёта."""
     metadata = metadata or {}
     use_current = enabled and await payment_checkout_matches(session, owner, metadata)
     options = {"use_temporary_checkout": use_current, "checkout_operation": metadata.get(PAYMENT_CHECKOUT_OPERATION)}
+    snapshot = metadata.get(PAYMENT_CHECKOUT_SNAPSHOT)
+    if "gift_create_operation_id" in metadata or "trial_operation_id" in metadata:
+        if not enabled or not allow_saved_renewal or not matches_checkout_terms(metadata, snapshot):
+            return {"use_temporary_checkout": False}
+        if not use_current:
+            options["checkout_snapshot"] = snapshot
+        return options
+    if (
+        enabled
+        and isinstance(snapshot, dict)
+        and snapshot.get("state") in {"waiting_for_payment", "waiting_for_addons_payment"}
+    ):
+        addons = snapshot["state"] == "waiting_for_addons_payment"
+        data = snapshot.get("data")
+        if isinstance(data, dict) and ("addons_operation_id" if addons else "purchase_operation_id") in data:
+            if not await matches_web_order(session, owner, amount, metadata, data, current=use_current, addons=addons):
+                return {"use_temporary_checkout": False}
+            if allow_saved_renewal and not use_current:
+                options["checkout_snapshot"] = snapshot
+            return options
     if enabled and allow_saved_renewal and not use_current:
         options["checkout_snapshot"] = saved_renewal_checkout(metadata, amount)
     return options
@@ -490,6 +702,7 @@ async def add_payment(
     )
     result = await session.execute(stmt)
     internal_id = result.scalar_one()
+    defer_resource_change(session, "core.payments", user_id=u.id)
     history_pattern = cache_key("my_payments", u.id, "*")
     defer_purge_patterns(session, history_pattern)
     await cache_delete_pattern(history_pattern)
@@ -615,17 +828,32 @@ async def update_payment_status(
         payment.payment_id = payment_id
     base = dict(payment.metadata_ or {})
     if new_status == "success" and "status_changed_at" not in base:
-        base["status_changed_at"] = datetime.utcnow().replace(tzinfo=None).isoformat()
+        base["status_changed_at"] = utc_now_naive().isoformat()
     if metadata_patch:
-        base.update({
-            key: value
-            for key, value in metadata_patch.items()
-            if key not in {PAYMENT_CHECKOUT_SNAPSHOT, PAYMENT_CHECKOUT_OPERATION, "yookassa_amounts"}
-        })
+        protected = {
+            PAYMENT_CHECKOUT_SNAPSHOT,
+            PAYMENT_CHECKOUT_OPERATION,
+            WEB_PAYMENT_METHOD,
+            "yookassa_amounts",
+            "balance_topup_operation_id",
+            "balance_topup_provider_id",
+            "gift_create_operation_id",
+            "trial_operation_id",
+        }
+        if "balance_topup_operation_id" in base:
+            protected.update(("payment_flow", "platega_order_id"))
+        if "gift_create_operation_id" in base:
+            protected.update(_GIFT_ORDER_FIELDS)
+            protected.add("platega_order_id")
+        if "trial_operation_id" in base:
+            protected.update(_TRIAL_ORDER_FIELDS)
+            protected.add("platega_order_id")
+        base.update({key: value for key, value in metadata_patch.items() if key not in protected})
     if base:
         payment.metadata_ = base
 
     await session.flush()
+    defer_resource_change(session, "core.payments", user_id=payment.user_id)
     logger.info(f"Статус платежа id={internal_id} изменён на {new_status}")
     if new_status == "success" and payment.user_id is not None:
         await _notify_admins_payment(
@@ -641,9 +869,12 @@ async def update_payment_status(
 
 
 async def get_payment_from_db_by_payment_id(session: AsyncSession, pid: str) -> dict | None:
+    """Читает актуальное состояние счёта, в том числе после сверки в другой транзакции."""
     if not str(pid or "").strip():
         return None
-    result = await session.execute(select(Payment).where(Payment.payment_id == pid).limit(1))
+    result = await session.execute(
+        select(Payment).where(Payment.payment_id == pid).limit(1).execution_options(populate_existing=True)
+    )
     payment = result.scalar_one_or_none()
     if not payment:
         return None
@@ -660,6 +891,7 @@ async def get_platega_payment_by_order_id(session: AsyncSession, owner_id: int, 
             Payment.metadata_["platega_order_id"].as_string() == order_id,
         )
         .limit(2)
+        .execution_options(populate_existing=True)
     )
     matches = (await session.scalars(stmt)).all()
     return _payment_details(matches[0]) if len(matches) == 1 else None
@@ -704,7 +936,7 @@ async def gift_cashback_for_invoice(session: AsyncSession, owner_id: int, invoic
             Gift.sender_user_id == owner_id,
             Gift.cashback_offer["metadata"]["invoice_id"].as_string() == invoice_id,
             Gift.cashback_offer["status"].as_string() == "pending",
-            or_(Gift.expiry_time.is_(None), Gift.expiry_time > datetime.utcnow()),
+            or_(Gift.expiry_time.is_(None), Gift.expiry_time > utc_now_naive()),
         )
     )
     if pending:
@@ -719,26 +951,27 @@ async def gift_cashback_for_invoice(session: AsyncSession, owner_id: int, invoic
 
 async def get_payment_by_payment_id(session: AsyncSession, pid: str) -> dict | None:
     """Находит платёж по ID с приоритетом данных БД."""
-    result = await session.execute(select(Payment).where(Payment.payment_id == pid).limit(1))
-    payment = result.scalar_one_or_none()
-    if payment is None:
-        cached = await cache_get(_payment_cache_key(pid))
-        if cached is None:
-            return None
-        return {
-            "id": None,
-            "tg_id": UserId(cached["user_id"]) if cached.get("user_id") is not None else cached.get("tg_id"),
-            "user_id": UserId(cached["user_id"]) if cached.get("user_id") is not None else None,
-            "amount": cached["amount"],
-            "currency": cached.get("currency", "RUB"),
-            "status": cached.get("status", "pending"),
-            "payment_system": cached["payment_system"],
-            "payment_id": cached["payment_id"],
-            "created_at": None,
-            "metadata": cached.get("metadata"),
-            "original_amount": cached.get("original_amount"),
-        }
-    return _payment_details(payment)
+    return await get_payment_from_db_by_payment_id(session, pid) or await get_cached_payment_by_payment_id(pid)
+
+
+async def get_cached_payment_by_payment_id(pid: str) -> dict | None:
+    """Читает временный счёт после отсутствия записи в БД."""
+    cached = await cache_get(_payment_cache_key(pid))
+    if cached is None:
+        return None
+    return {
+        "id": None,
+        "tg_id": UserId(cached["user_id"]) if cached.get("user_id") is not None else cached.get("tg_id"),
+        "user_id": UserId(cached["user_id"]) if cached.get("user_id") is not None else None,
+        "amount": cached["amount"],
+        "currency": cached.get("currency", "RUB"),
+        "status": cached.get("status", "pending"),
+        "payment_system": cached["payment_system"],
+        "payment_id": cached["payment_id"],
+        "created_at": None,
+        "metadata": cached.get("metadata"),
+        "original_amount": cached.get("original_amount"),
+    }
 
 
 async def count_successful_payments(session: AsyncSession, user_id: int) -> int:
@@ -757,29 +990,22 @@ async def count_successful_payments(session: AsyncSession, user_id: int) -> int:
 
 async def cancel_expired_pending_payments(session: AsyncSession) -> int:
     cutoff = datetime.now(MOSCOW_TZ).replace(tzinfo=None) - timedelta(minutes=60)
+    method = Payment.metadata_[WEB_PAYMENT_METHOD]
+    managed_by_web_method = and_(
+        method["id"].as_string() == func.upper(Payment.payment_system),
+        func.length(method["revision"].as_string()) == 64,
+        func.length(method["invoice"].as_string()) == 32,
+    )
     stmt = (
         update(Payment)
         .where(
             and_(
                 Payment.status.in_(("pending", "issued", "processing", "awaiting_choice")),
                 Payment.created_at < cutoff,
-                func.upper(func.coalesce(Payment.payment_system, "")).notin_((
-                    "YOOKASSA_AUTOPAY",
-                    "YOOKASSA_AUTOPAY_WEB",
-                    "KASSAI_AUTOPAY",
-                    "OVERPAY_AUTOPAY",
-                    "PAYHOT_AUTOPAY",
-                    "2328",
-                    "PAYRED",
-                    "PAYHOT",
-                    "PAYHOT_CARDS",
-                    "PAYHOT_SBP",
-                    "PAYHOT_SBERPAY",
-                )),
+                managed_by_web_method.is_not(True),
+                func.upper(func.coalesce(Payment.payment_system, "")).notin_(PROVIDERS_WITH_OWN_EXPIRY),
             )
         )
         .values(status="cancelled")
     )
-    res = await session.execute(stmt)
-    affected = res.rowcount or 0
-    return affected
+    return await write_resource_rows(session, stmt, Payment.user_id, "core.payments")

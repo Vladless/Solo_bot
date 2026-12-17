@@ -95,6 +95,25 @@ def get_site_url() -> str:
     return SITE_URL.rstrip("/") if SITE_URL else ""
 
 
+def telegram_web_app_return_base() -> str | None:
+    """Адрес основного или отдельного Mini App для переходов из Telegram."""
+    from settings.config import TELEGRAM_WEBAPP_DIRECT_LINK, TELEGRAM_WEBAPP_SHORT_NAME, USERNAME_BOT
+
+    direct = str(TELEGRAM_WEBAPP_DIRECT_LINK or "").strip().rstrip("/")
+    if direct:
+        if direct.lower().startswith("http://"):
+            direct = "https://" + direct[7:]
+        if direct.lower().startswith(("https://t.me/", "https://telegram.me/")):
+            return direct
+    bot = USERNAME_BOT.replace("@", "").strip()
+    sn = str(TELEGRAM_WEBAPP_SHORT_NAME or "").strip()
+    if bot and sn:
+        return f"https://telegram.me/{bot}/{sn}"
+    if bot:
+        return f"https://telegram.me/{bot}"
+    return None
+
+
 def is_web_enabled() -> bool:
     return bool(WEB_CONFIG.get("WEB_ENABLED", False))
 

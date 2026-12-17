@@ -1,6 +1,6 @@
 from datetime import datetime
 
-from pydantic import BaseModel, field_validator
+from pydantic import BaseModel, ConfigDict, field_validator
 
 from database.access.resolution import public_tg_id
 
@@ -25,8 +25,7 @@ class UserResponse(UserBase):
 
     _public_tg_id = field_validator("tg_id")(public_tg_id)
 
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
 
 
 class UserUpdate(BaseModel):
@@ -39,5 +38,4 @@ class UserUpdate(BaseModel):
     trial: int | None = None
     source_code: str | None = None
 
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)

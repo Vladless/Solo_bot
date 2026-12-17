@@ -28,14 +28,15 @@ from database.payments import (
     yookassa_refunded_net,
 )
 from logger import logger
+from services.payments.balance_topup_receipt import record_balance_topup
 from services.payments.yookassa.amounts import saved_yookassa_amounts
 
 
 if TYPE_CHECKING:
-    pass
+    from database.models import Payment
 
 
-async def send_payment_success_notification(*args, **kwargs) -> None:
+async def send_payment_success_notification(*args: object, **kwargs: object) -> None:
     from handlers.payments.utils import send_payment_success_notification as notify
 
     await notify(*args, **kwargs)
@@ -99,6 +100,7 @@ async def process_success_payment(
     update_original_amount: float | None = None,
     completion: Callable[..., Awaitable[CheckoutCompletion | str | None]] | None = None,
     use_temporary_checkout: bool = True,
+    invoice_guard: Callable[[Payment | None], bool] | None = None,
 ) -> PipelineResult:
     """Подтверждает платёж, зачисляет баланс и завершает покупку."""
     try:
@@ -108,6 +110,8 @@ async def process_success_payment(
         async with async_session_maker() as session:
             session.info["cashback_invoice_id"] = parsed.payment_id
             row = await lock_payment_for_processing(session, parsed.payment_id)
+            if invoice_guard is not None and not invoice_guard(row):
+                return PipelineResult(ok=False, error="Invoice does not match the confirmed payment")
             if row is not None:
                 require_payment_provider(row, provider)
                 _adopt_payment_origin(getattr(row, "metadata_", None), parsed.metadata, metadata_patch)
@@ -214,6 +218,8 @@ async def process_success_payment(
                 credited_balance = await update_balance(session, tg_id, credit_amount)
                 if credited_balance is None:
                     raise ValueError("Paid payment owner disappeared")
+                if row is not None and (row.metadata_ or {}).get("balance_topup_operation_id"):
+                    record_balance_topup(session, row, tg_id, credit_amount, credited_balance)
             notification_kwargs = {}
             if completion is not None:
                 if tg_id is None:
@@ -281,11 +287,14 @@ async def process_cancelled_payment(
     parsed: ParsedPayment,
     *,
     new_status: str = "cancelled",
+    invoice_guard: Callable[[Payment | None], bool] | None = None,
 ) -> PipelineResult:
     """Отменяет платёж или возвращает ранее зачисленные средства."""
     try:
         async with async_session_maker() as session:
             row = await lock_payment_for_processing(session, parsed.payment_id)
+            if invoice_guard is not None and not invoice_guard(row):
+                return PipelineResult(ok=False, error="Invoice does not match the confirmed cancellation")
             if row is not None:
                 require_payment_provider(row, provider)
             payment = (
@@ -362,8 +371,8 @@ async def process_cancelled_payment(
                         f"tg_id: {tg_id} · сумма {amount} ₽ списана с баланса (может уйти в минус — проверьте подписку клиента).\n"
                         f"payment_id: {parsed.payment_id}"
                     )
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logger.warning("[Payments] Не удалось уведомить администратора о возврате ({})", type(exc).__name__)
                 await _invalidate_keys_cache(provider, tg_id)
                 logger.info(
                     f"[{provider}] Возврат {parsed.payment_id}: статус {new_status}, баланс откачен на {amount}"

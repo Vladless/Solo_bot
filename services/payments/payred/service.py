@@ -21,13 +21,16 @@ from database.payments import (
     _checkout_snapshot,
     add_payment,
     get_payment_from_db_by_payment_id,
+    gift_order_metadata,
     invalidate_payment_cache,
     lock_payment_for_processing,
     require_payment_provider,
     resolve_payment_creation_owner,
+    trial_order_metadata,
 )
 from logger import logger
 from middlewares.session import operation_session
+from services.payments.balance_topup_receipt import balance_topup_metadata
 from services.payments.checkout_snapshot import capture_payment_checkout
 from services.payments.payred import client
 from services.payments.pipeline import ParsedPayment, process_cancelled_payment, process_success_payment
@@ -83,14 +86,26 @@ async def _prepare_order(
     if await session.scalar(select(User.id).where(User.id == owner).with_for_update()) is None:
         raise ValueError(texts.PAYRED_UNAVAILABLE)
     flow = (metadata or {}).get("payment_flow")
-    meta = await capture_payment_checkout(session, owner, {"payment_flow": flow} if flow else {})
+    checkout_meta = {"payment_flow": flow} if flow else {}
+    if metadata and "gift_create_operation_id" in metadata:
+        checkout_meta = gift_order_metadata(metadata)
+    if metadata and "trial_operation_id" in metadata:
+        checkout_meta = trial_order_metadata(metadata)
+    meta = await capture_payment_checkout(session, owner, checkout_meta)
     if expected_checkout is not None and meta[PAYMENT_CHECKOUT_SNAPSHOT] != _checkout_snapshot(expected_checkout):
         raise ValueError(texts.RESUME_CHECKOUT_EXPIRED)
     origin = client_origin()
     key_snapshot = (meta.get(PAYMENT_CHECKOUT_OPERATION) or {}).get("key_snapshot")
+    if (metadata or {}).get("addons_operation_id") and key_snapshot != metadata.get("addons_key_snapshot"):
+        raise ValueError(texts.RESUME_CHECKOUT_EXPIRED)
+    fingerprint_data = [config.PAYRED_PROJECT_ID, payload, origin, flow, meta[PAYMENT_CHECKOUT_SNAPSHOT], key_snapshot]
+    topup = balance_topup_metadata(metadata)
+    if topup:
+        meta.update(topup)
+        fingerprint_data.append(topup)
     fingerprint = hashlib.sha256(
         json.dumps(
-            [config.PAYRED_PROJECT_ID, payload, origin, flow, meta[PAYMENT_CHECKOUT_SNAPSHOT], key_snapshot],
+            fingerprint_data,
             sort_keys=True,
             separators=(",", ":"),
             ensure_ascii=False,

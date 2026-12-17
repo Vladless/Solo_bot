@@ -4,7 +4,18 @@ import re
 
 from datetime import UTC, datetime
 
-from sqlalchemy import exists, func, select, text, update
+from sqlalchemy import (
+    column as sql_column,
+    delete,
+    exists,
+    func,
+    insert,
+    or_,
+    select,
+    table as sql_table,
+    text,
+    update,
+)
 from sqlalchemy.ext.asyncio import AsyncConnection
 
 from database.migrations.errors import is_dependency_error
@@ -67,7 +78,7 @@ async def _mark_migration_applied(conn: AsyncConnection, version: int, descripti
     )
 
 
-async def _users_pk_columns(conn: AsyncConnection) -> list[str]:
+async def _pk_columns(conn: AsyncConnection, table: str) -> list[str]:
     r = await conn.execute(
         text(
             """
@@ -78,11 +89,12 @@ async def _users_pk_columns(conn: AsyncConnection) -> list[str]:
             JOIN unnest(c.conkey) WITH ORDINALITY AS u(attnum, ord) ON true
             JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = u.attnum
             WHERE n.nspname = 'public'
-              AND t.relname = 'users'
+              AND t.relname = :table
               AND c.contype = 'p'
             ORDER BY u.ord
             """
-        )
+        ),
+        {"table": table},
     )
     return [row[0] for row in r.all()]
 
@@ -190,7 +202,8 @@ async def _drop_pk(conn: AsyncConnection, table: str) -> None:
 
 
 async def _column_has_nulls(conn: AsyncConnection, table: str, column: str) -> bool:
-    r = await conn.execute(text(f'SELECT 1 FROM "{table}" WHERE "{column}" IS NULL LIMIT 1'))
+    source = sql_table(table, sql_column(column))
+    r = await conn.execute(select(1).where(source.c[column].is_(None)).limit(1))
     return r.first() is not None
 
 
@@ -263,7 +276,7 @@ async def _migration_v1_add_users_id(conn: AsyncConnection) -> None:
     if not await _table_exists(conn, "users"):
         return
 
-    pk = await _users_pk_columns(conn)
+    pk = await _pk_columns(conn, "users")
     if not pk:
         return
     if pk == ["id"]:
@@ -325,35 +338,33 @@ async def _backfill_users_from_table(conn: AsyncConnection, table: str, tg_col: 
     has_created_at = await _column_exists(conn, "users", "created_at")
     has_updated_at = await _column_exists(conn, "users", "updated_at")
 
-    cols = ["tg_id"]
-    vals = [f't."{tg_col}"']
-    if has_created_at:
-        cols.append("created_at")
-        vals.append("NOW()")
-    if has_updated_at:
-        cols.append("updated_at")
-        vals.append("NOW()")
+    source = sql_table(table, sql_column(tg_col)).alias("source")
+    owner = source.c[tg_col]
+    names = ["tg_id"]
+    values = [owner]
+    for name, present in (("created_at", has_created_at), ("updated_at", has_updated_at)):
+        if present:
+            names.append(name)
+            values.append(func.current_timestamp())
 
-    cols_sql = ", ".join(cols)
-    vals_sql = ", ".join(vals)
-
-    result = await conn.execute(
-        text(
-            f"""
-            INSERT INTO users ({cols_sql})
-            SELECT DISTINCT {vals_sql}
-            FROM "{table}" t
-            WHERE t."{tg_col}" IS NOT NULL
-              AND NOT EXISTS (
-                  SELECT 1 FROM users u WHERE u.tg_id = t."{tg_col}"
-              )
-            """
-        )
-    )
+    users = sql_table("users", *(sql_column(name) for name in names))
+    missing = select(*values).distinct().where(owner.is_not(None), ~exists().where(users.c.tg_id == owner))
+    result = await conn.execute(insert(users).from_select(names, missing))
     created = result.rowcount or 0
     if created > 0:
         logger.debug(f"[schema_upgrade] users backfill: создано {created} юзеров из orphan {table}.{tg_col}")
     return created
+
+
+def _fill_missing_owner(table: str, user_col: str, tg_col: str):
+    """Связывает старые записи с владельцем, сохраняя уже заданный user_id."""
+    target = sql_table(table, sql_column(user_col), sql_column(tg_col))
+    users = sql_table("users", sql_column("id"), sql_column("tg_id"))
+    return (
+        update(target)
+        .where(target.c[user_col].is_(None), target.c[tg_col] == users.c.tg_id)
+        .values({user_col: users.c.id})
+    )
 
 
 async def _migration_v3_populate_user_ids(conn: AsyncConnection) -> None:
@@ -378,21 +389,13 @@ async def _migration_v3_populate_user_ids(conn: AsyncConnection) -> None:
 
     for table, user_col, tg_col in updates:
         if await _table_exists(conn, table) and await _column_exists(conn, table, user_col):
-            result = await conn.execute(
-                text(
-                    f"""
-                    UPDATE "{table}" t
-                    SET {user_col} = u.id
-                    FROM users u
-                    WHERE t.{user_col} IS NULL AND t.{tg_col} = u.tg_id
-                    """
-                )
-            )
+            result = await conn.execute(_fill_missing_owner(table, user_col, tg_col))
             updated = result.rowcount
             if updated > 0:
                 logger.debug(f"[schema_upgrade] v3: заполнено {updated} записей {user_col} в {table}")
 
-            null_count = await conn.execute(text(f'SELECT COUNT(*) FROM "{table}" WHERE {user_col} IS NULL'))
+            target = sql_table(table, sql_column(user_col))
+            null_count = await conn.execute(select(func.count()).where(target.c[user_col].is_(None)))
             nulls = null_count.scalar()
             if nulls > 0:
                 logger.warning(f"[schema_upgrade] v3: в {table} осталось {nulls} записей с NULL {user_col}")
@@ -681,88 +684,48 @@ async def _migration_v6_add_foreign_keys(conn: AsyncConnection) -> None:
 
 
 async def _run_tg_mirror_backfill(conn: AsyncConnection, *, nulls_only: bool) -> None:
-    null_filter = " AND k.tg_id IS NULL" if nulls_only else ""
-    backfills = [
-        (
-            "keys",
-            f"UPDATE keys k SET tg_id = u.tg_id FROM users u WHERE k.user_id = u.id{null_filter}",
-        ),
-        (
-            "payments",
-            f"UPDATE payments p SET tg_id = u.tg_id FROM users u "
-            f"WHERE p.user_id = u.id{' AND p.tg_id IS NULL' if nulls_only else ''}",
-        ),
-        (
+    """Обновляет копии Telegram ID по владельцам записей."""
+    users = sql_table("users", sql_column("id"), sql_column("tg_id"))
+
+    async def fill(name: str, user_col: str = "user_id", tg_col: str = "tg_id") -> None:
+        target = sql_table(name, sql_column(user_col), sql_column(tg_col))
+        statement = update(target).where(target.c[user_col] == users.c.id).values({tg_col: users.c.tg_id})
+        if nulls_only:
+            statement = statement.where(target.c[tg_col].is_(None))
+        await conn.execute(statement)
+
+    for name in ("keys", "payments"):
+        if await _table_exists(conn, name):
+            await fill(name)
+
+    if await _table_exists(conn, "referrals"):
+        referrals = sql_table(
             "referrals",
-            "UPDATE referrals r SET referred_tg_id = ur.tg_id, referrer_tg_id = ux.tg_id "
-            "FROM users ur, users ux "
-            "WHERE r.referred_user_id = ur.id AND r.referrer_user_id = ux.id"
-            + (" AND (r.referred_tg_id IS NULL OR r.referrer_tg_id IS NULL)" if nulls_only else ""),
-        ),
-        (
-            "notifications",
-            f"UPDATE notifications n SET tg_id = u.tg_id FROM users u "
-            f"WHERE n.user_id = u.id{' AND n.tg_id IS NULL' if nulls_only else ''}",
-        ),
-        (
-            "gift_usages",
-            f"UPDATE gift_usages gu SET tg_id = u.tg_id FROM users u "
-            f"WHERE gu.user_id = u.id{' AND gu.tg_id IS NULL' if nulls_only else ''}",
-        ),
-        (
-            "manual_bans",
-            f"UPDATE manual_bans m SET tg_id = u.tg_id FROM users u "
-            f"WHERE m.user_id = u.id{' AND m.tg_id IS NULL' if nulls_only else ''}",
-        ),
-        (
-            "temporary_data",
-            f"UPDATE temporary_data t SET tg_id = u.tg_id FROM users u "
-            f"WHERE t.user_id = u.id{' AND t.tg_id IS NULL' if nulls_only else ''}",
-        ),
-        (
-            "blocked_users",
-            f"UPDATE blocked_users b SET tg_id = u.tg_id FROM users u "
-            f"WHERE b.user_id = u.id{' AND b.tg_id IS NULL' if nulls_only else ''}",
-        ),
-        (
-            "scheduled_broadcasts",
-            "UPDATE scheduled_broadcasts s SET created_by_tg_id = u.tg_id FROM users u "
-            "WHERE s.created_by_user_id = u.id" + (" AND s.created_by_tg_id IS NULL" if nulls_only else ""),
-        ),
-        (
-            "coupon_usages",
-            f"UPDATE coupon_usages c SET tg_id = u.tg_id FROM users u "
-            f"WHERE c.user_id = u.id{' AND c.tg_id IS NULL' if nulls_only else ''}",
-        ),
-    ]
+            sql_column("referred_user_id"),
+            sql_column("referrer_user_id"),
+            sql_column("referred_tg_id"),
+            sql_column("referrer_tg_id"),
+        )
+        referred, referrer = users.alias("referred"), users.alias("referrer")
+        statement = (
+            update(referrals)
+            .where(referrals.c.referred_user_id == referred.c.id, referrals.c.referrer_user_id == referrer.c.id)
+            .values(referred_tg_id=referred.c.tg_id, referrer_tg_id=referrer.c.tg_id)
+        )
+        if nulls_only:
+            statement = statement.where(or_(referrals.c.referred_tg_id.is_(None), referrals.c.referrer_tg_id.is_(None)))
+        await conn.execute(statement)
 
-    for table, sql in backfills:
-        if await _table_exists(conn, table):
-            await conn.execute(text(sql))
-
+    for name in ("notifications", "gift_usages", "manual_bans", "temporary_data", "blocked_users"):
+        if await _table_exists(conn, name):
+            await fill(name)
+    if await _table_exists(conn, "scheduled_broadcasts"):
+        await fill("scheduled_broadcasts", "created_by_user_id", "created_by_tg_id")
+    if await _table_exists(conn, "coupon_usages"):
+        await fill("coupon_usages")
     if await _table_exists(conn, "gifts"):
-        sender_null = " AND g.sender_tg_id IS NULL" if nulls_only else ""
-        recipient_null = " AND g.recipient_tg_id IS NULL" if nulls_only else ""
-        await conn.execute(
-            text(
-                f"""
-                UPDATE gifts g
-                SET sender_tg_id = u.tg_id
-                FROM users u
-                WHERE g.sender_user_id = u.id{sender_null}
-                """
-            )
-        )
-        await conn.execute(
-            text(
-                f"""
-                UPDATE gifts g
-                SET recipient_tg_id = u.tg_id
-                FROM users u
-                WHERE g.recipient_user_id = u.id{recipient_null}
-                """
-            )
-        )
+        await fill("gifts", "sender_user_id", "sender_tg_id")
+        await fill("gifts", "recipient_user_id", "recipient_tg_id")
 
 
 async def _migration_v7_backfill_tg_mirrors(conn: AsyncConnection) -> None:
@@ -786,18 +749,7 @@ async def _migration_v9_cleanup_orphaned_records(conn: AsyncConnection) -> None:
         if not await _column_exists(conn, table, user_col):
             continue
 
-        result = await conn.execute(
-            text(
-                f"""
-                UPDATE "{table}" AS t
-                SET "{user_col}" = u.id
-                FROM users AS u
-                WHERE t."{user_col}" IS NULL
-                  AND t.tg_id IS NOT NULL
-                  AND t.tg_id = u.tg_id
-                """
-            )
-        )
+        result = await conn.execute(_fill_missing_owner(table, user_col, "tg_id"))
         updated = result.rowcount
         if updated > 0:
             logger.debug(f"[schema_upgrade] v5: заполнено {updated} записей в {table}")
@@ -806,45 +758,33 @@ async def _migration_v9_cleanup_orphaned_records(conn: AsyncConnection) -> None:
 async def _migration_v11_finalize_legacy_tables(conn: AsyncConnection) -> None:
     logger.debug("[schema_upgrade] v11: финализация legacy таблиц на user_id")
 
-    for table in ("blocked_users", "manual_bans", "temporary_data"):
-        if not await _table_exists(conn, table):
-            continue
-        if not await _column_exists(conn, table, "user_id"):
-            continue
+    async with conn.begin_nested():
+        for table in ("blocked_users", "manual_bans", "temporary_data"):
+            if not await _table_exists(conn, table):
+                continue
+            if not await _column_exists(conn, table, "user_id"):
+                continue
 
-        await _backfill_users_from_table(conn, table, "tg_id")
+            await _backfill_users_from_table(conn, table, "tg_id")
+            await conn.execute(_fill_missing_owner(table, "user_id", "tg_id"))
+            target = sql_table(table, sql_column("user_id"))
+            deleted = await conn.execute(delete(target).where(target.c.user_id.is_(None)))
+            if deleted.rowcount > 0:
+                logger.warning(
+                    f"[schema_upgrade] v11: удалено {deleted.rowcount} записей из {table} "
+                    "без tg_id и user_id (невосстановимы)"
+                )
 
-        await conn.execute(
-            text(
-                f"""
-                UPDATE "{table}" AS t
-                SET "user_id" = u.id
-                FROM users AS u
-                WHERE t."user_id" IS NULL
-                  AND t."tg_id" IS NOT NULL
-                  AND t."tg_id" = u.tg_id
-                """
-            )
-        )
+            await _drop_pk(conn, table)
+            has_tg_id = await _column_exists(conn, table, "tg_id")
+            if has_tg_id:
+                await conn.execute(text(f'ALTER TABLE "{table}" ALTER COLUMN "tg_id" DROP NOT NULL'))
+            await conn.execute(text(f'ALTER TABLE "{table}" ADD PRIMARY KEY ("user_id")'))
+            await _drop_index_if_free(conn, table, f"ix_{table}_user_id")
 
-        deleted = await conn.execute(text(f'DELETE FROM "{table}" WHERE "user_id" IS NULL'))
-        if deleted.rowcount > 0:
-            logger.warning(
-                f"[schema_upgrade] v11: удалено {deleted.rowcount} записей из {table} "
-                "без tg_id и user_id (невосстановимы)"
-            )
-
-        await _drop_pk(conn, table)
-        if await _column_exists(conn, table, "tg_id"):
-            await _exec_ignore(conn, f'ALTER TABLE "{table}" ALTER COLUMN "tg_id" DROP NOT NULL')
-        if not await _safe_set_not_null(conn, table, "user_id"):
-            continue
-        await _exec_ignore(conn, f'ALTER TABLE "{table}" ADD PRIMARY KEY ("user_id")')
-        await _drop_index_if_free(conn, table, f"ix_{table}_user_id")
-
-        tg_index_name = f"ix_{table}_tg_id"
-        if await _column_exists(conn, table, "tg_id") and not await _index_exists(conn, table, tg_index_name):
-            await conn.execute(text(f'CREATE INDEX "{tg_index_name}" ON "{table}" ("tg_id")'))
+            tg_index_name = f"ix_{table}_tg_id"
+            if has_tg_id and not await _index_exists(conn, table, tg_index_name):
+                await conn.execute(text(f'CREATE INDEX "{tg_index_name}" ON "{table}" ("tg_id")'))
 
 
 async def _migration_v14_web_flow_graph_model(conn: AsyncConnection) -> None:
@@ -951,18 +891,7 @@ async def _migration_v15_recover_orphan_users(conn: AsyncConnection) -> None:
             continue
         if not await _column_exists(conn, table, tg_col):
             continue
-        result = await conn.execute(
-            text(
-                f"""
-                UPDATE "{table}" t
-                SET "{user_col}" = u.id
-                FROM users u
-                WHERE t."{user_col}" IS NULL
-                  AND t."{tg_col}" IS NOT NULL
-                  AND t."{tg_col}" = u.tg_id
-                """
-            )
-        )
+        result = await conn.execute(_fill_missing_owner(table, user_col, tg_col))
         if result.rowcount and result.rowcount > 0:
             logger.debug(f"[schema_upgrade] v15: повторно заполнено {result.rowcount} записей {table}.{user_col}")
 
@@ -991,10 +920,13 @@ async def _migration_v19_keys_tg_id_nullable(conn: AsyncConnection) -> None:
         logger.warning("[schema_upgrade] v19: в keys остались строки с user_id=NULL, пропуск смены PK")
         return
 
-    await _drop_pk(conn, "keys")
-    await _exec_ignore(conn, 'ALTER TABLE "keys" ALTER COLUMN "user_id" SET NOT NULL')
+    replace_key = await _pk_columns(conn, "keys") != ["user_id", "client_id"]
+    if replace_key:
+        await _drop_pk(conn, "keys")
+        await _exec_ignore(conn, 'ALTER TABLE "keys" ALTER COLUMN "user_id" SET NOT NULL')
     await _exec_ignore(conn, 'ALTER TABLE "keys" ALTER COLUMN "tg_id" DROP NOT NULL')
-    await _exec_ignore(conn, 'ALTER TABLE "keys" ADD PRIMARY KEY (user_id, client_id)')
+    if replace_key:
+        await _exec_ignore(conn, 'ALTER TABLE "keys" ADD PRIMARY KEY (user_id, client_id)')
     await _exec_ignore(conn, 'CREATE INDEX IF NOT EXISTS ix_keys_tg_id ON "keys" (tg_id)')
 
 
@@ -1220,15 +1152,20 @@ async def finalize_yoomoney_operation_cutoffs(conn: AsyncConnection) -> None:
     if await _table_exists(conn, "payment_operation_receipts"):
         query = query.where(~exists().where(PaymentOperationReceipt.invoice_payment_id == Payment.id))
     cutoff = datetime.now(UTC).isoformat()
-    result = await conn.stream(query.with_for_update())
-    try:
-        async for rows in result.mappings().partitions(500):
-            for row in rows:
-                metadata = dict(row["metadata"] or {})
-                metadata.setdefault(YOOMONEY_OPERATIONS_SINCE, cutoff)
-                await conn.execute(update(Payment).where(Payment.id == row["id"]).values(metadata_=metadata))
-    finally:
-        await result.close()
+    last_id = await conn.scalar(select(func.max(Payment.id)))
+    if last_id is None:
+        return
+    query = query.where(Payment.id <= last_id).order_by(Payment.id).limit(500).with_for_update()
+    page = query
+    while True:
+        rows = (await conn.execute(page)).mappings().all()
+        if not rows:
+            return
+        for row in rows:
+            metadata = dict(row["metadata"] or {})
+            metadata.setdefault(YOOMONEY_OPERATIONS_SINCE, cutoff)
+            await conn.execute(update(Payment).where(Payment.id == row["id"]).values(metadata_=metadata))
+        page = query.where(Payment.id > rows[-1]["id"])
 
 
 async def _migration_v58_mark_yoomoney_operation_cutoff(conn: AsyncConnection) -> None:

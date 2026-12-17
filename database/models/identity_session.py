@@ -1,7 +1,5 @@
 import uuid
 
-from datetime import datetime
-
 from sqlalchemy import (
     Column,
     DateTime,
@@ -10,6 +8,8 @@ from sqlalchemy import (
     String,
     Text,
 )
+
+from database.timestamps import utc_now_naive
 
 from ._base import Base, DictLikeMixin
 
@@ -31,8 +31,8 @@ class IdentitySession(DictLikeMixin, Base):
     origin = Column(String(16), nullable=True)
     user_agent = Column(Text, nullable=True)
     ip = Column(String(64), nullable=True)
-    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
-    last_seen_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    created_at = Column(DateTime, default=utc_now_naive, nullable=False)
+    last_seen_at = Column(DateTime, default=utc_now_naive, nullable=False)
     expires_at = Column(DateTime, nullable=True)
 
     __table_args__ = (Index("ix_identity_sessions_identity_last_seen", "identity_id", "last_seen_at"),)

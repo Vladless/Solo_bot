@@ -20,6 +20,7 @@ PROVIDERS_BASE: dict[str, dict[str, Any]] = {
         "order": 1,
     },
     "YOOMONEY": {
+        "whole_rubles_only": True,
         "currency": "RUB",
         "value": "pay_yoomoney",
         "fast": "process_custom_amount_input_yoomoney",
@@ -32,6 +33,7 @@ PROVIDERS_BASE: dict[str, dict[str, Any]] = {
         "order": 3,
     },
     "KASSAI_CARDS": {
+        "whole_rubles_only": True,
         "currency": "RUB",
         "value": "pay_kassai_cards",
         "fast": "handle_custom_amount_input_kassai_cards",
@@ -39,6 +41,7 @@ PROVIDERS_BASE: dict[str, dict[str, Any]] = {
         "order": 4,
     },
     "KASSAI_SBP": {
+        "whole_rubles_only": True,
         "currency": "RUB",
         "value": "pay_kassai_sbp",
         "fast": "handle_custom_amount_input_kassai_sbp",
@@ -53,6 +56,7 @@ PROVIDERS_BASE: dict[str, dict[str, Any]] = {
         "order": 20,
     },
     "WATA_RU": {
+        "whole_rubles_only": True,
         "currency": "RUB",
         "value": "pay_wata_ru",
         "fast": "handle_custom_amount_input_wata_ru",
@@ -60,6 +64,7 @@ PROVIDERS_BASE: dict[str, dict[str, Any]] = {
         "order": 6,
     },
     "PARITYPAY_SBP": {
+        "whole_rubles_only": True,
         "currency": "RUB",
         "value": "pay_paritypay_sbp",
         "fast": "handle_custom_amount_input_paritypay_sbp",
@@ -67,6 +72,7 @@ PROVIDERS_BASE: dict[str, dict[str, Any]] = {
         "order": 7,
     },
     "PLATEGA_SBP": {
+        "whole_rubles_only": True,
         "currency": "RUB",
         "value": "pay_platega_sbp",
         "fast": "handle_custom_amount_input_platega_sbp",
@@ -74,6 +80,7 @@ PROVIDERS_BASE: dict[str, dict[str, Any]] = {
         "order": 8,
     },
     "PLATEGA_CARDS": {
+        "whole_rubles_only": True,
         "currency": "RUB",
         "value": "pay_platega_cards",
         "fast": "handle_custom_amount_input_platega_cards",
@@ -81,6 +88,7 @@ PROVIDERS_BASE: dict[str, dict[str, Any]] = {
         "order": 9,
     },
     "OVERPAY_CARDS": {
+        "whole_rubles_only": True,
         "currency": "RUB",
         "value": "pay_overpay_cards",
         "fast": "handle_custom_amount_input_overpay_cards",
@@ -88,6 +96,7 @@ PROVIDERS_BASE: dict[str, dict[str, Any]] = {
         "order": 10,
     },
     "OVERPAY_SBP": {
+        "whole_rubles_only": True,
         "currency": "RUB",
         "value": "pay_overpay_sbp",
         "fast": "handle_custom_amount_input_overpay_sbp",
@@ -108,12 +117,14 @@ PROVIDERS_BASE: dict[str, dict[str, Any]] = {
         "order": 12,
     },
     "HELEKET": {
+        "whole_rubles_only": True,
         "currency": "USD",
         "value": "pay_heleket_crypto",
         "fast": "handle_custom_amount_input_heleket",
         "order": 13,
     },
     "WATA_INT": {
+        "whole_rubles_only": True,
         "currency": "USD",
         "value": "pay_wata_int",
         "fast": "handle_custom_amount_input_wata_int",
@@ -121,6 +132,7 @@ PROVIDERS_BASE: dict[str, dict[str, Any]] = {
         "order": 14,
     },
     "PLATEGA_INT": {
+        "whole_rubles_only": True,
         "currency": "USD",
         "value": "pay_platega_int",
         "fast": "handle_custom_amount_input_platega_int",
@@ -128,6 +140,7 @@ PROVIDERS_BASE: dict[str, dict[str, Any]] = {
         "order": 15,
     },
     "PLATEGA_CRYPTO": {
+        "whole_rubles_only": True,
         "currency": "USD",
         "value": "pay_platega_crypto",
         "fast": "handle_custom_amount_input_platega_crypto",
@@ -135,6 +148,7 @@ PROVIDERS_BASE: dict[str, dict[str, Any]] = {
         "order": 16,
     },
     "CRYPTOBOT": {
+        "whole_rubles_only": True,
         "currency": "USD",
         "value": "pay_cryptobot",
         "fast": "process_custom_amount_input",

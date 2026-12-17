@@ -8,6 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from database.autopay import ensure_no_other_autopay
 from database.models import Key, Payment, User
 from database.models.payhot_autopay import PayHotAutopayAttempt, PayHotSavedMethod, PayHotSubscription
+from database.timestamps import utc_now_naive
 from settings import texts
 
 
@@ -181,7 +182,7 @@ async def upsert_subscription(
             PayHotSubscription.client_id == client_id,
             PayHotSubscription.is_active.is_(True),
         )
-        .values(is_active=False, canceled_at=datetime.utcnow())
+        .values(is_active=False, canceled_at=utc_now_naive())
     )
     row = PayHotSubscription(
         user_id=user_id,
@@ -191,7 +192,7 @@ async def upsert_subscription(
         period_days=period_days,
         tariff_id=tariff_id,
         next_payment_date=next_payment_date,
-        consent={**consent, "accepted_at": datetime.utcnow().isoformat()},
+        consent={**consent, "accepted_at": utc_now_naive().isoformat()},
         is_active=True,
         retry_count=0,
     )
@@ -206,7 +207,7 @@ async def cancel_subscription(session: AsyncSession, user_id: int, subscription_
     row = await get_subscription(session, subscription_id)
     if row is None or row.user_id != user_id:
         return False
-    row.is_active, row.canceled_at = False, datetime.utcnow()
+    row.is_active, row.canceled_at = False, utc_now_naive()
     payments = await session.scalars(
         select(Payment).where(
             Payment.user_id == user_id,
@@ -239,11 +240,11 @@ async def deactivate_method(session: AsyncSession, user_id: int, method_id: str)
     method = await get_owned_method(session, user_id, method_id)
     if method is None:
         return False
-    method.is_active, method.deleted_at = False, datetime.utcnow()
+    method.is_active, method.deleted_at = False, utc_now_naive()
     await session.execute(
         update(PayHotSubscription)
         .where(PayHotSubscription.user_id == user_id, PayHotSubscription.method_id == method_id)
-        .values(is_active=False, canceled_at=datetime.utcnow())
+        .values(is_active=False, canceled_at=utc_now_naive())
     )
     await session.execute(
         update(PayHotAutopayAttempt)
@@ -263,7 +264,7 @@ async def list_due_subscriptions(session: AsyncSession):
                 .where(
                     PayHotSubscription.user_id.is_not(None),
                     PayHotSubscription.is_active.is_(True),
-                    PayHotSubscription.next_payment_date <= datetime.utcnow(),
+                    PayHotSubscription.next_payment_date <= utc_now_naive(),
                 )
                 .order_by(PayHotSubscription.next_payment_date)
             )
@@ -318,7 +319,7 @@ async def transfer_recurring_user_data(session: AsyncSession, src_uid: int, dst_
     await session.execute(
         update(PayHotSubscription)
         .where(PayHotSubscription.user_id.in_((src_uid, dst_uid)))
-        .values(is_active=False, canceled_at=datetime.utcnow())
+        .values(is_active=False, canceled_at=utc_now_naive())
     )
     await session.execute(
         update(PayHotAutopayAttempt)
@@ -346,12 +347,12 @@ async def delete_recurring_user_data(session: AsyncSession, user_id: int) -> Non
     await session.execute(
         update(PayHotSavedMethod)
         .where(PayHotSavedMethod.user_id == user_id)
-        .values(is_active=False, deleted_at=datetime.utcnow())
+        .values(is_active=False, deleted_at=utc_now_naive())
     )
     await session.execute(
         update(PayHotSubscription)
         .where(PayHotSubscription.user_id == user_id)
-        .values(is_active=False, canceled_at=datetime.utcnow())
+        .values(is_active=False, canceled_at=utc_now_naive())
     )
     await session.execute(
         update(PayHotAutopayAttempt)

@@ -16,8 +16,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from database import create_tariff
 from database.models import Gift, Server, Tariff
 from database.tariffs import (
-    delete_tariff as delete_tariff_record,
     invalidate_tariff_cache,
+    remove_admin_tariff,
 )
 from filters.admin import IsAdminFilter
 from settings.buttons import BACK
@@ -448,22 +448,9 @@ async def delete_tariff_with_gift_replacement(callback: CallbackQuery, session: 
     tariff_id = int(tariff_id_str)
     replacement_id = int(replacement_id_str)
 
-    await session.execute(update(Gift).where(Gift.tariff_id == tariff_id).values(tariff_id=replacement_id))
-    result = await session.execute(select(Tariff).where(Tariff.id == tariff_id))
-    tariff = result.scalar_one_or_none()
-
-    if not tariff:
+    if not await remove_admin_tariff(session, tariff_id, replacement_id):
         await callback.message.edit_text(menu_text("Тарифы", "❌ Тариф не найден."))
         return
-
-    group_code = tariff.group_code
-
-    await delete_tariff_record(session, tariff_id)
-
-    result = await session.execute(select(Tariff).where(Tariff.group_code == group_code))
-    remaining_tariffs = result.scalars().all()
-    if not remaining_tariffs:
-        await session.execute(update(Server).where(Server.tariff_group == group_code).values(tariff_group=None))
 
     await callback.message.edit_text(
         menu_text("Тарифы", "🗑 Тариф удалён. Все подарки обновлены."),
@@ -475,22 +462,9 @@ async def delete_tariff_with_gift_replacement(callback: CallbackQuery, session: 
 async def delete_tariff(callback: CallbackQuery, session: AsyncSession):
     tariff_id = int(callback.data.split("|", 1)[1])
 
-    result = await session.execute(select(Tariff).where(Tariff.id == tariff_id))
-    tariff = result.scalar_one_or_none()
-
-    if not tariff:
+    if not await remove_admin_tariff(session, tariff_id):
         await callback.message.edit_text(menu_text("Тарифы", "❌ Тариф не найден."))
         return
-
-    group_code = tariff.group_code
-
-    await delete_tariff_record(session, tariff_id)
-
-    result = await session.execute(select(Tariff).where(Tariff.group_code == group_code))
-    remaining_tariffs = result.scalars().all()
-
-    if not remaining_tariffs:
-        await session.execute(update(Server).where(Server.tariff_group == group_code).values(tariff_group=None))
 
     await callback.message.edit_text(
         menu_text("Тарифы", "🗑 Тариф удалён."),

@@ -564,13 +564,9 @@ async def get_setting_by_key(
     key: str, identity=Depends(verify_identity_admin), session: AsyncSession = Depends(get_session)
 ):
     """Возвращает настройку и свежую конфигурацию сайта."""
-    if key == "WEB_CONFIG":
-        web_config = await refresh_web_config(session)
-        return {**(settings_cache.get(key) or {"key": key}), "value": web_config}
-    obj = settings_cache.get(key)
-    if not obj:
-        raise HTTPException(status_code=404, detail="Setting not found")
-    return obj
+    from api.shared.settings import read_setting
+
+    return await read_setting(key, session, settings_cache, refresh_web_config)
 
 
 @router.post("/{key}", response_model=SettingResponse)
