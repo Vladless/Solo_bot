@@ -218,6 +218,7 @@ try:
     from core.rpc import (
         adopt_beta_files,
         cli_gate,
+        compose_command,
         get_settings_builder_url,
         local_version,
         migrate_settings_layout,
@@ -5395,14 +5396,14 @@ def show_website_version_banner():
 
 def _dc(*args: str, capture: bool = False, check: bool = False):
     """Выполняет команду Compose в папке проекта."""
-    cmd = ["docker", "compose", *args]
-    return _run_command(
-        cmd,
-        cwd=PROJECT_DIR,
-        capture_output=capture,
-        text=True,
-        check=check,
-    )
+    with compose_command(PROJECT_DIR, args) as cmd:
+        return _run_command(
+            cmd,
+            cwd=PROJECT_DIR,
+            capture_output=capture,
+            text=True,
+            check=check,
+        )
 
 
 def _validate_bot_docker_config() -> bool:

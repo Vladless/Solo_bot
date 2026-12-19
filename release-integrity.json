@@ -1,7 +1,7 @@
 {
   "payload": {
     "format": 1,
-    "version": "6.0.3-1712262351",
+    "version": "6.0.3-1912261259",
     "files": {
       "core/app.cpython-312-x86_64-linux-gnu.so": "324d1140ad88b08a4b0eb1f62866207d39da6b38471a258c77f735ef51fea247",
       "core/client_origin.cpython-312-x86_64-linux-gnu.so": "3742ca9f8b6dc163985028f23fe80d4fc8802867eb464003a55dcf7ed8dee31c",
@@ -9,7 +9,7 @@
       "core/infra.cpython-312-x86_64-linux-gnu.so": "dc0a7ef09813843c6234e98f7dd2840c7c09045f3ad4a4b0d2c2871d7a1c1eb7",
       "core/rate_limit.cpython-312-x86_64-linux-gnu.so": "3412fdf97e890b85368758b2a9c9236146c573bed09e7af0e51519904c655ef8",
       "core/referral_rates.cpython-312-x86_64-linux-gnu.so": "a6a04e1f901c9e7ec273530b6249f2bb22ed628c0d1b1fd73ec38b333df1c07c",
-      "core/rpc.cpython-312-x86_64-linux-gnu.so": "8fb62282c18367dd2b71c8c0df20d3c9d635ce23ba275176e4645b9e60fa4af8",
+      "core/rpc.cpython-312-x86_64-linux-gnu.so": "9bf13818e4ffde41067a35afd51c479f360aa5be3ed2229aad48a1b0e06e912e",
       "core/webhook_access_log.cpython-312-x86_64-linux-gnu.so": "65de577fc069010b6a12672c2915ef67bda7ae650aaf44ffd9039545f0dab88a",
       "core/webhook_check.cpython-312-x86_64-linux-gnu.so": "9f5774925e8ef8aadaff69eb9c6c9854b9adbe230922c1871cebc067d61f0f27",
       "handlers/payments/cryptobot/handlers.cpython-312-x86_64-linux-gnu.so": "c1c85e2a6422bc306ac7d515db795d56685f4b8fb313bc9843519d56924bb910",
@@ -47,5 +47,5 @@
       "services/payments/yoomoney/webhook.cpython-312-x86_64-linux-gnu.so": "7b297d457ae638ec70e45dce7e281aa8922a39b2fe64cab051948954f5aec442"
     }
   },
-  "signature": "f4c666b0bed0a5d56cce224eb564d5f761b4daa3665c6e932cb256f152e13e4e4710b2e9a16e94e4f4772c760817bc0a53c1fdccb67993d1c64caeb1399a350c"
+  "signature": "d9c092caf57907eaa0edcd310dca00cc96c262cfc052804dd84a8b1c36625ad0e9ce433fc6b10d8c97f01eb4a8b77d55c08fc38c522c05825c0caee8917c7202"
 }
