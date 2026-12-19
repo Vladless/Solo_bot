@@ -12,13 +12,20 @@ from pydantic import BaseModel, Field
 from sqlalchemy import and_, delete, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from api.depends import _identity_from_cookie, get_session, verify_identity_designer, verify_identity_token
+from api.depends import (
+    _identity_from_cookie,
+    get_session,
+    verify_identity_admin,
+    verify_identity_designer,
+    verify_identity_token,
+)
 from api.module_routers import available_extension_refs
 from api.shared.pack_assets import router as pack_assets_router
 from api.v2.routes._data_uri_migration import migrate_json_data_uris, track_restore_uploads
 from api.v2.routes.flows import restore_flows
 from api.v2.schemas import WebBlockResponse, WebPageResponse, WebPageUpdate, WebTheme
 from api.v2.schemas.flows import FlowCreate
+from api.v2.schemas.marketing import SETTING_KEY, MarketingSettings
 from api.v2.schemas.web import (
     WebPageSaveResponse,
     WebPageThemeResponse,
@@ -4028,3 +4035,28 @@ async def web_node_status_admin(
     from services.remnawave_monitor import get_client_node_statuses
 
     return {"nodes": await get_client_node_statuses(session)}
+
+
+@router.get("/api/web/analytics/marketing")
+async def marketing_settings(
+    session: AsyncSession = Depends(get_session),
+    _identity=Depends(verify_identity_admin),
+):
+    from database.settings import get_setting
+
+    return MarketingSettings.model_validate(await get_setting(session, SETTING_KEY, {}))
+
+
+@router.post("/api/web/analytics/marketing")
+async def update_marketing_settings(
+    payload: MarketingSettings,
+    session: AsyncSession = Depends(get_session),
+    identity=Depends(verify_identity_admin),
+):
+    from database.settings import set_setting
+
+    await set_setting(
+        session, SETTING_KEY, payload.model_dump(by_alias=True), description="Аналитика и маркетинг сайта"
+    )
+    await _audit_web_admin(session, identity, "analytics.marketing", entity_type="site", entity_id="marketing")
+    return payload

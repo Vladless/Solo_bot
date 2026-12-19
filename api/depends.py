@@ -135,6 +135,8 @@ def clear_auth_cookie(response: Response, request: Request | None = None) -> Non
 
 def set_is_admin_cookie(response: Response, identity: Identity, request: Request | None = None) -> None:
     """Обновляет cookie административного доступа."""
+    if getattr(identity, "web_signup", False) is True:
+        response.headers["X-Solo-Signup"] = "1"
     if getattr(identity, "is_admin", False):
         response.set_cookie(
             key=IS_ADMIN_COOKIE_NAME,

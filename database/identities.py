@@ -464,6 +464,8 @@ async def ensure_billing_user_for_identity(session: AsyncSession, identity: Iden
         await _consolidate_billing_users(session, identity, u.id)
         if not u.source_code:
             await _attribute_client_campaign(session, u.id, registration=u.signup_invites if created else None)
+        if created:
+            identity.web_signup = True
         return UserId(u.id)
     res = await session.execute(
         select(User).where(User.identity_id == identity.id).order_by(User.id).execution_options(populate_existing=True)
@@ -494,6 +496,7 @@ async def ensure_billing_user_for_identity(session: AsyncSession, identity: Iden
     session.add(new_u)
     await session.flush()
     await _attribute_client_campaign(session, new_u.id, registration=identity.signup_invites)
+    identity.web_signup = True
     try:
         from services.admin_notify import notify_new_client
 

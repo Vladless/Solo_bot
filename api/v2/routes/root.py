@@ -193,14 +193,17 @@ async def site_config(session: AsyncSession = Depends(get_session)):
                     break
         await cache_set(trial_key, trial_flow_ids, 300)
 
+    from api.v2.schemas.marketing import SETTING_KEY, public_marketing
     from database.settings import get_setting
 
+    marketing = public_marketing(await get_setting(session, SETTING_KEY))
     showcase_mode = bool(await get_setting(session, "web_showcase_mode", False))
 
     from api.v2.routes.auth.google import google_configured
     from api.v2.routes.auth.yandex import yandex_configured
 
     return {
+        **({"marketing": marketing} if marketing else {}),
         "bot_username": bot_username or None,
         "showcase_mode": showcase_mode,
         "operation_versions": operation_versions(),
