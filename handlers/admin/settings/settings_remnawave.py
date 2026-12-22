@@ -23,7 +23,7 @@ from panels import remnawave as remnawave_panel
 from settings.buttons import BACK
 from settings.config import REMNAWAVE_LOGIN, REMNAWAVE_PASSWORD, REMNAWAVE_TOKEN_LOGIN_ENABLED
 
-from ..panel.headers import card, menu_text, quote, section
+from ..panel.headers import card, copy_fields, menu_text, quote, section
 from ..panel.keyboard import AdminPanelCallback
 from .keyboard import (
     LOAD_MONITOR_SNAPSHOT_NODES_PER_PAGE,
@@ -724,7 +724,7 @@ def _load_monitor_text() -> str:
             f"Статус: {'✅ включён' if enabled else '❌ выключен'}",
             f"Интервал: {_load_monitor_interval()} мин",
             f"Подтверждений перегрузки: {_load_monitor_overload_confirmations()} проверок подряд",
-            f"Групп: {len(groups)} · выбранных нод: {selected_nodes}",
+            f"Групп: <code>{len(groups)}</code> · выбранных нод: <code>{selected_nodes}</code>",
         ),
         quote(
             "Бот читает системные метрики Remnawave: load average, число ядер, память и RX/TX. Для порога берётся load average за 1 минуту, делённый на число ядер и умноженный на 100%.",
@@ -1236,7 +1236,7 @@ def _load_snapshot_node_text(node: dict[str, Any], limit: int) -> str:
         return section(f"🟡 {name}", "Системные метрики нагрузки недоступны.")
 
     load_avg = node.get("load_avg") or []
-    load_values = " / ".join(
+    load_values = (
         f"{float(load_avg[index]):.2f}" if index < len(load_avg) and load_avg[index] is not None else "—"
         for index in range(3)
     )
@@ -1250,9 +1250,9 @@ def _load_snapshot_node_text(node: dict[str, Any], limit: int) -> str:
     online = str(node["online"]) if node.get("online") is not None else "—"
     return section(
         f"{status} {name}",
-        f"Load 1/5/15 мин: {load_values}",
-        f"Нагрузка: {load_label} · {threshold} · ядер: {cores}",
-        f"RAM: {memory} · RX/TX: {rx}/{tx} Мбит/с · онлайн: {online}",
+        f"Load 1/5/15 мин: {copy_fields(load_values, ' / ')}",
+        f"Нагрузка: <code>{load_label}</code> · <code>{threshold}</code> · ядер: <code>{cores}</code>",
+        f"RAM: <code>{memory}</code> · RX/TX: <code>{rx}</code>/<code>{tx}</code> Мбит/с · онлайн: <code>{online}</code>",
     )
 
 

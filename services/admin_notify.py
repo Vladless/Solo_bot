@@ -20,7 +20,7 @@ from core.client_origin import (
 from core.executor import spawn
 from database.access.resolution import TelegramId, public_tg_id, resolve_user_optional
 from database.models import Identity, Referral, User
-from handlers.admin.panel.headers import menu_text, note, section
+from handlers.admin.panel.headers import copy_fields, menu_text, section
 from handlers.admin.users.keyboard import AdminUserEditorCallback
 from logger import logger
 from utils.referral_codes import decode_referral_code
@@ -291,7 +291,7 @@ def build_payment_text(
             f"номер: {internal_id if internal_id is not None else '—'}",
         ),
         section("👤 Клиент", *_client_lines(card, site_enabled=site_enabled)),
-        note("🧾 Счёт кассы", str(payment_id or "").strip() or "—"),
+        section("🧾 Счёт кассы", f"ID: {copy_fields([str(payment_id or '').strip() or '—'])}"),
         f"🕐 {_now_label()}",
     )
 

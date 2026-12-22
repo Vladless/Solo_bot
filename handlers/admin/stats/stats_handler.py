@@ -150,8 +150,8 @@ def _render_stats_segment(index: int, ctx: dict) -> str:
             section(
                 "📊 Обзор",
                 f"Клиентов: {_fmt_num(ctx['total_users'])}",
-                f"Платящих: {_fmt_num(ctx['paying_users'])} ({ctx['conversion']}%)",
-                f"Подписок: {ctx['active_keys']} / {ctx['total_keys']}",
+                f"Платящих: <code>{_fmt_num(ctx['paying_users'])}</code> (<code>{ctx['conversion']}%</code>)",
+                f"Подписок: <code>{ctx['active_keys']}</code> / <code>{ctx['total_keys']}</code>",
                 f"Активны сегодня: {ctx['users_updated_today']}",
                 f"Оплаты за месяц: {_fmt_num(ctx['total_payments_month'])} ₽",
                 f"Холодные лиды: {ctx['cold_leads_count']}",
@@ -629,7 +629,9 @@ async def handle_stats_charts(callback_query: CallbackQuery, callback_data: Admi
         logger.error(f"[Stats] Ошибка построения графиков: {e}")
 
 
-async def _build_audit_report(session: AsyncSession, source: str = "db") -> tuple[str | None, str | None]:
+async def _build_audit_report(
+    session: AsyncSession, source: str = "db", page: int = 1
+) -> tuple[str | None, str | None]:
     """Собирает текст отчёта аудита из выбранного источника."""
     try:
         moscow_tz = pytz.timezone("Europe/Moscow")
@@ -637,7 +639,7 @@ async def _build_audit_report(session: AsyncSession, source: str = "db") -> tupl
         reset_note = ""
         if source == "redis":
             stats = await get_audit_stats_from_redis(max_events=5000)
-            funnel = await get_audit_funnel_from_redis(max_events=5000)
+            funnel = await get_audit_funnel_from_redis(max_events=5000) if page == 2 else []
             if stats is None or funnel is None:
                 return (None, "Буфер Redis для аудита выключен.")
             summary = stats["summary"]
@@ -651,7 +653,9 @@ async def _build_audit_report(session: AsyncSession, source: str = "db") -> tupl
                 effective_start_utc = max(start_utc, reset_at.astimezone(pytz.UTC))
                 if effective_start_utc >= end_utc:
                     effective_start_utc = end_utc
-            funnel = await get_audit_funnel(session, date_from=effective_start_utc, date_to=end_utc)
+            funnel = (
+                await get_audit_funnel(session, date_from=effective_start_utc, date_to=end_utc) if page == 2 else []
+            )
             stats = await get_audit_stats(session, date_from=effective_start_utc, date_to=end_utc)
             if effective_start_utc != start_utc:
                 reset_ts = reset_at.astimezone(moscow_tz).strftime("%d.%m.%y %H:%M")
@@ -674,43 +678,50 @@ async def _build_audit_report(session: AsyncSession, source: str = "db") -> tupl
         if reset_note:
             blocks.append(section("🧹 Сброс БД", reset_note))
 
-        top_rows = []
-        for row in by_path[:8]:
-            mark = "⚠️" if row["fail_rate_pct"] > 10 else "✅"
-            top_rows.append(f"{mark} {row['label']}: {row['total']}")
-            top_rows.append(f"ок {row['success']}, ошибок {row['fail']} ({row['fail_rate_pct']}%)")
-        blocks.append(section("🔥 Топ шагов (события)", *top_rows))
+        if page == 2:
+            totals_by_step = {row["step"]: row for row in by_path}
+            step_rows = []
+            for step in KEY_AUDIT_STEPS_ORDER:
+                row = totals_by_step.get(step)
+                label = AUDIT_STEP_LABELS.get(step, step)
+                step_rows.append(f"{escape(label)}: <code>{row['total'] if row else 0}</code>")
+            blocks.append(section("🧭 Ключевые шаги (события)", *step_rows))
 
-        totals_by_step = {row["step"]: row for row in by_path}
-        step_rows = []
-        for step in KEY_AUDIT_STEPS_ORDER:
-            row = totals_by_step.get(step)
-            label = AUDIT_STEP_LABELS.get(step, step)
-            step_rows.append(f"{label}: {row['total'] if row else 0}")
-        blocks.append(section("🧭 Ключевые шаги (события)", *step_rows))
+            funnel_rows = []
+            for step in funnel:
+                conv = (
+                    f" → <code>{step['conversion_from_prev_pct']}%</code>"
+                    if step["conversion_from_prev_pct"] is not None
+                    else ""
+                )
+                funnel_rows.append(f"{escape(step['label'])}: <code>{step['count']}</code>{conv}")
+            blocks.append(section("🪜 Воронка (клиенты)", *funnel_rows))
+        else:
+            top_rows = []
+            for row in by_path[:8]:
+                mark = "⚠️" if row["fail_rate_pct"] > 10 else "✅"
+                top_rows.append(f"{mark} {escape(row['label'])}: <code>{row['total']}</code>")
+                top_rows.append(
+                    f"ок <code>{row['success']}</code>, ошибок <code>{row['fail']}</code> (<code>{row['fail_rate_pct']}%</code>)"
+                )
+            blocks.append(section("🔥 Топ шагов (события)", *top_rows))
 
-        success_by_step = _audit_success_event_counts(by_path)
-        pay_start = success_by_step.get("pay_start", 0)
-        pay_ok = success_by_step.get("pay", 0)
-        key_created = success_by_step.get("key_create", 0)
-        connect_opened = success_by_step.get("connect", 0)
-        pct_pay = round(100.0 * pay_ok / pay_start, 1) if pay_start else 0
-        pct_connect = round(100.0 * connect_opened / key_created, 1) if key_created else 0
-        blocks.append(section("💳 Оплата", f"Начато: {pay_start}", f"Оплачено: {pay_ok}", f"Доходит: {pct_pay}%"))
-        blocks.append(
-            section(
-                "🔐 Подписка",
-                f"Оформлено: {key_created}",
-                f"Подключено: {connect_opened}",
-                f"Доходит: {pct_connect}%",
+            success_by_step = _audit_success_event_counts(by_path)
+            pay_start = success_by_step.get("pay_start", 0)
+            pay_ok = success_by_step.get("pay", 0)
+            key_created = success_by_step.get("key_create", 0)
+            connect_opened = success_by_step.get("connect", 0)
+            pct_pay = round(100.0 * pay_ok / pay_start, 1) if pay_start else 0
+            pct_connect = round(100.0 * connect_opened / key_created, 1) if key_created else 0
+            blocks.append(section("💳 Оплата", f"Начато: {pay_start}", f"Оплачено: {pay_ok}", f"Доходит: {pct_pay}%"))
+            blocks.append(
+                section(
+                    "🔐 Подписка",
+                    f"Оформлено: {key_created}",
+                    f"Подключено: {connect_opened}",
+                    f"Доходит: {pct_connect}%",
+                )
             )
-        )
-
-        funnel_rows = []
-        for step in funnel:
-            conv = f" → {step['conversion_from_prev_pct']}%" if step["conversion_from_prev_pct"] is not None else ""
-            funnel_rows.append(f"{step['label']}: {step['count']}{conv}")
-        blocks.append(section("🪜 Воронка (клиенты)", *funnel_rows))
 
         return (f"{menu_title('Аудит')}\n\n{card(*blocks)}", None)
     except Exception as e:
@@ -733,64 +744,24 @@ async def handle_audit_command(message: Message, session: AsyncSession):
     await message.answer(help_text, reply_markup=build_audit_source_kb())
 
 
-@router.callback_query(AdminPanelCallback.filter(F.action == "audit_refresh"), IsAdminFilter())
-async def handle_audit_refresh(callback_query: CallbackQuery, session: AsyncSession):
-    """Совместимость со старыми сообщениями аудита: открыть DB-отчёт за прошлые сутки."""
+@router.callback_query(
+    AdminPanelCallback.filter(F.action.in_(["audit_refresh", "audit_refresh_redis", "audit_refresh_db"])),
+    IsAdminFilter(),
+)
+async def handle_audit_refresh(callback_query: CallbackQuery, callback_data: AdminPanelCallback, session: AsyncSession):
+    """Показывает сводку или шаги аудита, сохраняя источник при перелистывании."""
     await callback_query.answer()
-    source = "db"
-    text, err = await _build_audit_report(session, source=source)
-    if err:
-        await callback_query.message.edit_text(menu_text("Аудит", f"❌ Ошибка: {escape(err)}"))
-        return
+    source = "redis" if callback_data.action == "audit_refresh_redis" else "db"
+    page = 2 if callback_data.page == 2 else 1
+    text, err = await _build_audit_report(session, source=source, page=page)
     try:
         await callback_query.message.edit_text(
-            text,
-            reply_markup=build_audit_refresh_kb(source),
+            menu_text("Аудит", f"❌ Ошибка: {escape(err)}") if err else text,
+            reply_markup=build_audit_refresh_kb(source, page),
         )
-    except TelegramBadRequest:
-        pass
-
-
-@router.callback_query(AdminPanelCallback.filter(F.action == "audit_refresh_redis"), IsAdminFilter())
-async def handle_audit_refresh_redis(callback_query: CallbackQuery, session: AsyncSession):
-    """Показать сырые данные аудита из Redis."""
-    await callback_query.answer()
-    source = "redis"
-    text, err = await _build_audit_report(session, source=source)
-    if err:
-        await callback_query.message.edit_text(
-            menu_text("Аудит", f"❌ Ошибка: {escape(err)}"),
-            reply_markup=build_audit_refresh_kb(source),
-        )
-        return
-    try:
-        await callback_query.message.edit_text(
-            text,
-            reply_markup=build_audit_refresh_kb(source),
-        )
-    except TelegramBadRequest:
-        pass
-
-
-@router.callback_query(AdminPanelCallback.filter(F.action == "audit_refresh_db"), IsAdminFilter())
-async def handle_audit_refresh_db(callback_query: CallbackQuery, session: AsyncSession):
-    """Показать аудит из БД за прошлые московские сутки."""
-    await callback_query.answer()
-    source = "db"
-    text, err = await _build_audit_report(session, source=source)
-    if err:
-        await callback_query.message.edit_text(
-            menu_text("Аудит", f"❌ Ошибка: {escape(err)}"),
-            reply_markup=build_audit_refresh_kb(source),
-        )
-        return
-    try:
-        await callback_query.message.edit_text(
-            text,
-            reply_markup=build_audit_refresh_kb(source),
-        )
-    except TelegramBadRequest:
-        pass
+    except TelegramBadRequest as error:
+        if "message is not modified" not in str(error).lower():
+            raise
 
 
 @router.callback_query(
@@ -908,7 +879,7 @@ def _format_trend(current: float, previous: float, suffix: str = "", label: str 
     if diff == 0:
         return ""
     sign = "+" if diff > 0 else "−"
-    return f" ({sign}{_fmt_num(abs(diff))}{suffix}{label})"
+    return f" (<code>{sign}{_fmt_num(abs(diff))}{suffix}{label}</code>)"
 
 
 async def _day_users_revenue(session, moscow_tz, day: date) -> tuple[int, float]:
@@ -1015,13 +986,13 @@ async def send_daily_stats_report(session: AsyncSession):
             card(
                 section(
                     "💰 Деньги",
-                    f"Доход: {_fmt_num(revenue)} ₽{_format_trend(revenue, revenue_prev)}",
+                    f"Доход: <code>{_fmt_num(revenue)} ₽</code>{_format_trend(revenue, revenue_prev)}",
                     f"Платежей: {pay_count}",
                     f"Средний чек: {_fmt_num(avg_check)} ₽",
                 ),
                 section(
                     "👤 Клиенты",
-                    f"Новых: {new_users}{_format_trend(new_users, new_users_prev)}",
+                    f"Новых: <code>{new_users}</code>{_format_trend(new_users, new_users_prev)}",
                     f"Всего: {_fmt_num(total_users)}",
                 ),
                 section(
@@ -1034,9 +1005,9 @@ async def send_daily_stats_report(session: AsyncSession):
                 ),
                 section(
                     "📊 За 14 дней",
-                    f"В день: {avg_users} и {_fmt_num(avg_revenue)} ₽",
-                    f"Лучший: {best_label} — {_fmt_num(best_revenue)} ₽",
-                    f"Неделя: {_fmt_num(week_users)} и {_fmt_num(week_revenue)} ₽",
+                    f"В день: <code>{avg_users}</code> и <code>{_fmt_num(avg_revenue)} ₽</code>",
+                    f"Лучший: <code>{best_label}</code> — <code>{_fmt_num(best_revenue)} ₽</code>",
+                    f"Неделя: <code>{_fmt_num(week_users)}</code> и <code>{_fmt_num(week_revenue)} ₽</code>",
                 ),
                 section(
                     "🔮 Прогноз",
@@ -1131,8 +1102,8 @@ async def send_monthly_stats_report(session: AsyncSession):
             card(
                 section(
                     "👤 Итоги",
-                    f"Новых клиентов: {_fmt_num(users_total)}{_format_trend(users_total, users_prev)}",
-                    f"Доход: {_fmt_num(revenue_total)} ₽{_format_trend(revenue_total, revenue_prev)}",
+                    f"Новых клиентов: <code>{_fmt_num(users_total)}</code>{_format_trend(users_total, users_prev)}",
+                    f"Доход: <code>{_fmt_num(revenue_total)} ₽</code>{_format_trend(revenue_total, revenue_prev)}",
                 ),
                 section(
                     "📈 В среднем",

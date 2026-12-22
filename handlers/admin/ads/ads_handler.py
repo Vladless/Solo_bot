@@ -346,7 +346,7 @@ async def handle_ads_clients(callback_query: CallbackQuery, callback_data: AdsCl
             section(
                 f"{escape(name[:48])} · #{client['user_id']}",
                 f"Триал выдан {trial.astimezone(moscow):%d.%m.%y}" if trial else "Выдача триала не зафиксирована",
-                f"Оплаты: {client['payment_count']} · {client['paid_amount']:.2f} ₽",
+                f"Оплаты: <code>{client['payment_count']}</code> · <code>{client['paid_amount']:.2f} ₽</code>",
                 last_action,
             )
         )
@@ -444,7 +444,7 @@ def format_ads_stats(stats: dict, username_bot: str) -> str:
         section(
             "Оплаченные покупки",
             *(
-                f"{labels.get(item['category'], escape(item['category']))}: {item['count']} · {item['amount']:.2f} ₽"
+                f"{labels.get(item['category'], escape(item['category']))}: <code>{item['count']}</code> · <code>{item['amount']:.2f} ₽</code>"
                 for item in stats.get("purchases_by_category", ())
             ),
         ),

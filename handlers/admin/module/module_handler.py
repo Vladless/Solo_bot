@@ -9,7 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from core.executor import run_io
 from filters.admin import HasPermission, IsAdminFilter
 from filters.permissions import PERM_MODULES
-from handlers.admin.panel.headers import menu_text, quote, section
+from handlers.admin.panel.headers import copy_fields, menu_text, quote, section
 from handlers.admin.panel.keyboard import AdminPanelCallback
 from utils.core_features import is_core_replaced_module
 from utils.modules_manager import manager
@@ -70,7 +70,7 @@ async def handle_modules(callback_query: CallbackQuery, state: FSMContext, sessi
     if chunk:
 
         def fmt(n, v):
-            return f"{n} v{v}" if v else n
+            return copy_fields((n, f"v{v}"), " ") if v else copy_fields((n,))
 
         text = menu_text(
             "Мои модули",

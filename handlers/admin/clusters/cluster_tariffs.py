@@ -11,7 +11,7 @@ from filters.admin import IsAdminFilter
 from handlers.utils import ALLOWED_GROUP_CODES
 from logger import logger
 
-from ..panel.headers import card, menu_text, quote, section
+from ..panel.headers import card, copy_fields, menu_text, quote, section
 from .base import router
 from .keyboard import (
     AdminClusterCallback,
@@ -409,20 +409,16 @@ def render_attach_tariff_menu_text(
             tariffs_list = grouped[subgroup]
             if subgroup:
                 tariff_lines.append(f"{subgroup}:")
-                for tid, name, servers in sorted(tariffs_list, key=lambda x: x[1]):
-                    servers_str = ", ".join(sorted(set(servers)))
-                    tariff_lines.append(f"{name}: {servers_str}")
-            else:
-                for tid, name, servers in sorted(tariffs_list, key=lambda x: x[1]):
-                    servers_str = ", ".join(sorted(set(servers)))
-                    tariff_lines.append(f"{name}: {servers_str}")
+            for _, name, servers in sorted(tariffs_list, key=lambda x: x[1]):
+                servers_str = copy_fields(sorted(set(servers)))
+                tariff_lines.append(f"{name}: {servers_str}")
 
         blocks.append(section("📋 Тарифы", *tariff_lines))
     elif tariff_map:
         blocks.append(
             section(
                 "📋 Тарифы",
-                *[f"ID:{tid}: {', '.join(sorted(set(servers)))}" for tid, servers in sorted(tariff_map.items())],
+                *[f"ID:{tid}: {copy_fields(sorted(set(servers)))}" for tid, servers in sorted(tariff_map.items())],
             )
         )
     else:
@@ -430,10 +426,12 @@ def render_attach_tariff_menu_text(
 
     if legacy_map:
         blocks.append(
-            section("⚠️ Старые привязки", *[f"{k}: {', '.join(sorted(set(legacy_map[k])))}" for k in sorted(legacy_map)])
+            section(
+                "⚠️ Старые привязки", *[f"{k}: {copy_fields(sorted(set(legacy_map[k])))}" for k in sorted(legacy_map)]
+            )
         )
 
-    spec_lines = [f"{k}: {', '.join(sorted(set(spec_map[k]))) or '—'}" for k in allowed]
+    spec_lines = [f"{k}: {copy_fields(sorted(set(spec_map[k]))) or '—'}" for k in allowed]
     blocks.append(
         section("🎁 Спецгруппы", *spec_lines)
         if any(spec_map[k] for k in allowed)

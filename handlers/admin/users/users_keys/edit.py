@@ -7,7 +7,7 @@ from middlewares.session import operation_session
 from services.errors import ValidationError
 from services.subscription_keys import resolve_remnawave_server_ref
 
-from ...panel.headers import card, menu_text, quote, section
+from ...panel.headers import card, copy_fields, menu_text, quote, section
 from ..keyboard import build_users_key_show_kb
 from ._common import *
 
@@ -42,7 +42,7 @@ async def _build_renewals_block(session, client_id) -> str:
             )
         src = ev.get("source") or ""
         parts.append(_RENEWAL_SOURCE_LABELS.get(src, src) if src else "—")
-        lines.append(" · ".join(parts))
+        lines.append(copy_fields(parts, " · "))
     return "\n".join(lines)
 
 

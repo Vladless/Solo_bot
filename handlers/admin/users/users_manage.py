@@ -714,7 +714,7 @@ async def process_user_search(
         ref_tg = ref_row[1] if ref_row else None
         ref_label = int(ref_tg) if ref_tg is not None else int(referrer_uid)
         if ref_username:
-            referrer_text = f"Пригласил: @{ref_username} ({ref_label})"
+            referrer_text = f"Пригласил: <code>@{html.escape(ref_username)}</code> (<code>{ref_label}</code>)"
         else:
             referrer_text = f"Пригласил: {ref_label}"
 
@@ -763,7 +763,7 @@ async def process_user_search(
 
     money = [f"Баланс: {balance} ₽"]
     if topups_amount:
-        money.append(f"Пополнил: {topups_sum} ₽ ({topups_amount})")
+        money.append(f"Пополнил: <code>{topups_sum} ₽</code> (<code>{topups_amount}</code>)")
 
     activity = [f"Пришёл: {created_at_str}", f"Активен: {updated_at_str}"]
     if referral_count:

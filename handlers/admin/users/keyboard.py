@@ -552,7 +552,7 @@ def build_user_ban_type_kb(user_id: int) -> InlineKeyboardMarkup:
     return builder.as_markup()
 
 
-GIFTS_PER_PAGE = 10
+GIFTS_PER_PAGE = 6
 
 
 def build_user_gifts_kb(user_id: int, gifts: list, page: int = 0) -> InlineKeyboardMarkup:

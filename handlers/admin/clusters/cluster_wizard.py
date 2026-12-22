@@ -10,7 +10,7 @@ from database import check_unique_server_name, get_servers
 from database.models import Server
 from filters.admin import IsAdminFilter
 
-from ..panel.headers import menu_text, quote, section
+from ..panel.headers import copy_fields, menu_text, quote, section
 from ..panel.keyboard import AdminPanelCallback, build_admin_back_kb
 from .base import AdminClusterStates, router
 from .keyboard import (
@@ -269,7 +269,7 @@ async def handle_add_server(callback_query: CallbackQuery, callback_data: AdminS
         "Кластеры",
         f"Придумайте имя сервера для кластера <b>{cluster_name}</b>.",
         quote("В имени удобно указывать локацию и номер сервера."),
-        section("💡 Пример", "de1, fra1, fi2"),
+        section("💡 Пример", copy_fields(("de1", "fra1", "fi2"))),
     )
 
     await callback_query.message.edit_text(

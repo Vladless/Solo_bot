@@ -32,7 +32,7 @@ def _format_device_block(idx: int, device: dict) -> str:
     updated = html.escape(updated_raw or "—")
     return section(
         f"📟 {idx}. {model}",
-        f"Система: {platform} {os_version}",
+        f"Система: <code>{platform}</code> <code>{os_version}</code>",
         f"Клиент: {user_agent}",
         f"HWID: {hwid}",
         f"Создано: {created}",

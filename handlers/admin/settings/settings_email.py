@@ -14,7 +14,7 @@ from core.settings.web_config import WEB_CONFIG, refresh_web_config, update_web_
 from database import async_session_maker
 from settings.config import PROJECT_NAME
 
-from ..panel.headers import menu_text, quote, section
+from ..panel.headers import copy_fields, menu_text, quote, section
 from ..panel.keyboard import AdminPanelCallback, build_admin_back_btn
 
 
@@ -161,6 +161,11 @@ def build_category_kb(cat_id: str) -> InlineKeyboardBuilder:
     return builder
 
 
+def _copy_variables(variables: str) -> str:
+    """Размечает каждую переменную письма для отдельного копирования."""
+    return copy_fields(var.strip() for var in variables.split(",") if var.strip())
+
+
 def _category_text(cat_id: str) -> str:
     cat = CATEGORIES[cat_id]
     lines = [f"<b>{cat['label']}</b>\n"]
@@ -169,7 +174,7 @@ def _category_text(cat_id: str) -> str:
         if len(value) > 300:
             value = value[:300] + "…"
         lines.append(f"<b>{label}:</b>\n<code>{html_escape(value)}</code>\n")
-    lines.append(f"Переменные: <code>{html_escape(cat['vars'])}</code>")
+    lines.append(f"Переменные: {_copy_variables(cat['vars'])}")
     return "\n".join(lines)
 
 
@@ -219,7 +224,7 @@ async def prompt_field(
     await refresh_web_config(session)
 
     vars_hint = FIELD_VARS.get(key)
-    hint_line = f"Доступные переменные: <code>{html_escape(vars_hint)}</code>\n\n" if vars_hint else ""
+    hint_line = f"Доступные переменные: {_copy_variables(vars_hint)}\n\n" if vars_hint else ""
     reset_line = (
         "«-» — очистить." if key in ("EMAIL_FROM_NAME", "EMAIL_REPLY_TO") else "«-» — вернуть значение по умолчанию."
     )
