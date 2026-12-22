@@ -19,6 +19,7 @@ from logger import logger
 from panels import remnawave as remnawave_panel
 from panels._3xui import _get_inbound_cached, _panel_request, get_inbound_node, get_xui_instance
 from services.cluster_access import is_server_configured, resolve_tariff_servers
+from services.hwid_limits import saved_device_limit, sync_user_limits
 from services.operations import create_client_on_server
 from services.operations.aggregated_links import make_aggregated_link
 from services.subscription_links import (
@@ -519,7 +520,8 @@ async def handle_sync_server(
 
                         _ptg, _pemail = await panel_identity_fields(session, UserId(key["user_id"]))
                         remna.bind_subscription(key["client_id"], key.get("email"), key_panel_subscription_url(key))
-                        success = await remna.update_user(
+                        success = await sync_user_limits(
+                            remna,
                             uuid=key["client_id"],
                             lookup_username=key.get("email"),
                             expire_at=expire_iso,
@@ -527,7 +529,7 @@ async def handle_sync_server(
                             email=_pemail or None,
                             active_user_inbounds=inbound_ids,
                             traffic_limit_bytes=traffic_limit_bytes,
-                            hwid_device_limit=hwid_limit,
+                            hwid_device_limit=saved_device_limit(key, tariff),
                         )
 
                         if success:
@@ -773,7 +775,7 @@ async def handle_sync_cluster(
                     async with semaphore:
                         try:
                             tariff = tariffs_cache.get(key["tariff_id"]) if key["tariff_id"] else None
-                            traffic_limit_bytes, hwid_limit, expire_iso, inbound_ids = _compute_user_fields(
+                            traffic_limit_bytes, _hwid_limit, expire_iso, inbound_ids = _compute_user_fields(
                                 key,
                                 tariff,
                                 cluster_servers,
@@ -791,7 +793,8 @@ async def handle_sync_cluster(
                                 return
 
                             _ptg, _pemail = await panel_identity_fields(session, UserId(key["user_id"]))
-                            success = await remna.update_user(
+                            success = await sync_user_limits(
+                                remna,
                                 uuid=key["client_id"],
                                 lookup_username=key.get("email"),
                                 expire_at=expire_iso,
@@ -799,7 +802,7 @@ async def handle_sync_cluster(
                                 email=_pemail or None,
                                 active_user_inbounds=inbound_ids,
                                 traffic_limit_bytes=traffic_limit_bytes,
-                                hwid_device_limit=hwid_limit,
+                                hwid_device_limit=saved_device_limit(key, tariff),
                             )
 
                             if not success:
@@ -1087,7 +1090,8 @@ async def handle_sync_cluster(
                                     and not remna._matches_subscription_binding(key["client_id"], existing)
                                 ) or existing.get("username") != key["email"]:
                                     raise ValueError("Клиент Remnawave не совпадает с подпиской")
-                                confirmed = await remna.update_user(
+                                confirmed = await sync_user_limits(
+                                    remna,
                                     uuid=key["client_id"],
                                     lookup_username=key["email"],
                                     expire_at=expire_iso,
@@ -1095,7 +1099,7 @@ async def handle_sync_cluster(
                                     email=_pemail or None,
                                     active_user_inbounds=inbound_ids,
                                     traffic_limit_bytes=traffic_limit_bytes,
-                                    hwid_device_limit=hwid_limit,
+                                    hwid_device_limit=saved_device_limit(key, tariff),
                                 )
                             else:
                                 payload = {

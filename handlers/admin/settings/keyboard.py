@@ -4,6 +4,7 @@ from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
 from core.settings.money_config import CASHBACK_RATE_FIELDS, get_currency_mode
+from core.settings.payment_limits import payment_bounds, rubles
 from settings.buttons import BACK
 
 from ..panel.keyboard import AdminPanelCallback, build_admin_back_btn
@@ -175,6 +176,18 @@ def build_settings_cashbox_kb(
                     action="settings_cashbox_toggle", page=keys.index(provider) + 1
                 ).pack(),
             )
+        )
+        low, high = payment_bounds(provider)
+        page = keys.index(provider) + 1
+        builder.row(
+            InlineKeyboardButton(
+                text=f"Мин. платёж · {rubles(low) if low else 'нет'}",
+                callback_data=AdminPanelCallback(action="settings_cashbox_min", page=page).pack(),
+            ),
+            InlineKeyboardButton(
+                text=f"Макс. · {rubles(high) if high else 'нет'}",
+                callback_data=AdminPanelCallback(action="settings_cashbox_max", page=page).pack(),
+            ),
         )
     builder.row(InlineKeyboardButton(text=BACK, callback_data=AdminPanelCallback(action="settings_cashboxes").pack()))
     return builder.as_markup()
@@ -399,6 +412,9 @@ def build_settings_remnawave_kb(
     load_monitor_enabled: bool = False,
 ) -> InlineKeyboardMarkup:
     builder = InlineKeyboardBuilder()
+    builder.row(
+        InlineKeyboardButton(text="Лимиты устройств HWID", callback_data=AdminPanelCallback(action="rw_hwid").pack())
+    )
     builder.row(
         InlineKeyboardButton(
             text="➕ Установка нод (beta)",

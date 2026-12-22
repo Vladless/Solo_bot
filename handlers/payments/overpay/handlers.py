@@ -6,7 +6,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from database import get_temporary_data
 from database.access.resolution import TelegramId
 from database.models import User
-from handlers.payments.keyboards import balance_fallback_kb
+from handlers.payments.keyboards import reject_payment_amount
 from handlers.utils import edit_or_send_message
 from logger import logger
 from services.payments.currency_rates import format_for_user
@@ -16,7 +16,6 @@ from settings.texts import OVERPAY_PAYMENT_MESSAGE
 from ..constants import ALLOWED_TEMP_PAYMENT_STATES
 from .service import (
     OVERPAY_METHODS,
-    OVERPAY_MIN_AMOUNT,
     _overpay_credentials_ok,
     _overpay_method_enabled,
     generate_overpay_payment_link,
@@ -58,12 +57,7 @@ async def _handle_custom_amount_input_overpay(
         await edit_or_send_message(target_message=message, text="❌ Платежная система Overpay временно недоступна.")
         return
 
-    if amount < OVERPAY_MIN_AMOUNT:
-        await edit_or_send_message(
-            target_message=message,
-            text=f"❌ Минимальная сумма для оплаты — {OVERPAY_MIN_AMOUNT}₽.",
-            reply_markup=balance_fallback_kb(),
-        )
+    if await reject_payment_amount(message, method["provider_key"], amount):
         return
 
     try:

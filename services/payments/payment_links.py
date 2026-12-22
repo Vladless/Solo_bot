@@ -18,6 +18,7 @@ from hooks.hooks import run_hooks
 from logger import logger
 from services.errors import ServiceError
 from services.payments.checkout_snapshot import capture_payment_checkout
+from services.payments.limits import payment_limit_error
 from services.payments.web_methods import issue_web_payment, resolve_web_method
 from services.payments.yookassa.amounts import (
     YOOKASSA_AMOUNTS,
@@ -164,6 +165,9 @@ async def create_payment_link(
     if not isfinite(amount) or amount <= 0:
         return PaymentLinkResult(success=False, error="Сумма должна быть больше нуля")
     currency = (request.currency or "RUB").strip().upper()
+    error = payment_limit_error(provider_key, amount, currency=currency)
+    if error:
+        return PaymentLinkResult(success=False, error=error)
     try:
         metadata = dict(request.metadata or {})
         metadata.pop(WEB_PAYMENT_METHOD, None)

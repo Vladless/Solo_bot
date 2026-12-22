@@ -29,7 +29,7 @@ from handlers.payments.autopay_management import (
     register_autopay_management,
     remember_management_checkout,
 )
-from handlers.payments.keyboards import build_amounts_keyboard, payment_options_for_user
+from handlers.payments.keyboards import build_amounts_keyboard, payment_options_for_user, reject_payment_amount
 from handlers.payments.payhot.handlers import _show_invoice
 from handlers.utils import edit_or_send_message
 from services.errors import ServiceError
@@ -136,6 +136,10 @@ async def _show_consent(
     method_name: str,
 ) -> None:
     """Показывает сумму и условия регулярных списаний."""
+    if await reject_payment_amount(
+        event.message if isinstance(event, CallbackQuery) else event, "PAYHOT_AUTOPAY", amount
+    ):
+        return
     metadata = {**metadata, "autopay_provider": "PAYHOT_AUTOPAY"}
     amount_text = await format_for_user(
         session, user_id, amount, getattr(event.from_user, "language_code", None), force_currency="RUB"

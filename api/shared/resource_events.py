@@ -6,12 +6,11 @@ from datetime import UTC, datetime
 
 from fastapi import APIRouter, Request
 from fastapi.responses import StreamingResponse
-from sqlalchemy import or_, select
 
 from api.depends import verify_session_identity
 from api.shared.redis_stream import redis_subscription
 from database import async_session_maker
-from database.models import IdentitySession, User
+from database.identity_sessions import get_session_by_token_hash
 from database.users import get_billing_user_id_for_identity
 from logger import logger
 from services.resource_events import resource_channel, valid_resource_topic
@@ -26,20 +25,12 @@ _HEARTBEAT = 'data: {"topics":[]}\n\n'
 async def _still_authorized(token_hash: str, identity_id: str, user_id: int) -> bool:
     """Проверяет отзыв сессии и смену владельца без продления сессии."""
     async with async_session_maker() as session:
-        found = await session.scalar(
-            select(IdentitySession.id)
-            .join(User, User.identity_id == IdentitySession.identity_id)
-            .where(
-                IdentitySession.token_hash == token_hash,
-                IdentitySession.identity_id == identity_id,
-                or_(
-                    IdentitySession.expires_at.is_(None),
-                    IdentitySession.expires_at > datetime.now(UTC).replace(tzinfo=None),
-                ),
-                User.id == user_id,
-            )
+        current = await get_session_by_token_hash(session, token_hash, owner_id=user_id)
+        return bool(
+            current is not None
+            and current.identity_id == identity_id
+            and (current.expires_at is None or current.expires_at > datetime.now(UTC).replace(tzinfo=None))
         )
-        return found is not None
 
 
 def _topics(message: dict | None) -> list[str]:

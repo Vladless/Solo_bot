@@ -6,7 +6,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from database.models import Admin, Identity, Ticket, TicketMessage
 from database.tickets import get_ticket_delivery_identity
 from database.users import get_billing_user_id_for_identity
-from database.web_notifications import create_notification
+from database.web_notifications import create_notification, notification_text
 from logger import logger
 from settings import config
 
@@ -118,7 +118,7 @@ async def notify_client_of_reply(session: AsyncSession, *, ticket: Ticket, msg: 
     if client is None:
         return
     body = (msg.body or "").strip()
-    preview = body[:120] or "Новый ответ по вашему обращению"
+    preview = notification_text(body, stored=True)[:120] or "Новый ответ по вашему обращению"
     owner_id = await get_billing_user_id_for_identity(session, client.id, client.tg_id)
     if owner_id is not None:
         await create_notification(

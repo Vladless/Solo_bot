@@ -29,6 +29,7 @@ from handlers.payments.keyboards import (
     build_amounts_keyboard,
     parse_amount_from_callback,
     payment_options_for_user,
+    reject_payment_amount,
 )
 from handlers.utils import edit_or_send_message
 from logger import logger
@@ -137,6 +138,8 @@ async def _show_invoice(
         target_message if target_message is not None else event.message if isinstance(event, CallbackQuery) else event
     )
     if not isinstance(message, Message):
+        return False
+    if await reject_payment_amount(message, "KASSA2328", amount):
         return False
     order_id = None
     expected_state = await state.get_state() if state is not None else None
@@ -393,7 +396,10 @@ async def notify_checkout_completed(session: AsyncSession, owner: int, intent: d
         await bot.send_message(
             chat_id=chat_id,
             text=gift_cashback_receipt(
-                text, gift.get("cashback_rub"), gift.get("pending_cashback_rub"), gift.get("gift_rule"),
+                text,
+                gift.get("cashback_rub"),
+                gift.get("pending_cashback_rub"),
+                gift.get("gift_rule"),
             ),
             reply_markup=webapp_only_markup() or keyboard.as_markup(),
         )

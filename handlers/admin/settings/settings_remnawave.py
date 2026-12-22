@@ -6,6 +6,7 @@ from aiogram import F, Router
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import CallbackQuery, Message
+from aiogram.utils.keyboard import InlineKeyboardBuilder
 
 from core.settings.remnawave_config import (
     REMNAWAVE_CONFIG,
@@ -19,6 +20,7 @@ from core.settings.remnawave_config import (
 from database import async_session_maker, get_servers
 from logger import logger
 from panels import remnawave as remnawave_panel
+from settings.buttons import BACK
 from settings.config import REMNAWAVE_LOGIN, REMNAWAVE_PASSWORD, REMNAWAVE_TOKEN_LOGIN_ENABLED
 
 from ..panel.headers import card, menu_text, quote, section
@@ -276,6 +278,62 @@ def _health_nodes_text(nodes: list[tuple[str, dict[str, Any]]], allowed: set[str
             "Не отмечено ни одной — проверяются все. Ноды авто-балансировки просто не отмечайте, и бот их не тронет.",
         ),
     )
+
+
+_HWID_MODES = {
+    "off": "Выключено",
+    "report": "Только отчёт",
+    "reset": "Сброс и отчёт",
+    "notify": "Сброс, отчёт и уведомление клиента",
+}
+_HWID_INTERVALS = (1, 6, 12, 24)
+
+
+@router.callback_query(AdminPanelCallback.filter(F.action.startswith("rw_hwid")))
+async def hwid_settings(callback: CallbackQuery, callback_data: AdminPanelCallback) -> None:
+    """Настраивает сверку привязок и фоновую проверку."""
+    cfg = dict(REMNAWAVE_CONFIG)
+    action = callback_data.action
+    if action == "rw_hwid_sync":
+        cfg["HWID_CHECK_ON_SYNC"] = not cfg.get("HWID_CHECK_ON_SYNC", True)
+    elif action == "rw_hwid_hours" and callback_data.page in _HWID_INTERVALS:
+        cfg["HWID_AUDIT_HOURS"] = callback_data.page
+    elif action.removeprefix("rw_hwid_") in _HWID_MODES:
+        cfg["HWID_AUDIT_MODE"] = action.removeprefix("rw_hwid_")
+    elif action != "rw_hwid":
+        await callback.answer("Неизвестный режим", show_alert=True)
+        return
+    if action != "rw_hwid" and cfg == REMNAWAVE_CONFIG:
+        await callback.answer()
+        return
+    if cfg != REMNAWAVE_CONFIG:
+        async with async_session_maker() as session:
+            await update_remnawave_config(session, cfg)
+    kb = InlineKeyboardBuilder()
+    mark = "✅" if cfg.get("HWID_CHECK_ON_SYNC", True) else "❌"
+    kb.button(text=f"{mark} Сверять при синхронизации", callback_data=AdminPanelCallback(action="rw_hwid_sync").pack())
+    for name, title in _HWID_MODES.items():
+        mark = "●" if name == cfg.get("HWID_AUDIT_MODE", "off") else "○"
+        kb.button(text=f"{mark} {title}", callback_data=AdminPanelCallback(action=f"rw_hwid_{name}").pack())
+    for hours in _HWID_INTERVALS:
+        mark = "✓ " if hours == cfg.get("HWID_AUDIT_HOURS", 24) else ""
+        kb.button(text=f"{mark}{hours} ч", callback_data=AdminPanelCallback(action="rw_hwid_hours", page=hours).pack())
+    kb.button(text=BACK, callback_data=AdminPanelCallback(action="settings_remnawave").pack())
+    kb.adjust(1, 1, 1, 1, 1, 4, 1)
+    await callback.message.edit_text(
+        menu_text(
+            "Лимиты устройств HWID",
+            quote(
+                "При снижении лимита бот всегда сбрасывает привязки после обновления панели. Сверка при синхронизации также устраняет превышения при прежнем лимите."
+            ),
+            "Фоновая проверка активных подписок",
+            quote(
+                "При включении или смене режима обход начнётся в течение минуты. В режимах сброса удаляются все привязки при превышении. Клиенту нужно обновить подписку на выбранных устройствах."
+            ),
+        ),
+        reply_markup=kb.as_markup(),
+    )
+    await callback.answer()
 
 
 @router.callback_query(AdminPanelCallback.filter(F.action == "settings_remnawave"))

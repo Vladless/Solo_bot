@@ -23,6 +23,7 @@ from panels._3xui import (
     reset_client_traffic,
 )
 from services.cluster_access import is_server_configured, resolve_tariff_servers
+from services.hwid_limits import sync_user_limits
 from services.subscription_links import panel_subscription_short_uuid
 from settings.config import PUBLIC_LINK, REMNAWAVE_LOGIN, REMNAWAVE_PASSWORD, SUPERNODE
 
@@ -196,7 +197,8 @@ async def create_key_on_cluster(
                                 and str(existing.get("vlessUuid") or existing.get("uuid") or "") == str(client_id)
                                 and str(existing.get("username") or "") == email
                             ):
-                                restored = await remna.update_user(
+                                restored = await sync_user_limits(
+                                    remna,
                                     uuid=client_id,
                                     lookup_username=email,
                                     expire_at=expire_at,

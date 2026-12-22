@@ -29,6 +29,7 @@ from handlers.payments.autopay_management import (
     register_autopay_management,
     remember_management_checkout,
 )
+from handlers.payments.keyboards import reject_payment_amount
 from handlers.utils import edit_or_send_message
 from logger import logger
 from services.errors import ServiceError
@@ -134,6 +135,10 @@ async def _show_consent(
     metadata: dict,
 ) -> None:
     """Показывает сумму оплаты и согласие на привязку карты."""
+    if await reject_payment_amount(
+        event.message if isinstance(event, CallbackQuery) else event, "OVERPAY_AUTOPAY", amount
+    ):
+        return
     metadata = {**metadata, "autopay_provider": "OVERPAY_AUTOPAY"}
     amount_text = await format_for_user(
         session, user_id, amount, getattr(event.from_user, "language_code", None), force_currency="RUB"
@@ -276,6 +281,8 @@ async def confirm_checkout(callback: CallbackQuery, state: FSMContext, session: 
         await _show_checkout_error(callback, texts.OVERPAY_AUTOPAY_CONSENT_EXPIRED)
         return
     amount = _amount(checkout.get("amount"))
+    if amount is not None and await reject_payment_amount(callback.message, "OVERPAY_AUTOPAY", amount):
+        return
     if amount is None or not isinstance(checkout.get("metadata"), dict):
         await _show_checkout_error(callback, texts.OVERPAY_AUTOPAY_CONSENT_EXPIRED)
         return

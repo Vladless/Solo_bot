@@ -51,6 +51,7 @@ from handlers.payments.autopay_management import (
     remember_management_checkout,
 )
 from handlers.payments.completion import notify_completed_addons
+from handlers.payments.keyboards import reject_payment_amount
 from handlers.utils import edit_or_send_message
 from hooks.hooks import register_hook
 from logger import logger
@@ -267,6 +268,8 @@ async def _show_consent(
 ) -> None:
     language_code = getattr(callback.from_user, "language_code", None)
     flow = metadata.get("payment_flow")
+    if await reject_payment_amount(callback.message, "YOOKASSA_AUTOPAY", amount):
+        return
     amount_quote = quote_yookassa_amount(amount)
     metadata = {**metadata, "accepted_gross_amount": float(amount_quote.gross)}
     amount_text = await format_for_user(
@@ -402,6 +405,8 @@ async def process_custom_amount(message: Message, state: FSMContext, session: As
         )
         await edit_or_send_message(target_message, texts.YOOKASSA_AUTOPAY_INVALID_AMOUNT, reply_markup=kb.as_markup())
         return
+    if await reject_payment_amount(message, "YOOKASSA_AUTOPAY", amount):
+        return
     amount_quote = quote_yookassa_amount(amount)
     await state.update_data(
         autopay_checkout={
@@ -468,6 +473,8 @@ async def confirm_checkout(callback: CallbackQuery, state: FSMContext, session: 
     amount = _amount(checkout.get("amount"))
     if amount is None or not isinstance(checkout.get("metadata"), dict):
         await callback.answer(texts.YOOKASSA_AUTOPAY_CONSENT_EXPIRED, show_alert=True)
+        return
+    if await reject_payment_amount(callback.message, "YOOKASSA_AUTOPAY", amount):
         return
     metadata = dict(checkout["metadata"])
     metadata["autopay_consent"] = True

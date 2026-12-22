@@ -24,7 +24,7 @@ async def ensure_on_remnawave(
     tg_id: int,
     new_expiry_time: int,
     total_gb: int,
-    hwid_device_limit: int,
+    hwid_device_limit: int | None,
     reset_traffic: bool,
     attempt_update_first: bool,
     external_squad_uuid: str | None = None,
@@ -51,9 +51,7 @@ async def ensure_on_remnawave(
 
     if total_gb is None:
         total_gb = 0
-    if hwid_device_limit is None:
-        hwid_device_limit = 0
-    else:
+    if hwid_device_limit is not None:
         hwid_device_limit = int(hwid_device_limit)
 
     inbounds = [s.get("inbound_id") for s in servers if s.get("inbound_id")]
@@ -136,7 +134,8 @@ async def ensure_on_remnawave(
                     payload["email"] = panel_email
                 if traffic_bytes > 0:
                     payload["trafficLimitBytes"] = traffic_bytes
-                payload["hwidDeviceLimit"] = hwid_device_limit
+                if hwid_device_limit is not None:
+                    payload["hwidDeviceLimit"] = hwid_device_limit
                 if external_squad_uuid is not None:
                     payload["externalSquadUuid"] = external_squad_uuid or None
 
@@ -176,7 +175,7 @@ async def ensure_on_3xui(
     tg_id: int,
     new_expiry_time: int,
     total_gb: int,
-    hwid_device_limit: int,
+    hwid_device_limit: int | None,
     session: AsyncSession | None = None,
     billing_user_id: int | None = None,
     reset_traffic: bool = True,
@@ -199,7 +198,7 @@ async def ensure_on_3xui(
             new_expiry_time,
             semaphore,
             total_traffic_limit_bytes=bytes_from_gb(total_gb),
-            device_limit_value=hwid_device_limit,
+            device_limit_value=hwid_device_limit or 0,
             panel_tg_id=panel_tg,
             reset_traffic=reset_traffic,
         )
@@ -235,7 +234,7 @@ async def migrate_between_subgroups(
     tg_id: int,
     new_expiry_time: int,
     total_gb: int,
-    hwid_device_limit: int,
+    hwid_device_limit: int | None,
     reset_traffic: bool,
     external_squad_uuid: str | None = None,
     billing_user_id: int | None = None,

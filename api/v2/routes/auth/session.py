@@ -47,7 +47,7 @@ from database.models import (
 )
 from database.referrals import get_referral_stats
 from database.timestamps import utc_now_naive
-from database.web_notifications import count_unread_for_identity
+from database.web_notifications import count_unread_for_identity, notification_text
 from logger import logger
 from services.formatting import cashback_history_purpose
 from settings import texts
@@ -642,8 +642,8 @@ async def my_search(
         hits.append(
             AccountSearchHit(
                 kind="notification",
-                label=str(n.title or "—"),
-                sublabel=(str(n.message or "")[:80]),
+                label=notification_text(n.title or "", stored=True) or "—",
+                sublabel=notification_text(n.message or "", stored=True)[:80],
                 href="/dashboard/notifications",
                 meta=str(n.id),
             )

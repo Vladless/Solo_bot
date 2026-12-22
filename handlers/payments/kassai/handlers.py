@@ -4,10 +4,11 @@ from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from core.settings.payments_config import PAYMENTS_CONFIG
 from database import get_temporary_data
 from database.access.resolution import TelegramId
 from database.models import User
-from handlers.payments.keyboards import balance_fallback_kb
+from handlers.payments.keyboards import reject_payment_amount
 from handlers.utils import edit_or_send_message
 from logger import logger
 from services.payments.currency_rates import format_for_user
@@ -75,22 +76,8 @@ async def _handle_custom_amount_input_kassai(
         )
         return
 
-    min_amounts = {"cards": 50, "sbp": 10}
-    method_labels = {"cards": "картой", "sbp": "через СБП"}
-    min_amount = min_amounts.get(method_name, 10)
-
-    if amount < min_amount:
-        method_label = method_labels.get(method_name, "")
-        error_msg = f"❌ Минимальная сумма для оплаты {method_label} — {min_amount}₽."
-        await edit_or_send_message(
-            target_message=message,
-            text=error_msg,
-            reply_markup=balance_fallback_kb(),
-        )
-        return
-
     method = KASSAI_METHODS.get(method_name)
-    if not method or not method["enable"]:
+    if not method or not PAYMENTS_CONFIG.get(method["provider_key"], False):
         method_label = "картами" if method_name == "cards" else "через СБП"
         await edit_or_send_message(
             target_message=message,
@@ -98,6 +85,8 @@ async def _handle_custom_amount_input_kassai(
         )
         return
 
+    if await reject_payment_amount(message, method["provider_key"], amount):
+        return
     try:
         payment_url = await generate_kassai_payment_link(amount, tg_id, method, session)
 

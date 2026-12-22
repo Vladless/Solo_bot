@@ -9,7 +9,6 @@ from database import (
     get_key_details,
     get_servers,
     get_tariff_by_id,
-    resolve_device_limit_from_group,
     update_key_expiry,
     update_key_link,
 )
@@ -25,6 +24,7 @@ from logger import (
 from panels._3xui import extend_client_key, get_xui_instance
 from panels.remnawave_runtime import invalidate_remnawave_profile_cache, with_remnawave_api
 from services.errors import ValidationError
+from services.hwid_limits import check_hwid_limit, saved_device_limit
 from services.renewal_access import resolve_key_renewal_scope, resolve_key_server_scope
 from services.subscription_links import key_panel_subscription_url, saved_public_subscription_tail
 from settings.config import PUBLIC_LINK, SUPERNODE
@@ -41,7 +41,7 @@ async def renew_on_remnawave(
     tg_id: int,
     new_expiry_time: int,
     total_gb: int,
-    hwid_device_limit: int,
+    hwid_device_limit: int | None,
     session: AsyncSession,
     reset_traffic: bool,
     target_server_name: str | None = None,
@@ -68,7 +68,8 @@ async def renew_on_remnawave(
     api_url = remnawave_nodes[0].get("api_url")
     if not api_url:
         return False
-    hwid_device_limit = int(hwid_device_limit or 0)
+    if hwid_device_limit is not None:
+        hwid_device_limit = int(hwid_device_limit)
 
     expire_iso = datetime.fromtimestamp(new_expiry_time // 1000, UTC).isoformat().replace("+00:00", "Z")
     traffic_limit_bytes = bytes_from_gb(total_gb)
@@ -83,6 +84,8 @@ async def renew_on_remnawave(
         "hwid_device_limit": hwid_device_limit,
         "external_squad_uuid": external_squad_uuid,
     }
+    if hwid_device_limit is None:
+        update_kwargs.pop("hwid_device_limit")
     if preserve_placement:
         update_kwargs.pop("active_user_inbounds")
         update_kwargs.pop("external_squad_uuid")
@@ -108,34 +111,20 @@ async def renew_on_remnawave(
             logger.debug(f"{PANEL_REMNA} поля владельца не резолвлены: {e}")
 
     traffic_was_reset = False
+    renewal_confirmed = False
 
     async def _renew(api):
-        nonlocal traffic_was_reset
-        if (
-            not expiry_only
-            and old_device_limit is not None
-            and hwid_device_limit > 0
-            and (old_device_limit == 0 or hwid_device_limit < old_device_limit)
-        ):
-            try:
-                if await api.clear_all_hwid_devices(client_id, username=email):
-                    logger.info(
-                        f"{PANEL_REMNA} HWID устройства сброшены для {client_id} (лимит {old_device_limit} → {hwid_device_limit})"
-                    )
-                else:
-                    logger.warning(f"{PANEL_REMNA} Ошибка сброса HWID: панель не подтвердила удаление устройств")
-                    return False
-            except Exception as e:
-                logger.warning(f"{PANEL_REMNA} Ошибка сброса HWID: {e}")
-                return False
-
+        nonlocal traffic_was_reset, renewal_confirmed
         updated_local = await api.update_user(**update_kwargs)
+        renewal_confirmed = bool(updated_local)
+        if renewal_confirmed and not expiry_only and hwid_device_limit:
+            await check_hwid_limit(api, api_url, client_id, email, hwid_device_limit, old_limit=old_device_limit)
         if updated_local and reset_traffic and not expiry_only:
             try:
                 traffic_was_reset = bool(await api.reset_user_traffic(client_id, username=email))
             except Exception as e:
                 logger.warning(f"{PANEL_REMNA} reset_user_traffic: {e}")
-        return bool(updated_local)
+        return renewal_confirmed
 
     if api is None:
         updated = await with_remnawave_api(
@@ -150,7 +139,7 @@ async def renew_on_remnawave(
         )
     else:
         updated = await _renew(api)
-    if updated:
+    if updated or renewal_confirmed:
         try:
             await invalidate_remnawave_profile_cache(api_url=api_url, client_id=str(client_id))
         except Exception as e:
@@ -350,12 +339,10 @@ async def renew_key_in_cluster(
                     tariff_device_limit = tariff.get("device_limit")
                     if tariff_device_limit is not None:
                         hwid_device_limit = int(tariff_device_limit)
-        elif hwid_device_limit is None:
-            dl = await resolve_device_limit_from_group(session, server_id)
-            if dl is not None:
-                hwid_device_limit = dl
-        if hwid_device_limit is None:
-            hwid_device_limit = 0
+        elif hwid_device_limit is None and not expiry_only:
+            hwid_device_limit = saved_device_limit(kd, old_tariff)
+        if hwid_device_limit is None and not expiry_only:
+            logger.warning("[HWID] {} — оплаченный лимит не определён, прежний лимит панели сохранён", client_id)
 
         if (
             not expiry_only
@@ -455,7 +442,7 @@ async def renew_key_in_cluster(
             client_id=client_id,
             new_expiry_time=new_expiry_time,
             total_gb=total_gb,
-            hwid_device_limit=hwid_device_limit,
+            hwid_device_limit=hwid_device_limit or 0,
             tg_id=tg_id,
             update_links=False,
             target_server_name=server_id if single_server else None,

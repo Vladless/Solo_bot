@@ -337,7 +337,9 @@ async def user_key_renew(
 
     check_provider_selection(body, required_amount)
     if payment_required:
-        provider_id = str(body.provider_id or resolve_default_web_payment_provider() or "").strip().upper()
+        provider_id = (
+            str(body.provider_id or resolve_default_web_payment_provider(required_amount) or "").strip().upper()
+        )
         if not provider_id:
             raise HTTPException(status_code=503, detail="Нет доступных провайдеров оплаты")
         base_url = resolve_public_base_url(request)

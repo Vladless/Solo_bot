@@ -435,7 +435,9 @@ async def purchase_tariff_with_balance(
     if required_amount > 0:
         if operation_id:
             checkout_data["purchase_operation_id"] = operation_id
-        provider_id = str(body.provider_id or resolve_default_web_payment_provider() or "").strip().upper()
+        provider_id = (
+            str(body.provider_id or resolve_default_web_payment_provider(required_amount) or "").strip().upper()
+        )
         if not provider_id:
             raise HTTPException(status_code=503, detail="Нет доступных провайдеров оплаты")
         base_url = resolve_public_base_url(request)
@@ -712,7 +714,7 @@ async def activate_trial(
             ok=True, message=message, charged_rub=price, base_price_rub=price, final_price_rub=price
         )
 
-    provider_id = str(resolve_default_web_payment_provider() or "").strip().upper()
+    provider_id = str(resolve_default_web_payment_provider(required_amount) or "").strip().upper()
     if quote is not None:
         provider_id = trial_provider(body.provider_id if body else None, quote, provider_id)
     if not provider_id:

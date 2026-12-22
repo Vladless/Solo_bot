@@ -3,6 +3,7 @@ from typing import Any
 from core.settings import payred_config
 from core.settings.kassa2328_config import KASSA2328_INVOICE_CURRENCY
 from hooks.hooks import run_hooks
+from settings import config as settings_config
 
 
 PROVIDERS_BASE: dict[str, dict[str, Any]] = {
@@ -54,6 +55,14 @@ PROVIDERS_BASE: dict[str, dict[str, Any]] = {
         "fast": "process_fast_renewal_flow",
         "module": "kassai_autopay",
         "order": 20,
+    },
+    "WATA_CARDS": {
+        "whole_rubles_only": True,
+        "currency": "RUB",
+        "value": "pay_wata_cards",
+        "fast": "handle_custom_amount_input_wata_cards",
+        "module": "wata",
+        "order": 6,
     },
     "WATA_RU": {
         "whole_rubles_only": True,
@@ -227,6 +236,7 @@ WEB_LINK_PROVIDER_IDS = (
     "KASSAI_SBP",
     "KASSAI_AUTOPAY",
     "WATA_RU",
+    "WATA_CARDS",
     "WATA_INT",
     "PARITYPAY_SBP",
     "PLATEGA_SBP",
@@ -293,6 +303,8 @@ def get_provider_menu_currency(provider: dict[str, Any]) -> str:
 
 def is_provider_enabled(name: str, flags: dict[str, bool]) -> bool:
     """Проверяет доступность кассы по флагу и обязательным реквизитам."""
+    if name == "WATA_CARDS" and not getattr(settings_config, "WATA_CARDS_TOKEN", "").strip():
+        return False
     return bool(flags.get(name)) and (name != "PAYRED" or payred_config.configured())
 
 

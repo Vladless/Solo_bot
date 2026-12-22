@@ -165,7 +165,15 @@ async def subscription_detail(
 
 
 async def _renew_apply(
-    session: AsyncSession, key: Key, *, new_expiry: int, total_gb, hwid, reset_traffic: bool, expiry_only: bool = False
+    session: AsyncSession,
+    key: Key,
+    *,
+    new_expiry: int,
+    total_gb,
+    hwid,
+    reset_traffic: bool,
+    expiry_only: bool = False,
+    tariff_id: int | None = None,
 ) -> None:
     from services.operations import renew_key_in_cluster
 
@@ -178,7 +186,7 @@ async def _renew_apply(
         session=session,
         hwid_device_limit=hwid,
         reset_traffic=reset_traffic,
-        plan=key.tariff_id,
+        plan=key.tariff_id if tariff_id is None else tariff_id,
         expiry_only=expiry_only,
     )
 
@@ -297,18 +305,22 @@ async def sub_change_tariff(
 
     devices = payload.get("devices")
     traffic_gb = payload.get("traffic_gb")
-    if bool(tariff.get("configurable")) and (devices is not None or traffic_gb is not None):
+    custom = bool(tariff.get("configurable")) and (devices is not None or traffic_gb is not None)
+    total_gb = int(traffic_gb) if custom and traffic_gb is not None else int(tariff.get("traffic_limit") or 0)
+    hwid = int(devices) if custom and devices is not None else int(tariff.get("device_limit") or 0)
+    await _renew_apply(
+        session,
+        key,
+        new_expiry=int(key.expiry_time or 0),
+        total_gb=total_gb,
+        hwid=hwid,
+        reset_traffic=False,
+        tariff_id=tariff_id,
+    )
+    if custom:
         await save_key_tariff_selection(session, UserId(key.user_id), key.email, tariff_id, devices, traffic_gb)
-        total_gb = int(traffic_gb) if traffic_gb else int(tariff.get("traffic_limit") or 0)
-        hwid = int(devices) if devices else int(tariff.get("device_limit") or 0)
     else:
         await reset_key_tariff_state(session, UserId(key.user_id), key.email, tariff_id)
-        total_gb = int(tariff.get("traffic_limit") or 0)
-        hwid = int(tariff.get("device_limit") or 0)
-    key.tariff_id = tariff_id
-    await _renew_apply(
-        session, key, new_expiry=int(key.expiry_time or 0), total_gb=total_gb, hwid=hwid, reset_traffic=False
-    )
     logger.info(f"[Site:Subs] Тариф подписки {client_id} сменён на {tariff_id}")
     return {"message": "Тариф изменён", "tariff_id": tariff_id}
 
@@ -331,15 +343,19 @@ async def sub_set_limits(
         raise HTTPException(status_code=409, detail="Подписка или её владелец изменились")
     device_limit = payload.get("device_limit")
     traffic_limit = payload.get("traffic_limit")
-    if device_limit is not None:
-        key.current_device_limit = int(device_limit)
-    if traffic_limit is not None:
-        key.current_traffic_limit = int(traffic_limit)
     tariff = await get_tariff_by_id(session, key.tariff_id) if key.tariff_id else None
     total_gb, hwid = _limits_for(key, tariff)
+    if device_limit is not None:
+        hwid = int(device_limit)
+    if traffic_limit is not None:
+        total_gb = int(traffic_limit)
     await _renew_apply(
         session, key, new_expiry=int(key.expiry_time or 0), total_gb=total_gb, hwid=hwid, reset_traffic=False
     )
+    if device_limit is not None:
+        key.current_device_limit = hwid
+    if traffic_limit is not None:
+        key.current_traffic_limit = total_gb
     logger.info(f"[Site:Subs] Лимиты подписки {client_id}: устройств {device_limit}, трафик {traffic_limit} ГБ")
     return {"device_limit": key.current_device_limit, "traffic_limit": key.current_traffic_limit}
 

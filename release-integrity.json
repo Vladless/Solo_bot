@@ -5,28 +5,28 @@
     "files": {
       "core/app.cpython-312-x86_64-linux-gnu.so": "324d1140ad88b08a4b0eb1f62866207d39da6b38471a258c77f735ef51fea247",
       "core/client_origin.cpython-312-x86_64-linux-gnu.so": "3742ca9f8b6dc163985028f23fe80d4fc8802867eb464003a55dcf7ed8dee31c",
-      "core/defaults.cpython-312-x86_64-linux-gnu.so": "c40bd2575a3374e2cd24d5a75ec4e47157d9a16153f736657dfd03be0ed16ef5",
+      "core/defaults.cpython-312-x86_64-linux-gnu.so": "2a7dbea8bd1bcc54a6f6f5747de7ae82332a86935d2ec129beebf6656a1617e8",
       "core/infra.cpython-312-x86_64-linux-gnu.so": "dc0a7ef09813843c6234e98f7dd2840c7c09045f3ad4a4b0d2c2871d7a1c1eb7",
       "core/rate_limit.cpython-312-x86_64-linux-gnu.so": "3412fdf97e890b85368758b2a9c9236146c573bed09e7af0e51519904c655ef8",
       "core/referral_rates.cpython-312-x86_64-linux-gnu.so": "a6a04e1f901c9e7ec273530b6249f2bb22ed628c0d1b1fd73ec38b333df1c07c",
       "core/rpc.cpython-312-x86_64-linux-gnu.so": "8f195c1d9710f605e2cdbe88dda3c99e52844b22b6d33e18a5048d729bf7740f",
       "core/webhook_access_log.cpython-312-x86_64-linux-gnu.so": "65de577fc069010b6a12672c2915ef67bda7ae650aaf44ffd9039545f0dab88a",
       "core/webhook_check.cpython-312-x86_64-linux-gnu.so": "9f5774925e8ef8aadaff69eb9c6c9854b9adbe230922c1871cebc067d61f0f27",
-      "handlers/payments/cryptobot/handlers.cpython-312-x86_64-linux-gnu.so": "c1c85e2a6422bc306ac7d515db795d56685f4b8fb313bc9843519d56924bb910",
+      "handlers/payments/cryptobot/handlers.cpython-312-x86_64-linux-gnu.so": "00ab166aecfc2e5ce0919a7543064530775f2f35617424c823024603812c94ec",
       "handlers/payments/gifts/claim.cpython-312-x86_64-linux-gnu.so": "1068b80952ce7e7498d941e30537e465ecf14c4b31bc4ba1a41038ff8f281863",
       "handlers/payments/gifts/config.cpython-312-x86_64-linux-gnu.so": "4cf3f473f241a0c6ef165947a42fc1bc6d6abf12bb1172378840ab66abb680c4",
       "handlers/payments/gifts/create.cpython-312-x86_64-linux-gnu.so": "630b0e91e477406a3fd96190c083d9b3e33ef579c05da97376aa98b9b8a03149",
       "handlers/payments/gifts/manage.cpython-312-x86_64-linux-gnu.so": "ad7e524e1a7e09b9429cb5a8f86979c4c327ed08035711e74f6b43b5e1cebf7b",
       "handlers/payments/gifts/router.cpython-312-x86_64-linux-gnu.so": "939bbf82fd8824fa3453195ea86583054f1233d08f71fff4d36ac432124ba555",
       "handlers/payments/gifts/runtime.cpython-312-x86_64-linux-gnu.so": "b9c0ca97c430314429903f2aee775c005fbb447d0b18ec82ab89f362217d33db",
-      "handlers/payments/stars/handlers.cpython-312-x86_64-linux-gnu.so": "333658202704d1436c72dd4c20c6e4c59a76a773a15884efbb8c7d530cfb4261",
-      "handlers/payments/stars/keyboards.cpython-312-x86_64-linux-gnu.so": "3a9674555687b10211be9f7d56b49db2a68d4c818d2ffe354c66a2890b22f024",
-      "handlers/payments/tribute/handlers.cpython-312-x86_64-linux-gnu.so": "05e156823a42496fcfb79e71192ca6030b66e975c9f896badffda1409650fa6e",
+      "handlers/payments/stars/handlers.cpython-312-x86_64-linux-gnu.so": "48f4a52fc4880cc2374695a13efa6cf2c0495d7d03c6ae13995cbe190ac0fc07",
+      "handlers/payments/stars/keyboards.cpython-312-x86_64-linux-gnu.so": "fbcd63086e79496948596d20e92e385c3061cf08f12c1224e8fa9a0a9af569cc",
+      "handlers/payments/tribute/handlers.cpython-312-x86_64-linux-gnu.so": "fcbbec88521ee4b10a5c40dfdb3a0653dbdb75f91e8f98710b1584333c464c41",
       "handlers/payments/tribute/service.cpython-312-x86_64-linux-gnu.so": "450b2e6b6f56076e3bb55454035b0996707f32ce218419ed3acaab94ac511d7f",
       "handlers/payments/utils.cpython-312-x86_64-linux-gnu.so": "93d29f3be72ef759d2f6b668d948851cc6b873dafcb8004b7c82da6523f993a9",
-      "handlers/payments/yookassa/handlers.cpython-312-x86_64-linux-gnu.so": "67efe9500a2300680a0a7f6436fd89b52a7c8dee17d4ba9073a54eb8ecf3c5fd",
-      "handlers/payments/yoomoney/handlers.cpython-312-x86_64-linux-gnu.so": "1b7671bdc356dda544d724b6df908680121f3fbb0fe6da986dc24d2bd57e19bc",
-      "panels/remnawave.cpython-312-x86_64-linux-gnu.so": "d1e8cb1b43f31e7bc23ee0fb2f1e7ff659531a71f1136302bd9e252c5878a85b",
+      "handlers/payments/yookassa/handlers.cpython-312-x86_64-linux-gnu.so": "f1478e697258eb17561672615781cfd299fc77f41013394f53ac0cd243975320",
+      "handlers/payments/yoomoney/handlers.cpython-312-x86_64-linux-gnu.so": "26a63790efa5f70a057ea5d6b3ea75cb630c586a8c436c4e8760fb9cc278af86",
+      "panels/remnawave.cpython-312-x86_64-linux-gnu.so": "21da26eaa0bbda6a2a9d447c3175e4a7d20255dd3d5ae52b16a5932261bd0f5a",
       "services/payments/cryptobot/service.cpython-312-x86_64-linux-gnu.so": "def94c702a5a8c4ad68f81fa20d92d646717654845cbfd9ac7b5ea53d8e8606b",
       "services/payments/cryptobot/webhook.cpython-312-x86_64-linux-gnu.so": "1184993461c478049aa084b52b014c6f79d07a2e54aaa1632fca8e750c30d5c7",
       "services/payments/robokassa/service.cpython-312-x86_64-linux-gnu.so": "5e64ddc0352457b1147bac6a428f5be3699b3355567a47d355f644ee357c2355",
@@ -47,5 +47,5 @@
       "services/payments/yoomoney/webhook.cpython-312-x86_64-linux-gnu.so": "7b297d457ae638ec70e45dce7e281aa8922a39b2fe64cab051948954f5aec442"
     }
   },
-  "signature": "b98c938d8630e61b6e67c8fe41d529c1f27483f539d2dd7af47784f3922f4647578e834e5435db31b3b0da8278d4802b257913821c1cd81b15fe28870bf8b606"
+  "signature": "22255544d8fb70deead52f5c37b25d5dec274b5901590acbc503c52c21caf384f53d7c76537978808ebdce638f73dd5dc2b5e0676cc8eda8cb989aceb6d68c03"
 }

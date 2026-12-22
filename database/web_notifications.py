@@ -28,7 +28,7 @@ _TELEGRAM_TAG = re.compile(
 
 def notification_text(text: str, *, stored: bool = False) -> str:
     """Готовит текст для сайта и push, включая старые записи с метками."""
-    if stored and strip_emoji_markers(text) == text:
+    if stored and not _TELEGRAM_TAG.search(text) and strip_emoji_markers(text) == text:
         return text
     plain = _TELEGRAM_TAG.sub(lambda tag: "\n" if tag[0].lower().startswith("<br") else "", text)
     plain = re.sub(r"&(?:#[0-9]+|#[xX][0-9a-fA-F]+|[a-zA-Z]+);", lambda entity: unescape(entity[0]), plain)
@@ -246,8 +246,8 @@ async def create_notification(
         user_id=user_id,
         identity_id=identity_id,
         type=type,
-        title=title,
-        message=message,
+        title=notification_text(title or "", stored=True) or type,
+        message=notification_text(message or "", stored=True),
         data=data,
     )
     add_result = session.add(notif)

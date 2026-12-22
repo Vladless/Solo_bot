@@ -17,16 +17,17 @@ from database.access.resolution import TelegramId
 from database.payments import resolve_payment_creation_owner
 from database.users import get_user_language as _get_user_language
 from handlers.payments.keyboards import (
-    balance_fallback_kb,
     build_amounts_keyboard,
     parse_amount_from_callback,
     pay_keyboard,
     payment_options_for_user,
+    reject_payment_amount,
 )
 from handlers.utils import edit_or_send_message
 from logger import logger
 from services.payments.checkout_snapshot import capture_payment_checkout
 from services.payments.currency_rates import format_for_user, get_rub_rate, pick_currency, to_rub
+from services.payments.limits import payment_limit_error
 from services.payments.owner_refs import payment_order_id, payment_owner_token
 from services.payments.payment_links import register_payment_creator
 from settings.buttons import (
@@ -57,13 +58,6 @@ router = Router()
 
 
 PLATEGA_API_URL = "https://app.platega.io/transaction/process"
-
-PLATEGA_MIN_AMOUNTS: dict[str, int] = {
-    "sbp": 10,
-    "cards": 10,
-    "int": 1,
-    "crypto": 1,
-}
 
 
 class ReplenishBalancePlatega(StatesGroup):
@@ -242,18 +236,6 @@ async def handle_custom_amount_input(message: types.Message, state: FSMContext, 
         if user_amount <= 0:
             raise ValueError
 
-        min_amount = PLATEGA_MIN_AMOUNTS.get(method_name, 10)
-        if currency == "USD":
-            min_amount = 1
-        currency_symbol = "$" if currency == "USD" else "₽"
-
-        if user_amount < min_amount:
-            await edit_or_send_message(
-                target_message=message,
-                text=f"❌ Минимальная сумма для оплаты через Platega — {currency_symbol}{min_amount}.",
-                reply_markup=balance_fallback_kb(),
-            )
-            return
     except Exception:
         await edit_or_send_message(
             target_message=message,
@@ -269,6 +251,8 @@ async def handle_custom_amount_input(message: types.Message, state: FSMContext, 
         async with aiohttp.ClientSession(timeout=timeout) as session_http:
             amount_rub = int(await to_rub(user_amount, "USD", session=session_http))
 
+    if await reject_payment_amount(message, method["provider_key"], amount_rub):
+        return
     await state.update_data(amount=amount_rub)
     payment_url = await generate_platega_payment_link(amount_rub, TelegramId(message.from_user.id), method, session)
 
@@ -316,7 +300,9 @@ async def process_amount_selection(callback_query: types.CallbackQuery, state: F
         )
         return
 
-    method_name = next((p.removeprefix("platega_") for p in prefixes if callback_query.data.startswith(f"{p}_amount|")), None)
+    method_name = next(
+        (p.removeprefix("platega_") for p in prefixes if callback_query.data.startswith(f"{p}_amount|")), None
+    )
     method = PLATEGA_METHODS.get(method_name) if method_name else None
 
     if not method or not _platega_method_enabled(method):
@@ -327,14 +313,7 @@ async def process_amount_selection(callback_query: types.CallbackQuery, state: F
         )
         return
 
-    min_amount = PLATEGA_MIN_AMOUNTS.get(method_name, 10)
-    if amount < min_amount:
-        symbol = "$" if method["currency"] == "USD" else "₽"
-        await edit_or_send_message(
-            target_message=callback_query.message,
-            text=f"❌ Минимальная сумма для оплаты через Platega — {symbol}{min_amount}.",
-            reply_markup=balance_fallback_kb(),
-        )
+    if await reject_payment_amount(callback_query.message, method["provider_key"], amount):
         return
 
     await state.update_data(amount=amount)
@@ -352,9 +331,7 @@ async def process_amount_selection(callback_query: types.CallbackQuery, state: F
 
     tg_id = TelegramId(callback_query.from_user.id)
     language_code = await _get_user_language(session, tg_id)
-    amount_text = await format_for_user(
-        session, tg_id, float(amount), language_code, force_currency=method["currency"]
-    )
+    amount_text = await format_for_user(session, tg_id, float(amount), language_code, force_currency=method["currency"])
 
     await edit_or_send_message(
         target_message=callback_query.message,
@@ -525,10 +502,8 @@ def _create_link_factory(method_name: str):
         if amount_int <= 0:
             raise ValueError("Сумма должна быть больше нуля")
 
-        min_amount = PLATEGA_MIN_AMOUNTS.get(method_name, 10)
-        if amount_int < min_amount:
-            symbol = "$" if method["currency"] == "USD" else "₽"
-            raise ValueError(f"Минимальная сумма Platega — {symbol}{min_amount}")
+        if error := payment_limit_error(method["provider_key"], amount):
+            raise ValueError(error)
 
         invoice = await _create_platega_invoice(
             amount_int,

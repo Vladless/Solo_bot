@@ -98,9 +98,11 @@ async def send_push_notification(
         logger.warning("[WebPush] Небезопасный адрес подписки отклонён")
         return "dead"
 
+    from database.web_notifications import notification_text
+
     payload = json.dumps({
-        "title": title,
-        "body": body,
+        "title": notification_text(title or "", stored=True),
+        "body": notification_text(body or "", stored=True),
         "url": url,
         "tag": tag,
     })

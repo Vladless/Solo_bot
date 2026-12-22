@@ -9,6 +9,7 @@ from database.models import Key, KeyPanelCleanup, Server, Tariff, User
 from logger import logger
 from panels._3xui import delete_client, get_xui_instance
 from panels.remnawave_runtime import remnawave_api
+from services.hwid_limits import saved_device_limit, sync_user_limits
 from settings.config import REMNAWAVE_LOGIN, REMNAWAVE_PASSWORD, SUPERNODE
 
 
@@ -141,11 +142,6 @@ async def _restore_remnawave_placement(session, key: Key, server: dict) -> bool:
         traffic = key.selected_traffic_limit
     if traffic is None:
         traffic = getattr(tariff, "traffic_limit", 0)
-    devices = key.current_device_limit
-    if devices is None:
-        devices = key.selected_device_limit
-    if devices is None:
-        devices = getattr(tariff, "device_limit", 0)
     expiry = int(key.expiry_time or 0)
     if key.is_frozen and expiry <= int(datetime.now(UTC).timestamp() * 1000):
         expiry += int(datetime.now(UTC).timestamp() * 1000)
@@ -156,14 +152,15 @@ async def _restore_remnawave_placement(session, key: Key, server: dict) -> bool:
         if not await api.login(REMNAWAVE_LOGIN, REMNAWAVE_PASSWORD):
             return False
         return (
-            await api.update_user(
+            await sync_user_limits(
+                api,
                 uuid=key.client_id,
                 lookup_username=key.email,
                 status="DISABLED" if key.is_frozen else "ACTIVE",
                 expire_at=datetime.fromtimestamp(expiry / 1000, UTC).isoformat(),
                 active_user_inbounds=placement["active_user_inbounds"],
                 traffic_limit_bytes=int(traffic or 0) * 1024**3,
-                hwid_device_limit=int(devices or 0),
+                hwid_device_limit=saved_device_limit(key, tariff),
                 external_squad_uuid=placement.get("external_squad_uuid") or "",
             )
             is True

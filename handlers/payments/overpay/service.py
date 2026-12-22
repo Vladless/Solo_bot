@@ -17,16 +17,17 @@ from database.access.resolution import TelegramId
 from database.payments import resolve_payment_creation_owner
 from database.users import get_user_language as _get_user_language
 from handlers.payments.keyboards import (
-    balance_fallback_kb,
     build_amounts_keyboard,
     parse_amount_from_callback,
     pay_keyboard,
     payment_options_for_user,
+    reject_payment_amount,
 )
 from handlers.utils import edit_or_send_message
 from logger import logger
 from services.payments.checkout_snapshot import capture_payment_checkout
 from services.payments.currency_rates import format_for_user
+from services.payments.limits import payment_limit_error
 from services.payments.overpay.client import _build_ssl_context
 from services.payments.owner_refs import payment_owner_token
 from services.payments.payment_links import register_payment_creator
@@ -52,8 +53,6 @@ from settings.texts import (
 
 
 router = Router()
-
-OVERPAY_MIN_AMOUNT = 10
 
 
 class ReplenishBalanceOverpay(StatesGroup):
@@ -204,13 +203,6 @@ async def handle_custom_amount_input(message: types.Message, state: FSMContext, 
         user_amount = int(message.text.strip())
         if user_amount <= 0:
             raise ValueError
-        if user_amount < OVERPAY_MIN_AMOUNT:
-            await edit_or_send_message(
-                target_message=message,
-                text=f"❌ Минимальная сумма для оплаты — {OVERPAY_MIN_AMOUNT}₽.",
-                reply_markup=balance_fallback_kb(),
-            )
-            return
     except Exception:
         await edit_or_send_message(
             target_message=message,
@@ -219,6 +211,8 @@ async def handle_custom_amount_input(message: types.Message, state: FSMContext, 
         )
         return
 
+    if await reject_payment_amount(message, method["provider_key"], user_amount):
+        return
     await state.update_data(amount=user_amount)
     result = await generate_overpay_payment_link(user_amount, TelegramId(message.from_user.id), method, session)
     if not result:
@@ -270,12 +264,7 @@ async def process_amount_selection(callback_query: types.CallbackQuery, state: F
         )
         return
 
-    if amount < OVERPAY_MIN_AMOUNT:
-        await edit_or_send_message(
-            target_message=callback_query.message,
-            text=f"❌ Минимальная сумма для оплаты — {OVERPAY_MIN_AMOUNT}₽.",
-            reply_markup=balance_fallback_kb(),
-        )
+    if await reject_payment_amount(callback_query.message, method["provider_key"], amount):
         return
 
     await state.update_data(amount=amount)
@@ -520,7 +509,9 @@ async def get_overpay_order(order_id: str) -> dict | None:
             async with http_session.get(url, headers=headers) as resp:
                 if resp.status != 200:
                     text = await resp.text()
-                    logger.error(f"[Overpay] Не удалось получить заказ {order_id}: status={resp.status}, body={text[:300]}")
+                    logger.error(
+                        f"[Overpay] Не удалось получить заказ {order_id}: status={resp.status}, body={text[:300]}"
+                    )
                     return None
                 resp_json = await resp.json(content_type=None)
                 orders = resp_json.get("orders")
@@ -553,8 +544,8 @@ def _create_link_factory(method_name: str):
             raise ValueError("Способ оплаты Overpay недоступен")
 
         amount_int = int(amount)
-        if amount_int < OVERPAY_MIN_AMOUNT:
-            raise ValueError(f"Минимальная сумма — {OVERPAY_MIN_AMOUNT}₽")
+        if error := payment_limit_error(method["provider_key"], amount):
+            raise ValueError(error)
 
         result = await generate_overpay_payment_link(
             amount_int,

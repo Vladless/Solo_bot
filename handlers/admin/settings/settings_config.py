@@ -92,6 +92,7 @@ PAYMENT_PROVIDER_TITLES: Final[dict[str, str]] = {
     "PAYHOT_SBERPAY": "PayHOT SberPay",
     "PAYHOT_AUTOPAY": "PayHOT · автоплатёж карты / СБП",
     "PAYRED": PAYRED,
+    "WATA_CARDS": "WATA карты РФ · отдельный терминал",
 }
 
 PAYMENT_CASHBOX_TITLES: Final[dict[str, str]] = {
@@ -118,7 +119,7 @@ PAYMENT_CASHBOX_GROUPS: Final[dict[str, tuple[str, ...]]] = {
     "YOOMONEY": ("YOOMONEY",),
     "ROBOKASSA": ("ROBOKASSA",),
     "KASSAI": ("KASSAI_CARDS", "KASSAI_SBP", "KASSAI_AUTOPAY"),
-    "WATA": ("WATA_RU", "WATA_INT"),
+    "WATA": ("WATA_RU", "WATA_CARDS", "WATA_INT"),
     "PARITYPAY": ("PARITYPAY_SBP",),
     "PLATEGA": ("PLATEGA_SBP", "PLATEGA_CARDS", "PLATEGA_INT", "PLATEGA_CRYPTO"),
     "OVERPAY": ("OVERPAY_CARDS", "OVERPAY_SBP", "OVERPAY_AUTOPAY"),

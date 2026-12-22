@@ -4,10 +4,11 @@ from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from core.settings.payments_config import PAYMENTS_CONFIG
 from database import get_temporary_data
 from database.access.resolution import TelegramId
 from database.models import User
-from handlers.payments.keyboards import balance_fallback_kb
+from handlers.payments.keyboards import reject_payment_amount
 from handlers.utils import edit_or_send_message
 from logger import logger
 from services.payments.currency_rates import format_for_user
@@ -64,15 +65,10 @@ async def handle_custom_amount_input_heleket(
         )
         return
 
-    if amount < 10:
-        await edit_or_send_message(
-            target_message=message,
-            text="❌ Минимальная сумма для оплаты криптовалютой — 10₽ (≈0.1$).",
-            reply_markup=balance_fallback_kb(),
-        )
+    if await reject_payment_amount(message, "HELEKET", amount):
         return
 
-    enabled_methods = [m for m in HELEKET_METHODS.values() if m["enable"]]
+    enabled_methods = [m for m in HELEKET_METHODS.values() if PAYMENTS_CONFIG.get(m["provider_key"], False)]
     if not enabled_methods:
         await edit_or_send_message(
             target_message=message,

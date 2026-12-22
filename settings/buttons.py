@@ -208,3 +208,5 @@ PAYHOT_AUTOPAY_DELETE_METHOD = "Удалить способ оплаты PayHOT"
 PAYHOT_AUTOPAY_CANCEL_SUBSCRIPTION = "Отключить автопродление"
 PAYHOT_AUTOPAY_ENABLE_KEY = "Включить для {label}"
 PAYHOT_AUTOPAY_ENABLE = "Согласен, включить автопродление"
+
+WATA_CARDS = "WATA · Карты РФ"

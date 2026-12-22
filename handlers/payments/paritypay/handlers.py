@@ -4,10 +4,11 @@ from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from core.settings.payments_config import PAYMENTS_CONFIG
 from database import get_temporary_data
 from database.access.resolution import TelegramId
 from database.models import User
-from handlers.payments.keyboards import balance_fallback_kb
+from handlers.payments.keyboards import reject_payment_amount
 from handlers.utils import edit_or_send_message
 from logger import logger
 from services.payments.currency_rates import format_for_user
@@ -54,19 +55,14 @@ async def _handle_custom_amount_input_paritypay(
         return
 
     method = PARITYPAY_METHODS.get(method_name)
-    if not method or not method["enable"]:
+    if not method or not PAYMENTS_CONFIG.get(method["provider_key"], False):
         await edit_or_send_message(
             target_message=message,
             text="❌ Способ оплаты ParityPay временно недоступен.",
         )
         return
 
-    if amount < method["min_amount"]:
-        await edit_or_send_message(
-            target_message=message,
-            text=f"❌ Минимальная сумма для оплаты — {method['min_amount']}₽.",
-            reply_markup=balance_fallback_kb(),
-        )
+    if await reject_payment_amount(message, "PARITYPAY_SBP", amount):
         return
 
     try:

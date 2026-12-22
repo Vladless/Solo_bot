@@ -317,7 +317,9 @@ async def create_gift_for_user(
 
     check_provider_selection(body, required_amount)
     if required_amount > 0:
-        provider_id = str(body.provider_id or resolve_default_web_payment_provider() or "").strip().upper()
+        provider_id = (
+            str(body.provider_id or resolve_default_web_payment_provider(required_amount) or "").strip().upper()
+        )
         if operation_id or body.quote_token:
             if not body.provider_id:
                 provider_id = default_quoted_provider(provider_id, providers, get_web_link_provider_ids())

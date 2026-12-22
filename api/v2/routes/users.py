@@ -115,15 +115,26 @@ async def ban_user(
     user_ref: int = Path(..., description="users.id клиента"),
     identity=ADMIN_IDENTITY,
     session: AsyncSession = DATABASE_SESSION,
+    shadow: bool = False,
 ):
-    """Ставит ручной бан пользователю (блокирует доступ к боту)."""
+    """Блокирует бота или включает теневой бан в боте и кабинете."""
     await require_admin_action(session, identity, PERM_USER_BAN)
     u = await get_user_by_id(session, UserId(user_ref))
     if u is None:
         raise HTTPException(status_code=404, detail="Пользователь не найден")
+    if shadow and u.identity_id and u.identity_id == getattr(identity, "id", None):
+        raise HTTPException(400, detail="Нельзя применить теневой бан к своему аккаунту")
     existing = (await session.execute(select(ManualBan).where(ManualBan.user_id == u.id))).scalar_one_or_none()
+    reason = "shadow" if shadow else "manual"
+    now = datetime.now(UTC)
     if existing is None:
-        session.add(ManualBan(user_id=u.id, tg_id=u.tg_id, reason="manual", banned_by=None))
+        session.add(ManualBan(user_id=u.id, tg_id=u.tg_id, reason=reason, banned_by=getattr(identity, "tg_id", None)))
+    elif shadow or (existing.until is not None and existing.until.replace(tzinfo=UTC) <= now):
+        existing.reason = reason
+        existing.tg_id = u.tg_id
+        existing.banned_at = now
+        existing.banned_by = getattr(identity, "tg_id", None)
+        existing.until = None
     if public_tg_id(u.tg_id) is not None:
         defer_purge(session, cache_key("ban_status", u.tg_id))
     await record_admin_user_event(
@@ -131,6 +142,7 @@ async def ban_user(
         identity=identity,
         user_id=u.id,
         event_type="admin_user_banned",
+        metadata={"reason": reason} if shadow else None,
         path=f"/users/{u.id}/ban",
     )
     return {"banned": True}
@@ -241,7 +253,13 @@ async def user_card(
         await session.execute(select(func.count()).select_from(Gift).where(Gift.sender_user_id == u.id))
     ).scalar() or 0
 
-    ban = (await session.execute(select(ManualBan).where(ManualBan.user_id == u.id).limit(1))).scalar_one_or_none()
+    ban = (
+        await session.execute(
+            select(ManualBan)
+            .where(ManualBan.user_id == u.id, or_(ManualBan.until.is_(None), ManualBan.until > datetime.now(UTC)))
+            .limit(1)
+        )
+    ).scalar_one_or_none()
 
     invited_count = (
         await session.execute(select(func.count()).select_from(Referral).where(Referral.referrer_user_id == u.id))

@@ -3,6 +3,7 @@ from math import ceil
 from database.servers import get_servers
 from database.users import get_balance, get_trial
 from services.cluster_access import is_server_configured, resolve_tariff_servers
+from services.hwid_limits import sync_user_limits
 from services.payments import record_paid_purchase
 from settings.config import SUPERNODE, TRIAL_TIME_DISABLE
 from settings.texts import INSUFFICIENT_FUNDS_MSG, TRIAL_ALREADY_USED_MSG, TRIAL_UNAVAILABLE_MSG
@@ -227,7 +228,8 @@ async def finalize_key_creation(
                 user_data["externalSquadUuid"] = tariff["external_squad"]
 
             if same_api and old_panel_type == "remnawave":
-                updated = await remna.update_user(
+                updated = await sync_user_limits(
+                    remna,
                     uuid=client_id,
                     lookup_username=email,
                     expire_at=expire_at,

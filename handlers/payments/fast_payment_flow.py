@@ -30,8 +30,12 @@ from logger import logger
 from middlewares.session import operation_session
 from services.coupons import apply_fixed_coupon
 from services.errors import ServiceError
+from services.payments.limits import payment_limit_error
 from services.payments.providers import get_provider_menu_currency, get_providers_with_hooks, sort_provider_names
-from settings import buttons as btn
+from settings import (
+    buttons as btn,
+    texts,
+)
 from settings.cache_config import COUPON_ATTEMPTS_PER_MINUTE
 from settings.config import TRIBUTE_LINK, USE_NEW_PAYMENT_FLOW
 from settings.texts import (
@@ -77,11 +81,34 @@ def _configured_fast_providers(providers_map: dict) -> list[str]:
         configured.append("PAYHOT_AUTOPAY")
     if USE_NEW_PAYMENT_FLOW and (providers_map.get("KASSA2328") or {}).get("enabled") and "KASSA2328" not in configured:
         configured.append("KASSA2328")
+    if (
+        "WATA_RU" in configured
+        and "WATA_CARDS" not in configured
+        and (providers_map.get("WATA_CARDS") or {}).get("enabled")
+    ):
+        configured.append("WATA_CARDS")
     if USE_NEW_PAYMENT_FLOW:
         for provider in ("PAYHOT_CARDS", "PAYHOT_SBP", "PAYHOT_SBERPAY", "PAYRED"):
             if (providers_map.get(provider) or {}).get("enabled") and provider not in configured:
                 configured.append(provider)
     return configured
+
+
+def _eligible_providers(providers_map: dict, amount) -> list[str]:
+    """Отбирает кассы до показа меню и автоматического перехода."""
+    return [name for name in _configured_fast_providers(providers_map) if not payment_limit_error(name, amount)]
+
+
+async def _show_payment_error(message, error: str | None = None) -> None:
+    """Предлагает выйти из оплаты без создания счёта."""
+    keyboard = InlineKeyboardBuilder().row(InlineKeyboardButton(text=btn.MAIN_MENU, callback_data="profile"))
+    if balance_topup_enabled():
+        keyboard.row(InlineKeyboardButton(text=btn.BALANCE, callback_data="balance"))
+    await edit_or_send_message(
+        target_message=message,
+        text=error or getattr(texts, "PAYMENT_NO_METHODS", "Для этой суммы нет доступных способов оплаты."),
+        reply_markup=keyboard.as_markup(),
+    )
 
 
 def _checkout_cashback(temp_key: str, payload: dict, shortfall: int | None) -> str:
@@ -200,6 +227,10 @@ async def _run_provider_flow(
     providers_map = await get_providers_with_hooks(payment_config)
     provider_upper = provider.upper()
     cfg = providers_map.get(provider_upper) or {}
+    error = payment_limit_error(provider_upper, required_amount)
+    if error or not cfg.get("enabled", True):
+        await _show_payment_error(callback_query.message, error)
+        return True
     fast_handler_name = cfg.get("fast")
     if not fast_handler_name:
         return False
@@ -280,7 +311,7 @@ async def try_fast_payment_flow(
     payment_config = await get_payment_providers_config()
     providers_map = await get_providers_with_hooks(payment_config)
 
-    configured_upper = _configured_fast_providers(providers_map)
+    configured_upper = _eligible_providers(providers_map, required_amount)
     configured_set = set(configured_upper)
 
     providers: list[str] = []
@@ -303,9 +334,6 @@ async def try_fast_payment_flow(
                 filtered.append(p_up)
         providers = filtered
 
-    if not providers and "TRIBUTE" not in configured_set:
-        return False
-
     tribute_cfg = providers_map.get("TRIBUTE") or {}
     tribute_link = (TRIBUTE_LINK or "").strip()
     tribute_enabled = "TRIBUTE" in configured_set and tribute_cfg.get("enabled", True) and bool(tribute_link)
@@ -313,15 +341,26 @@ async def try_fast_payment_flow(
     stars_cfg = providers_map.get("STARS") or {}
     stars_enabled_for_fast = "STARS" in configured_set and stars_cfg.get("fast") and stars_cfg.get("enabled", True)
 
+    if not providers and not tribute_enabled:
+        await _show_payment_error(callback_query.message)
+        return True
+
     if multicurrency_mode and not one_screen:
         show_stars = stars_enabled_for_fast
         show_tribute = tribute_enabled
-        if not providers and not show_tribute:
-            return False
 
         keyboard_original = build_currency_choice_kb(show_stars=show_stars, show_tribute=show_tribute)
 
-        rows = keyboard_original.export()
+        currencies = {get_provider_menu_currency(providers_map[name]) for name in providers}
+        rows = [
+            row
+            for row in keyboard_original.export()
+            if not any(
+                (button.callback_data or "").startswith("choose_payment_currency|")
+                and button.callback_data.split("|")[1] not in currencies
+                for button in row
+            )
+        ]
         profile_row = None
         kept_rows: list[list[InlineKeyboardButton]] = []
 
@@ -673,7 +712,7 @@ async def fastflow_apply_coupon(message: Message, state: FSMContext, session: An
     not_found_text = "Купон не найден"
     not_applicable_text = "Купон не применим к текущей сумме"
     days_coupon_text = "Это купон на дни подписки — активируйте его в меню «Купон», он продлит активный ключ."
-    no_methods_text = "Нет доступных способов оплаты"
+    no_methods_text = getattr(texts, "PAYMENT_NO_METHODS", "Для этой суммы нет доступных способов оплаты.")
     too_many_tries_text = "Слишком много попыток. Попробуйте через минуту."
 
     back_markup = (
@@ -796,7 +835,7 @@ async def fastflow_apply_coupon(message: Message, state: FSMContext, session: An
     payment_config = await get_payment_providers_config()
     providers_map = await get_providers_with_hooks(payment_config)
 
-    configured_upper = _configured_fast_providers(providers_map)
+    configured_upper = _eligible_providers(providers_map, required_amount_new)
     configured_set = set(configured_upper)
 
     providers: list[str] = []
@@ -826,6 +865,16 @@ async def fastflow_apply_coupon(message: Message, state: FSMContext, session: An
     stars_cfg = providers_map.get("STARS") or {}
     stars_enabled_for_fast = "STARS" in configured_set and stars_cfg.get("fast") and stars_cfg.get("enabled", True)
 
+    await state.update_data(fastflow_providers=providers)
+    if not providers and not tribute_enabled:
+        await message.answer(
+            no_methods_text,
+            reply_markup=InlineKeyboardBuilder()
+            .row(InlineKeyboardButton(text=btn.MAIN_MENU, callback_data="profile"))
+            .as_markup(),
+        )
+        return
+
     lead_text = await shortfall_lead_text(
         session,
         tg_id,
@@ -836,7 +885,16 @@ async def fastflow_apply_coupon(message: Message, state: FSMContext, session: An
     if multicurrency_mode and not one_screen:
         keyboard_original = build_currency_choice_kb(show_stars=stars_enabled_for_fast, show_tribute=tribute_enabled)
 
-        rows = keyboard_original.export()
+        currencies = {get_provider_menu_currency(providers_map[name]) for name in providers}
+        rows = [
+            row
+            for row in keyboard_original.export()
+            if not any(
+                (button.callback_data or "").startswith("choose_payment_currency|")
+                and button.callback_data.split("|")[1] not in currencies
+                for button in row
+            )
+        ]
         profile_row = None
         kept_rows: list[list[InlineKeyboardButton]] = []
 
@@ -863,10 +921,6 @@ async def fastflow_apply_coupon(message: Message, state: FSMContext, session: An
             f"{lead_text}\n\n{coupon_text}\n\n{FAST_PAY_CHOOSE_CURRENCY}",
             reply_markup=keyboard.as_markup(),
         )
-        return
-
-    if not providers and not tribute_enabled:
-        await message.answer(no_methods_text)
         return
 
     keyboard = InlineKeyboardBuilder()
@@ -919,6 +973,7 @@ async def choose_payment_currency(callback_query: CallbackQuery, state: FSMConte
             provider_upper
             for provider_upper in (p.upper() for p in providers)
             if get_provider_menu_currency(providers_map.get(provider_upper) or {}) == currency
+            and not payment_limit_error(provider_upper, data.get("required_amount"))
             and (providers_map.get(provider_upper) or {}).get("fast")
             and (providers_map.get(provider_upper) or {}).get("enabled", True)
         ],

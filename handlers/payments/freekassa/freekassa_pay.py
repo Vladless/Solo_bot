@@ -29,9 +29,10 @@ from database.access.resolution import TelegramId, UserId
 from database.payments import resolve_payment_creation_owner
 from handlers.payments.access import balance_topup_enabled
 from handlers.payments.constants import ALLOWED_TEMP_PAYMENT_STATES
-from services.payments.checkout_snapshot import capture_payment_checkout
+from handlers.payments.keyboards import reject_payment_amount
 from handlers.utils import edit_or_send_message
 from logger import logger
+from services.payments.checkout_snapshot import capture_payment_checkout
 from services.payments.owner_refs import parse_payment_owner, payment_owner_token
 from services.payments.payment_links import register_payment_creator
 from settings.buttons import BACK, PAY_2
@@ -163,6 +164,8 @@ async def process_amount_selection(
         )
         return
 
+    if await reject_payment_amount(callback_query.message, "FREEKASSA", amount):
+        return
     await state.update_data(amount=amount)
     logger.info(f"User {callback_query.message.chat.id} selected amount: {amount}.")
 
@@ -340,6 +343,8 @@ async def handle_custom_amount_input(
             )
             return
 
+        if await reject_payment_amount(target_message, "FREEKASSA", amount):
+            return
         order_id = f"order_{payment_owner_token(payment_owner)}_{int(amount)}_{uuid.uuid4().hex}"
         metadata = await capture_payment_checkout(session, payment_owner)
         payment_url = generate_payment_link(amount, order_id, tg_id)

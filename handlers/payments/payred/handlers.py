@@ -8,7 +8,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from database.access.resolution import TelegramId
 from handlers.payments.constants import ALLOWED_TEMP_PAYMENT_STATES
-from handlers.payments.keyboards import back_keyboard, build_amounts_keyboard, pay_keyboard, payment_options_for_user
+from handlers.payments.keyboards import (
+    back_keyboard,
+    build_amounts_keyboard,
+    pay_keyboard,
+    payment_options_for_user,
+    reject_payment_amount,
+)
 from handlers.utils import edit_or_send_message
 from logger import logger
 from services.payments.payred import service
@@ -38,6 +44,8 @@ async def _show_invoice(
     message: Message, session: AsyncSession, user_ref: TelegramId, amount: Decimal, *, checkout: dict | None = None
 ) -> None:
     """Выставляет рублёвый счёт с оплатой криптовалютой."""
+    if await reject_payment_amount(message, "PAYRED", amount):
+        return
     back = "fastflow_back" if checkout else "pay_payred"
     try:
         url, _ = await service.create_link(

@@ -70,23 +70,12 @@ if PROVIDERS.get("CRYPTOBOT", {}).get("enabled"):
     router.include_router(cryptobot_router)
 if PROVIDERS.get("STARS", {}).get("enabled"):
     router.include_router(stars_router)
-if PROVIDERS.get("KASSAI_CARDS", {}).get("enabled") or PROVIDERS.get("KASSAI_SBP", {}).get("enabled"):
-    router.include_router(kassai_router)
-if PROVIDERS.get("HELEKET", {}).get("enabled"):
-    router.include_router(heleket_router)
-if PROVIDERS.get("WATA_RU", {}).get("enabled") or PROVIDERS.get("WATA_INT", {}).get("enabled"):
-    router.include_router(wata_router)
-if PROVIDERS.get("PARITYPAY_SBP", {}).get("enabled"):
-    router.include_router(paritypay_router)
-if PROVIDERS.get("OVERPAY_CARDS", {}).get("enabled") or PROVIDERS.get("OVERPAY_SBP", {}).get("enabled"):
-    router.include_router(overpay_router)
-if (
-    PROVIDERS.get("PLATEGA_SBP", {}).get("enabled")
-    or PROVIDERS.get("PLATEGA_CARDS", {}).get("enabled")
-    or PROVIDERS.get("PLATEGA_INT", {}).get("enabled")
-    or PROVIDERS.get("PLATEGA_CRYPTO", {}).get("enabled")
-):
-    router.include_router(platega_router)
+router.include_router(kassai_router)
+router.include_router(heleket_router)
+router.include_router(wata_router)
+router.include_router(paritypay_router)
+router.include_router(overpay_router)
+router.include_router(platega_router)
 
 router.include_router(tribute_router)
 router.include_router(gift_router)

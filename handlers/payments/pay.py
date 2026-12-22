@@ -25,6 +25,7 @@ from hooks.hook_buttons import insert_hook_buttons
 from hooks.hooks import run_hooks
 from services.formatting import cashback_history_purpose
 from services.payments.currency_rates import format_for_user
+from services.payments.limits import provider_label
 from services.payments.providers import get_provider_menu_currency, get_providers_with_hooks
 from settings import buttons as btn
 from settings.config import DONATIONS_ENABLE, TRIBUTE_LINK
@@ -115,13 +116,13 @@ async def handle_pay(callback_query: CallbackQuery, state: FSMContext, session: 
             continue
         if key == "TRIBUTE":
             continue
-        text = getattr(btn, key, key)
+        text = provider_label(key, getattr(btn, key, key))
         builder.row(InlineKeyboardButton(text=text, callback_data=cfg["value"]))
 
     if tribute_enabled:
         builder.row(
             InlineKeyboardButton(
-                text=getattr(btn, "TRIBUTE", "TRIBUTE"),
+                text=provider_label("TRIBUTE", getattr(btn, "TRIBUTE", "TRIBUTE")),
                 url=tribute_link,
             )
         )
@@ -151,7 +152,7 @@ async def _build_pay_menu_for_currency(currency: str) -> InlineKeyboardBuilder:
             continue
         if get_provider_menu_currency(cfg) != currency:
             continue
-        text = getattr(btn, key, key)
+        text = provider_label(key, getattr(btn, key, key))
         builder.row(InlineKeyboardButton(text=text, callback_data=cfg["value"]))
     return builder
 

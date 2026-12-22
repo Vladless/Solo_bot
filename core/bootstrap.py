@@ -15,6 +15,7 @@ from .settings.money_config import MONEY_CONFIG, load_money_config, update_money
 from .settings.notifications_config import NOTIFICATIONS_CONFIG, load_notifications_config, update_notifications_config
 from .settings.overpay_autopay_config import load_overpay_autopay_config
 from .settings.payhot_autopay_config import load_payhot_autopay_config
+from .settings.payment_limits import load_payment_limits
 from .settings.payments_config import PAYMENTS_CONFIG, load_payments_config, update_payments_config
 from .settings.providers_order_config import PROVIDERS_ORDER, load_providers_order, update_providers_order
 from .settings.remnawave_config import REMNAWAVE_CONFIG, load_remnawave_config, update_remnawave_config
@@ -35,6 +36,7 @@ async def bootstrap() -> None:
         await load_notifications_config(session)
         await load_modes_config(session)
         await load_payments_config(session)
+        await load_payment_limits(session)
         await load_yookassa_config(session)
         await load_yookassa_autopay_config(session)
         await load_kassai_autopay_config(session)

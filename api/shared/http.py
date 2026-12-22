@@ -22,13 +22,14 @@ def resolve_public_base_url(request: Request) -> str:
     return str(request.base_url).rstrip("/")
 
 
-def resolve_default_web_payment_provider() -> str | None:
+def resolve_default_web_payment_provider(amount_rub: int | float | None = None) -> str | None:
     """Касса по умолчанию для оплат с сайта: первая включённая из списка веб-провайдеров."""
     from core.bootstrap import PAYMENTS_CONFIG
+    from services.payments.limits import payment_limit_error
     from services.payments.providers import get_web_link_provider_ids, is_provider_enabled
 
     ids = get_web_link_provider_ids()
     for provider_id in ids:
-        if is_provider_enabled(provider_id, PAYMENTS_CONFIG):
+        if is_provider_enabled(provider_id, PAYMENTS_CONFIG) and not payment_limit_error(provider_id, amount_rub):
             return provider_id
-    return ids[0] if ids else None
+    return ids[0] if ids and amount_rub is None else None

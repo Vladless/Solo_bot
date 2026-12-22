@@ -419,7 +419,9 @@ async def user_key_apply_addons(
     if not email or not server_id:
         raise HTTPException(status_code=400, detail="Некорректные данные подписки")
     if required_amount > 0:
-        provider_id = str(body.provider_id or resolve_default_web_payment_provider() or "").strip().upper()
+        provider_id = (
+            str(body.provider_id or resolve_default_web_payment_provider(required_amount) or "").strip().upper()
+        )
         if not provider_id:
             raise HTTPException(status_code=503, detail="Нет доступных провайдеров оплаты")
         base_url = resolve_public_base_url(request)

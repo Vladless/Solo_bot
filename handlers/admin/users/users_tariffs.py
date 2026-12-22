@@ -334,7 +334,6 @@ async def handle_user_renew_confirm(
 
     new_expiry_time = int(key_obj.expiry_time or 0) or int(datetime.now(UTC).timestamp() * 1000)
 
-    await reset_key_tariff_state(session, user_id, email, tariff_id)
     await release_session_early(session)
 
     try:
@@ -359,7 +358,9 @@ async def handle_user_renew_confirm(
 
     await state.clear()
 
-    if not ok:
+    if ok:
+        await reset_key_tariff_state(session, user_id, email, tariff_id)
+    else:
         await callback_query.message.answer(
             menu_text("Тариф клиента", "❌ Не удалось обновить подписку на серверах (renew).")
         )
@@ -655,7 +656,6 @@ async def handle_cfg_renew_apply(callback_query: CallbackQuery, session: AsyncSe
 
     new_expiry_time = int(key_obj.expiry_time or 0) or int(datetime.now(UTC).timestamp() * 1000)
 
-    await save_key_tariff_selection(session, user_id, email, tariff_id, selected_devices, selected_traffic_gb)
     await release_session_early(session)
 
     try:
@@ -666,7 +666,9 @@ async def handle_cfg_renew_apply(callback_query: CallbackQuery, session: AsyncSe
             new_expiry_time=new_expiry_time,
             total_gb=int(selected_traffic_gb or 0),
             session=session,
-            hwid_device_limit=int(selected_devices or 0),
+            hwid_device_limit=int(selected_devices)
+            if selected_devices is not None
+            else int((new_tariff or {}).get("device_limit") or 0),
             reset_traffic=False,
             target_subgroup=new_subgroup,
             old_subgroup=old_subgroup,
@@ -680,7 +682,9 @@ async def handle_cfg_renew_apply(callback_query: CallbackQuery, session: AsyncSe
 
     await state.clear()
 
-    if not ok:
+    if ok:
+        await save_key_tariff_selection(session, user_id, email, tariff_id, selected_devices, selected_traffic_gb)
+    else:
         await callback_query.message.answer(
             menu_text("Тариф клиента", "❌ Не удалось обновить подписку на серверах (renew).")
         )

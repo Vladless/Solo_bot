@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Any
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.executor import run_io
-from core.redis_cache import cache_delete, cache_delete_pattern, cache_get, cache_key, cache_set
+from core.redis_cache import cache_delete, cache_delete_pattern, cache_get, cache_key, cache_set, close_loop_client
 from database import get_servers
 from logger import logger
 from settings.cache_config import (
@@ -175,6 +175,7 @@ def _run_with_api_in_thread(
                 loop.run_until_complete(api.aclose())
             except Exception:
                 pass
+        loop.run_until_complete(close_loop_client())
         loop.close()
 
 

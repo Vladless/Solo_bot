@@ -55,6 +55,9 @@ async def get_session(request: Request = None) -> AsyncGenerator[AsyncSession, N
             from database.cache_purge import flush_purges
 
             await flush_purges(session)
+        except idsess.SessionUnavailableError:
+            await session.rollback()
+            raise HTTPException(status_code=401, detail="Unauthorized") from None
         except Exception:
             await session.rollback()
             raise

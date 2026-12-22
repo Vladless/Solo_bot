@@ -415,7 +415,7 @@ async def create_link(
         legacy_user_ref=billing_user_ref,
         amount=body.amount,
         currency=body.currency or "RUB",
-        provider_id=body.provider_id or resolve_default_web_payment_provider() or "",
+        provider_id=body.provider_id or resolve_default_web_payment_provider(body.amount) or "",
         provider_input=body.provider_input,
         success_url=str(body.success_url or "").strip() or f"{base_url}/payment-success",
         failure_url=str(body.failure_url or "").strip() or f"{base_url}/payment-failure",

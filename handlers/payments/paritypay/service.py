@@ -13,22 +13,24 @@ from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from core.settings.payments_config import PAYMENTS_CONFIG
 from database import register_pending_payment
 from database.access.resolution import TelegramId
 from database.payments import resolve_payment_creation_owner
-from services.payments.checkout_snapshot import capture_payment_checkout
 from database.users import get_user_language
 from handlers.payments.access import balance_topup_enabled
 from handlers.payments.keyboards import (
-    balance_fallback_kb,
     build_amounts_keyboard,
     parse_amount_from_callback,
     pay_keyboard,
     payment_options_for_user,
+    reject_payment_amount,
 )
 from handlers.utils import edit_or_send_message
 from logger import logger
+from services.payments.checkout_snapshot import capture_payment_checkout
 from services.payments.currency_rates import format_for_user
+from services.payments.limits import payment_limit_error
 from services.payments.owner_refs import payment_owner_token
 from services.payments.payment_links import register_payment_creator
 from settings.buttons import BACK, PARITYPAY_SBP, PAY_2
@@ -39,7 +41,6 @@ from settings.config import (
     PARITYPAY_FAIL_URL,
     PARITYPAY_SHOP_ID,
     PARITYPAY_SUCCESS_URL,
-    PROVIDERS_ENABLED,
 )
 from settings.texts import (
     PARITYPAY_PAYMENT_MESSAGE,
@@ -59,11 +60,10 @@ class ReplenishBalanceParityPay(StatesGroup):
 
 PARITYPAY_METHODS = {
     "sbp": {
-        "enable": PROVIDERS_ENABLED.get("PARITYPAY_SBP", False),
+        "provider_key": "PARITYPAY_SBP",
         "service": "sbp",
         "button": PARITYPAY_SBP,
         "desc": PARITYPAY_SBP_DESCRIPTION,
-        "min_amount": 10,
     },
 }
 
@@ -95,7 +95,7 @@ async def process_callback_pay_paritypay(
 
         if method_name:
             method = PARITYPAY_METHODS.get(method_name)
-            if not method or not method["enable"]:
+            if not method or not PAYMENTS_CONFIG.get(method["provider_key"], False):
                 await edit_or_send_message(
                     target_message=callback_query.message,
                     text="Ошибка: выбранный способ оплаты недоступен.",
@@ -128,7 +128,7 @@ async def process_callback_pay_paritypay(
 
         builder = InlineKeyboardBuilder()
         for name, method in PARITYPAY_METHODS.items():
-            if method["enable"]:
+            if PAYMENTS_CONFIG.get(method["provider_key"], False):
                 builder.row(InlineKeyboardButton(text=method["button"], callback_data=f"paritypay_method|{name}"))
         builder.row(InlineKeyboardButton(text=BACK, callback_data="balance" if balance_topup_enabled() else "profile"))
 
@@ -151,7 +151,7 @@ async def process_callback_pay_paritypay(
 async def process_method_selection(callback_query: types.CallbackQuery, state: FSMContext, session: AsyncSession):
     method_name = callback_query.data.split("|")[1]
     method = PARITYPAY_METHODS.get(method_name)
-    if not method or not method["enable"]:
+    if not method or not PAYMENTS_CONFIG.get(method["provider_key"], False):
         await edit_or_send_message(
             target_message=callback_query.message,
             text="Ошибка: выбранный способ оплаты недоступен.",
@@ -201,7 +201,7 @@ async def handle_custom_amount_input(message: types.Message, state: FSMContext, 
     data = await state.get_data()
     method_name = data.get("paritypay_method")
     method = PARITYPAY_METHODS.get(method_name)
-    if not method or not method["enable"]:
+    if not method or not PAYMENTS_CONFIG.get(method["provider_key"], False):
         await edit_or_send_message(
             target_message=message,
             text="Ошибка: выбранный способ оплаты недоступен.",
@@ -213,13 +213,6 @@ async def handle_custom_amount_input(message: types.Message, state: FSMContext, 
         user_amount = int(message.text.strip())
         if user_amount <= 0:
             raise ValueError
-        if user_amount < method["min_amount"]:
-            await edit_or_send_message(
-                target_message=message,
-                text=f"❌ Минимальная сумма для оплаты — {method['min_amount']}₽.",
-                reply_markup=balance_fallback_kb(),
-            )
-            return
     except Exception:
         await edit_or_send_message(
             target_message=message,
@@ -228,6 +221,8 @@ async def handle_custom_amount_input(message: types.Message, state: FSMContext, 
         )
         return
 
+    if await reject_payment_amount(message, "PARITYPAY_SBP", user_amount):
+        return
     await state.update_data(amount=user_amount)
     payment_url = await generate_paritypay_payment_link(user_amount, TelegramId(message.from_user.id), method, session)
     if not payment_url:
@@ -271,7 +266,7 @@ async def _process_amount_selection(
         return
 
     method = PARITYPAY_METHODS.get(method_name)
-    if not method or not method["enable"]:
+    if not method or not PAYMENTS_CONFIG.get(method["provider_key"], False):
         await edit_or_send_message(
             target_message=callback_query.message,
             text="Ошибка: выбранный способ оплаты недоступен.",
@@ -279,16 +274,13 @@ async def _process_amount_selection(
         )
         return
 
-    if amount < method["min_amount"]:
-        await edit_or_send_message(
-            target_message=callback_query.message,
-            text=f"❌ Минимальная сумма для оплаты — {method['min_amount']}₽.",
-            reply_markup=balance_fallback_kb(),
-        )
+    if await reject_payment_amount(callback_query.message, "PARITYPAY_SBP", amount):
         return
 
     await state.update_data(amount=amount)
-    payment_url = await generate_paritypay_payment_link(amount, TelegramId(callback_query.from_user.id), method, session)
+    payment_url = await generate_paritypay_payment_link(
+        amount, TelegramId(callback_query.from_user.id), method, session
+    )
     if not payment_url:
         await edit_or_send_message(
             target_message=callback_query.message,
@@ -388,11 +380,11 @@ def _create_link_factory(method_name: str):
         if currency != "RUB":
             raise ValueError("ParityPay поддерживает только RUB")
         method = PARITYPAY_METHODS.get(method_name)
-        if not method or not method.get("enable"):
+        if not method or not PAYMENTS_CONFIG.get(method["provider_key"], False):
             raise ValueError("Способ оплаты ParityPay недоступен")
         amount_int = int(amount)
-        if amount_int < method["min_amount"]:
-            raise ValueError(f"Минимальная сумма — {method['min_amount']}₽")
+        if error := payment_limit_error("PARITYPAY_SBP", amount):
+            raise ValueError(error)
         order_id = _new_paritypay_order_id(tg_id)
         url = await generate_paritypay_payment_link(
             amount_int,

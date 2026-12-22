@@ -6,6 +6,7 @@ from database.access.resolution import UserId, panel_identity_fields, subscripti
 from database.cache_purge import flush_purges
 from database.keys import invalidate_key_details, invalidate_keys_list, lock_owned_key_for_operation
 from panels.remnawave_runtime import remnawave_api
+from services.hwid_limits import sync_user_limits
 from services.key_panel_cleanup import (
     key_placement_configuration,
     panel_server_snapshot,
@@ -141,7 +142,8 @@ async def _provision_location(
         if not await api.login(REMNAWAVE_LOGIN, REMNAWAVE_PASSWORD):
             raise HTTPException(status_code=502, detail="Не удалось авторизоваться в Remnawave")
         if same_api:
-            confirmed = await api.update_user(
+            confirmed = await sync_user_limits(
+                api,
                 uuid=key.client_id,
                 lookup_username=key.email,
                 expire_at=expire_at,

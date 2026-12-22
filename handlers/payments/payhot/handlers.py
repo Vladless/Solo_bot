@@ -12,7 +12,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from database.access.resolution import TelegramId
 from database.temporary_data import get_temporary_data
 from handlers.payments.constants import ALLOWED_TEMP_PAYMENT_STATES
-from handlers.payments.keyboards import back_keyboard, build_amounts_keyboard, pay_keyboard, payment_options_for_user
+from handlers.payments.keyboards import (
+    back_keyboard,
+    build_amounts_keyboard,
+    pay_keyboard,
+    payment_options_for_user,
+    reject_payment_amount,
+)
 from handlers.utils import edit_or_send_message
 from logger import logger
 from services.payments.currency_rates import format_for_user
@@ -205,6 +211,12 @@ async def _show_invoice(
         return False
     if not await _available_for(event, method_name, target_message=message, back=back):
         return False
+    if await reject_payment_amount(
+        message,
+        "PAYHOT_AUTOPAY" if (metadata or {}).get("autopay_consent") else f"PAYHOT_{method_name.upper()}",
+        amount,
+    ):
+        return False
     if method_name == "sberpay" and customer_phone is None:
         await _request_phone(
             event,
@@ -303,6 +315,7 @@ async def pay_payhot_start(callback: CallbackQuery, state: FSMContext, session: 
         text=texts.PAYHOT_PAYMENT_MENU_TITLE.format(method=METHOD_LABELS[method_name]),
         reply_markup=build_amounts_keyboard(
             prefix="payhot",
+            provider_id=f"PAYHOT_{method_name.upper()}",
             pattern=f"{{prefix}}_amount|{method_name}|{{price}}",
             back_cb="pay",
             custom_cb=f"payhot_custom|{method_name}",

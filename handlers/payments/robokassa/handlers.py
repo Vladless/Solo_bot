@@ -14,6 +14,7 @@ from handlers.payments.keyboards import (
     parse_amount_from_callback,
     pay_keyboard as build_pay_keyboard,
     payment_options_for_user,
+    reject_payment_amount,
 )
 from handlers.utils import edit_or_send_message
 from logger import logger
@@ -83,6 +84,8 @@ async def process_amount_selection(callback_query: types.CallbackQuery, state: F
         return
 
     tg_id = TelegramId(callback_query.from_user.id)
+    if await reject_payment_amount(callback_query.message, "ROBOKASSA", amount):
+        return
     url, _ = await create_and_store_robokassa_payment(session, tg_id, amount, "Пополнение баланса", inv_id=0)
 
     kb = build_pay_keyboard(
@@ -140,6 +143,8 @@ async def handle_custom_amount_input(
             return
 
     try:
+        if await reject_payment_amount(message, "ROBOKASSA", amount):
+            return
         url, _ = await create_and_store_robokassa_payment(session, tg_id, amount, "Пополнение баланса", inv_id=0)
 
         markup = InlineKeyboardMarkup(

@@ -58,7 +58,12 @@ def check_provider_selection(body: WebPaymentInput | None, amount_rub: int | flo
 
 async def check_invoice_input(invoice: PaymentLinkRequest) -> None:
     """Проверяет форму кассы до сохранения корзины и создания счёта."""
+    from services.payments.limits import payment_limit_error
     from services.payments.web_methods import validate_provider_input
+
+    error = payment_limit_error(invoice.provider_id.strip().upper(), invoice.amount, currency=invoice.currency)
+    if error:
+        raise HTTPException(400, detail=error)
 
     try:
         await validate_provider_input(
@@ -105,6 +110,7 @@ async def web_payment_providers(
 ) -> list[str]:
     """Отбирает включённые кассы веба с учётом подключённых модулей."""
     from core.settings.payhot_autopay_config import is_payhot_autopay_enabled
+    from services.payments.limits import payment_limit_error
     from services.payments.providers import get_providers_with_hooks
     from services.payments.web_methods import web_methods
 
@@ -114,6 +120,7 @@ async def web_payment_providers(
         name
         for name, cfg in providers.items()
         if name in web_links
+        and not payment_limit_error(name, amount_rub)
         and not (amount_rub and amount_rub % 1 and cfg.get("whole_rubles_only"))
         and (is_payhot_autopay_enabled() if name == "PAYHOT_AUTOPAY" else cfg.get("enabled"))
     ]

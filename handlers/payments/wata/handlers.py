@@ -7,7 +7,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from database import get_temporary_data
 from database.access.resolution import TelegramId
 from database.models import User
-from handlers.payments.keyboards import balance_fallback_kb
+from handlers.payments.keyboards import reject_payment_amount
 from handlers.utils import edit_or_send_message
 from logger import logger
 from services.payments.currency_rates import format_for_user
@@ -17,7 +17,6 @@ from settings.texts import DEFAULT_PAYMENT_MESSAGE
 from ..constants import ALLOWED_TEMP_PAYMENT_STATES
 from .service import (
     WATA_METHODS,
-    WATA_MIN_AMOUNTS,
     _wata_method_enabled,
     generate_wata_payment_link,
     process_callback_pay_wata,
@@ -27,6 +26,17 @@ from .service import (
 
 router = Router(name="wata_router")
 router.include_router(service_router)
+
+
+@router.callback_query(F.data == "pay_wata_cards", flags={"balance_topup": "checkout"})
+async def handle_pay_wata_cards(callback_query: types.CallbackQuery, state: FSMContext, session: AsyncSession):
+    """Открывает пополнение через отдельный карточный терминал."""
+    await process_callback_pay_wata(callback_query, state, session, method_name="cards")
+
+
+async def handle_custom_amount_input_wata_cards(event, session: AsyncSession):
+    """Передаёт сумму заказа карточному терминалу."""
+    await _handle_custom_amount_input_wata(event, session, "cards")
 
 
 @router.callback_query(F.data == "pay_wata_ru", flags={"balance_topup": "checkout"})
@@ -82,14 +92,7 @@ async def _handle_custom_amount_input_wata(
         )
         return
 
-    min_amount = WATA_MIN_AMOUNTS.get(method_name, 10)
-    if amount < min_amount:
-        symbol = "$" if method["currency"] == "USD" else "₽"
-        await edit_or_send_message(
-            target_message=message,
-            text=f"❌ Минимальная сумма для оплаты через WATA — {symbol}{min_amount}.",
-            reply_markup=balance_fallback_kb(),
-        )
+    if await reject_payment_amount(message, method["provider_key"], amount):
         return
 
     try:

@@ -55,6 +55,7 @@ from core.tasks.loop_tasks import (
 )
 from core.tasks.module_tasks import discover_module_loop_tasks
 from core.tasks.periodic_manager import periodic_task_manager
+from services.hwid_audit import hwid_audit_loop
 from services.key_panel_cleanup import key_panel_cleanup_loop
 from services.payments.payred.worker import reconcile_loop as payred_reconcile_loop
 
@@ -93,6 +94,7 @@ def register_periodic_tasks() -> None:
     periodic_task_manager.register_loop_task("mcp_approvals", cleanup_loop)
     periodic_task_manager.register_loop_task("blocked_drain", blocked_drain_loop)
     periodic_task_manager.register_loop_task("key_panel_cleanup", key_panel_cleanup_loop)
+    periodic_task_manager.register_loop_task("hwid_audit", hwid_audit_loop)
 
     if process_budget > 0:
         periodic_task_manager.register_process_loop_task("server_checks", server_checks_loop)
