@@ -46,6 +46,7 @@ from .users import (
 from .web import (
     WebBlock,
     WebCustomElementBuild,
+    WebDomain,
     WebErrorReport,
     WebFlow,
     WebFlowEvent,
@@ -129,6 +130,7 @@ __all__ = [
     "AuditEvent",
     "Admin",
     "Setting",
+    "WebDomain",
     "WebPage",
     "WebTheme",
     "WebBlock",

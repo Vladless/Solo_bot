@@ -168,9 +168,9 @@ async def login(
         logger.warning("[Site:Auth] Проверка частоты попыток входа сорвалась: {}", e)
     result = await idb.login_by_email(session, email, body.password, request=request)
     if not result:
-        from database.setup.web_admin_bootstrap import ensure_web_admin
-
         try:
+            from database.setup.web_admin_bootstrap import ensure_web_admin
+
             await ensure_web_admin(session)
             await session.flush()
             result = await idb.login_by_email(session, email, body.password, request=request)

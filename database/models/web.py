@@ -257,3 +257,14 @@ class WebFlow(DictLikeMixin, Base):
         self.edges = edges
         flag_modified(self, "nodes")
         flag_modified(self, "edges")
+
+
+class WebDomain(DictLikeMixin, Base):
+    """Домен витрины и схемы ранее назначенных ему оформлений."""
+
+    __tablename__ = "web_domains"
+
+    host = Column(String(253), primary_key=True)
+    pack_id = Column(String(64), nullable=False)
+    enabled = Column(Boolean, nullable=False, default=True)
+    designs = Column(JSONB, nullable=False, default=dict)

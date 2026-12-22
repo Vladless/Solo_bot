@@ -34,13 +34,22 @@ from settings.cache_config import AUTH_ACTOR_CACHE_TTL_SEC
 from settings.config import ADMIN_ID
 
 
-async def get_session() -> AsyncGenerator[AsyncSession, None]:
+async def get_session(request: Request = None) -> AsyncGenerator[AsyncSession, None]:
     try:
         await maybe_sync_runtime_configs()
     except Exception as exc:
         logger.debug("[Site] Не удалось подтянуть свежие настройки бота: {}", exc)
     async with async_session_maker() as session:
         try:
+            if request is not None:
+                from database.web_domains import bind_domain, request_domain
+
+                host = request_domain(request.headers.get("host", ""))
+                if host in (None, "host.docker.internal"):
+                    host = request_domain(request.headers.get("x-solo-site", ""))
+                request.state.site_host = host
+                if host and not await bind_domain(session, host):
+                    raise HTTPException(421, "Сайт отключён")
             yield session
             await session.commit()
             from database.cache_purge import flush_purges

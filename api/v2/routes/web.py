@@ -445,7 +445,7 @@ async def get_block_locations(
             return BlockLocationsResponse(locations=[])
         rev = await get_site_revision(session)
         digest = hashlib.sha256(",".join(wanted).encode()).hexdigest()
-        ckey = cache_key("web_block_locations_v2", digest, bucket, rev)
+        ckey = cache_key("web_block_locations_v2", session.info.get("site_schema", "primary"), digest, bucket, rev)
         cached = await cache_get(ckey)
         if isinstance(cached, dict):
             return BlockLocationsResponse.model_validate(cached)
@@ -716,7 +716,7 @@ async def get_web_page(
     from database.site_revision import get_site_revision
 
     rev = await get_site_revision(session)
-    ckey = cache_key("web_page", slug, variant or "", ab or "", rev)
+    ckey = cache_key("web_page", session.info.get("site_schema", "primary"), slug, variant or "", ab or "", rev)
     cached = await cache_get(ckey)
     if isinstance(cached, dict):
         return WebPageResponse.model_validate(cached)
@@ -817,7 +817,7 @@ async def get_web_page_theme(
     from database.site_revision import get_site_revision
 
     rev = await get_site_revision(session)
-    ckey = cache_key("web_page", "theme", slug, variant or "", rev)
+    ckey = cache_key("web_page", session.info.get("site_schema", "primary"), "theme", slug, variant or "", rev)
     cached = await cache_get(ckey)
     if isinstance(cached, dict):
         return WebPageThemeResponse.model_validate(cached)
@@ -3004,6 +3004,11 @@ async def uninstall_pack_route(
             "revision": revision,
             "usage": usage,
         }
+
+    from database.web_domains import assigned_hosts
+
+    if await assigned_hosts(session, pack_id):
+        raise HTTPException(409, "Набор назначен сайту. Сначала смените оформление в настройках сайтов")
 
     await session.execute(delete(WebPackRelease).where(WebPackRelease.pack_id == pack_id))
     try:

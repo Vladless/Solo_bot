@@ -1,6 +1,7 @@
 import hashlib
 import secrets
 
+from concurrent.futures import BrokenExecutor
 from datetime import timedelta
 
 from sqlalchemy import and_, delete, func, or_, select, text, update
@@ -319,7 +320,11 @@ async def login_by_email(
     if not identity:
         return None
     password_hash = identity.password_hash
-    if not await run_cpu(check_password, password, password_hash):
+    try:
+        valid = await run_cpu(check_password, password, password_hash)
+    except BrokenExecutor:
+        valid = await run_io(check_password, password, password_hash)
+    if not valid:
         return None
     identity = (await _lock_identities(session, identity.id)).get(identity.id)
     if identity is None or identity.email != email_clean or identity.password_hash != password_hash:

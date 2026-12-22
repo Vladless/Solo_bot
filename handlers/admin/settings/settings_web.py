@@ -14,9 +14,11 @@ from database import async_session_maker
 
 from ..panel.headers import menu_text, quote, section
 from ..panel.keyboard import AdminPanelCallback, build_admin_back_btn
+from . import settings_domains
 
 
 router = Router(name="admin_settings_web")
+router.include_router(settings_domains.router)
 
 
 class WebSettingsState(StatesGroup):
@@ -24,7 +26,11 @@ class WebSettingsState(StatesGroup):
     waiting_for_node_status_interval = State()
 
 
-def build_settings_web_kb() -> InlineKeyboardBuilder:
+async def _web_markup(event: CallbackQuery | Message):
+    return build_settings_web_kb(show_domains=await settings_domains.full_admin(event)).as_markup()
+
+
+def build_settings_web_kb(*, show_domains: bool = False) -> InlineKeyboardBuilder:
     builder = InlineKeyboardBuilder()
 
     enabled = bool(WEB_CONFIG.get("WEB_ENABLED", False))
@@ -41,6 +47,8 @@ def build_settings_web_kb() -> InlineKeyboardBuilder:
             callback_data=AdminPanelCallback(action="settings_web_url").pack(),
         )
     )
+    if show_domains:
+        builder.row(settings_domains.domain_button("🌐 Домены", "list"))
     open_in_browser = bool(WEB_CONFIG.get("WEB_OPEN_IN_BROWSER", False))
     builder.row(
         InlineKeyboardButton(
@@ -123,7 +131,7 @@ def _web_settings_text() -> str:
 async def open_web_settings(callback: CallbackQuery) -> None:
     await callback.message.edit_text(
         text=_web_settings_text(),
-        reply_markup=build_settings_web_kb().as_markup(),
+        reply_markup=await _web_markup(callback),
     )
     await callback.answer()
 
@@ -140,7 +148,7 @@ async def toggle_web_enabled(callback: CallbackQuery) -> None:
     await callback.answer(status, show_alert=True)
     await callback.message.edit_text(
         text=_web_settings_text(),
-        reply_markup=build_settings_web_kb().as_markup(),
+        reply_markup=await _web_markup(callback),
     )
 
 
@@ -160,7 +168,7 @@ async def toggle_web_maintenance(callback: CallbackQuery) -> None:
     await callback.answer(status, show_alert=True)
     await callback.message.edit_text(
         text=_web_settings_text(),
-        reply_markup=build_settings_web_kb().as_markup(),
+        reply_markup=await _web_markup(callback),
     )
 
 
@@ -176,7 +184,7 @@ async def toggle_web_open_mode(callback: CallbackQuery) -> None:
     await callback.answer(status, show_alert=True)
     await callback.message.edit_text(
         text=_web_settings_text(),
-        reply_markup=build_settings_web_kb().as_markup(),
+        reply_markup=await _web_markup(callback),
     )
 
 
@@ -194,7 +202,7 @@ async def toggle_email_binding(callback: CallbackQuery) -> None:
     await callback.answer(status, show_alert=True)
     await callback.message.edit_text(
         text=_web_settings_text(),
-        reply_markup=build_settings_web_kb().as_markup(),
+        reply_markup=await _web_markup(callback),
     )
 
 
@@ -214,7 +222,7 @@ async def toggle_email_verification(callback: CallbackQuery) -> None:
     await callback.answer(status, show_alert=True)
     await callback.message.edit_text(
         text=_web_settings_text(),
-        reply_markup=build_settings_web_kb().as_markup(),
+        reply_markup=await _web_markup(callback),
     )
 
 
@@ -263,7 +271,7 @@ async def set_node_status_interval(message: Message, state: FSMContext) -> None:
     await state.clear()
     await message.answer(
         text=_web_settings_text(),
-        reply_markup=build_settings_web_kb().as_markup(),
+        reply_markup=await _web_markup(message),
     )
 
 
@@ -319,7 +327,7 @@ async def do_reset_site(callback: CallbackQuery, session=None) -> None:
         safe = html_escape(str(exc))[:2000]
         await callback.message.edit_text(
             text=menu_text("Сброс сайта", "❌ Сбросить не удалось.", section("⚠️ Ошибка", safe)),
-            reply_markup=build_settings_web_kb().as_markup(),
+            reply_markup=await _web_markup(callback),
         )
         return
 
@@ -331,7 +339,7 @@ async def do_reset_site(callback: CallbackQuery, session=None) -> None:
     )
     await callback.message.edit_text(
         text=text,
-        reply_markup=build_settings_web_kb().as_markup(),
+        reply_markup=await _web_markup(callback),
     )
 
 
@@ -353,5 +361,5 @@ async def set_web_url(message: Message, state: FSMContext) -> None:
     await state.clear()
     await message.answer(
         text=_web_settings_text(),
-        reply_markup=build_settings_web_kb().as_markup(),
+        reply_markup=await _web_markup(message),
     )

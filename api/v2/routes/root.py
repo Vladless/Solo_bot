@@ -178,7 +178,7 @@ async def site_config(session: AsyncSession = Depends(get_session)):
     from database.site_revision import get_site_revision
 
     rev = await get_site_revision(session)
-    trial_key = cache_key("trial_flow_ids", rev)
+    trial_key = cache_key("trial_flow_ids", session.info.get("site_schema", "primary"), rev)
     trial_flow_ids = await cache_get(trial_key)
     if not isinstance(trial_flow_ids, list):
         trial_flow_ids = []

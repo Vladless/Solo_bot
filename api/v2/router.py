@@ -7,6 +7,7 @@ from api.v2.routes import (
     auth,
     bonuses,
     coupons,
+    domains,
     flow_bookmark,
     flows,
     gifts,
@@ -103,6 +104,7 @@ router.include_router(modules.router, prefix="/api")
 router.include_router(management.router, prefix="/api/management", tags=["Management"])
 router.include_router(moderator_permissions.router, prefix="/api/management", tags=["Management"])
 router.include_router(settings.router, prefix="/api/settings", tags=["Settings"])
+router.include_router(domains.router)
 router.include_router(web.router, prefix="", tags=["Web"])
 router.include_router(pack_settings.router, tags=["Web"])
 router.include_router(pack_state.router, tags=["Web"])

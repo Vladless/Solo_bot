@@ -9,13 +9,13 @@
       "core/infra.cpython-312-x86_64-linux-gnu.so": "dc0a7ef09813843c6234e98f7dd2840c7c09045f3ad4a4b0d2c2871d7a1c1eb7",
       "core/rate_limit.cpython-312-x86_64-linux-gnu.so": "3412fdf97e890b85368758b2a9c9236146c573bed09e7af0e51519904c655ef8",
       "core/referral_rates.cpython-312-x86_64-linux-gnu.so": "a6a04e1f901c9e7ec273530b6249f2bb22ed628c0d1b1fd73ec38b333df1c07c",
-      "core/rpc.cpython-312-x86_64-linux-gnu.so": "9bf13818e4ffde41067a35afd51c479f360aa5be3ed2229aad48a1b0e06e912e",
+      "core/rpc.cpython-312-x86_64-linux-gnu.so": "8f195c1d9710f605e2cdbe88dda3c99e52844b22b6d33e18a5048d729bf7740f",
       "core/webhook_access_log.cpython-312-x86_64-linux-gnu.so": "65de577fc069010b6a12672c2915ef67bda7ae650aaf44ffd9039545f0dab88a",
       "core/webhook_check.cpython-312-x86_64-linux-gnu.so": "9f5774925e8ef8aadaff69eb9c6c9854b9adbe230922c1871cebc067d61f0f27",
       "handlers/payments/cryptobot/handlers.cpython-312-x86_64-linux-gnu.so": "c1c85e2a6422bc306ac7d515db795d56685f4b8fb313bc9843519d56924bb910",
       "handlers/payments/gifts/claim.cpython-312-x86_64-linux-gnu.so": "1068b80952ce7e7498d941e30537e465ecf14c4b31bc4ba1a41038ff8f281863",
       "handlers/payments/gifts/config.cpython-312-x86_64-linux-gnu.so": "4cf3f473f241a0c6ef165947a42fc1bc6d6abf12bb1172378840ab66abb680c4",
-      "handlers/payments/gifts/create.cpython-312-x86_64-linux-gnu.so": "bae837b19e0cbfee27f9c97644f6dc7dbaea1132f183ab7dc084bf9f89afce1c",
+      "handlers/payments/gifts/create.cpython-312-x86_64-linux-gnu.so": "630b0e91e477406a3fd96190c083d9b3e33ef579c05da97376aa98b9b8a03149",
       "handlers/payments/gifts/manage.cpython-312-x86_64-linux-gnu.so": "ad7e524e1a7e09b9429cb5a8f86979c4c327ed08035711e74f6b43b5e1cebf7b",
       "handlers/payments/gifts/router.cpython-312-x86_64-linux-gnu.so": "939bbf82fd8824fa3453195ea86583054f1233d08f71fff4d36ac432124ba555",
       "handlers/payments/gifts/runtime.cpython-312-x86_64-linux-gnu.so": "b9c0ca97c430314429903f2aee775c005fbb447d0b18ec82ab89f362217d33db",
@@ -47,5 +47,5 @@
       "services/payments/yoomoney/webhook.cpython-312-x86_64-linux-gnu.so": "7b297d457ae638ec70e45dce7e281aa8922a39b2fe64cab051948954f5aec442"
     }
   },
-  "signature": "d9c092caf57907eaa0edcd310dca00cc96c262cfc052804dd84a8b1c36625ad0e9ce433fc6b10d8c97f01eb4a8b77d55c08fc38c522c05825c0caee8917c7202"
+  "signature": "b98c938d8630e61b6e67c8fe41d529c1f27483f539d2dd7af47784f3922f4647578e834e5435db31b3b0da8278d4802b257913821c1cd81b15fe28870bf8b606"
 }

@@ -338,7 +338,7 @@ async def _apply_site(
 
     await session.flush()
     if record_install:
-        snapshot = await session.get(Setting, SITE_SNAPSHOT_SETTING_KEY)
+        snapshot = await session.get(Setting, _snapshot_key(session))
         snapshot.value = {
             **snapshot.value,
             "applied": {
@@ -443,6 +443,11 @@ async def store_pack_design(session: AsyncSession, pack_id: str, site: dict, met
 SITE_SNAPSHOT_SETTING_KEY = "site_snapshot:before_design"
 
 
+def _snapshot_key(session):
+    schema = session.info.get("site_schema")
+    return f"{SITE_SNAPSHOT_SETTING_KEY}:{schema}" if schema else SITE_SNAPSHOT_SETTING_KEY
+
+
 def _installed_pack_builds() -> dict:
     """Фиксирует версии и идентификаторы сборок, с которыми работал дизайн."""
     from services.web.packs import list_installed_packs
@@ -456,7 +461,7 @@ def _installed_pack_builds() -> dict:
 async def store_site_snapshot(session: AsyncSession, reason: str, *, builds: dict | None = None) -> dict:
     """Запоминает все варианты сайта до замены дизайна."""
     setting = (
-        await session.execute(select(Setting).where(Setting.key == SITE_SNAPSHOT_SETTING_KEY).with_for_update())
+        await session.execute(select(Setting).where(Setting.key == _snapshot_key(session)).with_for_update())
     ).scalar_one_or_none()
     site = {"_flows": await _capture_flows(session)}
     variants = (
@@ -496,7 +501,7 @@ async def store_site_snapshot(session: AsyncSession, reason: str, *, builds: dic
     if setting is None:
         session.add(
             Setting(
-                key=SITE_SNAPSHOT_SETTING_KEY,
+                key=_snapshot_key(session),
                 value=payload,
                 description="Снимок сайта перед установкой дизайна набора",
             )
@@ -508,7 +513,7 @@ async def store_site_snapshot(session: AsyncSession, reason: str, *, builds: dic
 
 
 async def load_site_snapshot(session: AsyncSession, *, for_update: bool = False) -> dict | None:
-    query = select(Setting).where(Setting.key == SITE_SNAPSHOT_SETTING_KEY)
+    query = select(Setting).where(Setting.key == _snapshot_key(session))
     if for_update:
         query = query.with_for_update()
     setting = (await session.execute(query)).scalar_one_or_none()

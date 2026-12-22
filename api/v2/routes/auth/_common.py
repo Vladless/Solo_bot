@@ -23,6 +23,14 @@ def build_login_response(identity) -> LoginResponse:
     )
 
 
+def site_callback_url(session: AsyncSession, configured: str) -> str:
+    """Сохраняет путь OAuth и использует только домен, добавленный администратором."""
+    host = session.info.get("site_host")
+    if not host:
+        return configured
+    return urlsplit(configured)._replace(scheme="https", netloc=host).geturl()
+
+
 def safe_return_path(return_to: str | None, default: str) -> str:
     raw = str(return_to or "")
     if re.search(r"[\\\x00-\x1f\x7f]", raw):
