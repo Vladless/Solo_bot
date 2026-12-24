@@ -3185,6 +3185,7 @@
         "forgotHref": "/forgot-password",
         "fineColSpan": 32,
         "fineRowSpan": 48,
+        "showForgotPassword": false,
         "forgotLabel": "Забыли пароль?",
         "hidePwLabel": "скрыть",
         "mobileOrder": 0,

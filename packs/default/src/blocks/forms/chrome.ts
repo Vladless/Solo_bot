@@ -150,6 +150,7 @@ export const DEFAULT_CHROME_FORMS: Record<string, PackForm> = {
       tab: "data",
       fields: [
         { kind: "boolean", key: "showPasswordLogin", label: { ru: "Вход по паролю", en: "Password login" }, default: true },
+        { kind: "boolean", key: "showForgotPassword", label: { ru: "Показывать восстановление пароля", en: "Show password recovery" }, default: false },
         { kind: "boolean", key: "showCodeLogin", label: { ru: "Вход по коду на e-mail", en: "Email code login" }, default: true },
         { kind: "boolean", key: "showTelegramLogin", label: { ru: "Telegram", en: "Telegram" }, default: true },
         { kind: "boolean", key: "showGoogleLogin", label: { ru: "Google", en: "Google" }, default: true },

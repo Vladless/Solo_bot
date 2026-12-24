@@ -582,7 +582,7 @@ export function DefaultLoginFormBlockView({ block, context, editMode }: TypedBlo
               }}>{remember ? "✓" : ""}</span>
               <span>{rememberLabel}</span>
             </label>
-            {forgotLabel.trim() ? (
+            {d.showForgotPassword === true && forgotLabel.trim() ? (
               <a
                 href={forgotHref}
                 onClick={(event) => { if (editMode) event.preventDefault(); }}

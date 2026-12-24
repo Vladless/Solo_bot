@@ -44,6 +44,7 @@ export const DEFAULT_EXTRA_BLOCKS: ElementDefinition[] = [
       showPwLabel: "показать",
       hidePwLabel: "скрыть",
       rememberLabel: "Запомнить",
+      showForgotPassword: false,
       forgotLabel: "Забыли пароль?",
       forgotHref: "/forgot-password",
       submitLabel: "Войти",
