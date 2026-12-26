@@ -555,7 +555,7 @@ DOCKER_BIND_HOST = "0.0.0.0"
 VENV_PYTHON = os.path.join(PROJECT_DIR, "venv", "bin", "python")
 SOLOBOT_CMD_PATH = "/usr/local/bin/solobot"
 SETTINGS_DIR = os.path.join(PROJECT_DIR, "settings")
-CLI_VERSION = "v1.3.3"
+CLI_VERSION = "v1.3.7"
 
 
 def _ensure_solobot_command() -> None:
@@ -974,6 +974,8 @@ def bootstrap_project_files(branch: str = "main", force: bool = False) -> bool:
     if os.path.exists(os.path.join(PROJECT_DIR, "modules")):
         rsync_cmd.insert(2, "--exclude=modules")
     rsync_cmd.insert(2, "--exclude=.git")
+    if os.path.isfile(os.path.join(PROJECT_DIR, "cli_launcher.py")):
+        rsync_cmd.insert(2, "--exclude=/cli_launcher.py")
     rsync_cmd[2:2] = _docker_file_excludes()
 
     sync_result = run_with_status(rsync_cmd, status_text="Распаковка файлов проекта")
@@ -1778,6 +1780,7 @@ def _build_update_rsync_excludes(update_buttons: bool, update_img: bool, update_
     from core import rpc
 
     excludes = _docker_file_excludes()
+    excludes.append("--exclude=/cli_launcher.py")
     excludes.extend("--exclude=/" + name for name in getattr(rpc, "PRIVATE_STATE_FILES", ()))
     if not update_img:
         excludes.append("--exclude=img")
@@ -2229,13 +2232,19 @@ def auto_update_cli():
             return
 
         latest_text = response.text
+        version = re.search(r"""^CLI_VERSION\s*=\s*["'](v\d+\.\d+\.\d+)["']\s*$""", latest_text, re.MULTILINE)
+        if not version:
+            step_fail("Не удалось определить версию обновления CLI.")
+            return
+        remote_version = _parse_tag_version(version.group(1))
+        current_version = _parse_tag_version(CLI_VERSION)
+        if remote_version < current_version:
+            step_info("Установленная версия CLI новее опубликованной.")
+            return
         current_path = os.path.realpath(__file__)
-        with open(current_path, encoding="utf-8") as f:
-            current_text = f.read()
-
         rpc_updated = _sync_rpc_files()
 
-        if current_text != latest_text:
+        if remote_version > current_version:
             step_ok("Доступна новая версия CLI. Обновляю...")
             with open(current_path, "w", encoding="utf-8") as f:
                 f.write(latest_text)
@@ -2327,6 +2336,7 @@ def clean_project_dir_safe(update_buttons=False, update_img=False, update_redis_
     preserved_paths.update(os.path.join(PROJECT_DIR, name) for name in private_files)
 
     preserved_paths.update([
+        os.path.join(PROJECT_DIR, "cli_launcher.py"),
         os.path.join(PROJECT_DIR, "config.py"),
         os.path.join(PROJECT_DIR, "handlers", "texts.py"),
         os.path.join(PROJECT_DIR, "settings"),
@@ -5394,9 +5404,98 @@ def show_website_version_banner():
     )
 
 
+def _data_override_path() -> str:
+    """Выбирает стандартный override либо отдельный файл для нестандартного стека."""
+    env = os.path.join(PROJECT_DIR, ".env")
+    custom = os.environ.get("COMPOSE_FILE") or _read_env_value(env, "COMPOSE_FILE")
+    overrides = (
+        "compose.override.yaml",
+        "compose.override.yml",
+        "docker-compose.override.yaml",
+        "docker-compose.override.yml",
+    )
+    if custom or any(os.path.lexists(os.path.join(PROJECT_DIR, name)) for name in overrides):
+        return os.path.join(PROJECT_DIR, "compose.solobot-data.yaml")
+    return os.path.join(PROJECT_DIR, "docker-compose.override.yml")
+
+
+def _extra_compose_files(cmd: list[str]) -> list[str]:
+    """Дополняет фактический список Compose, сохраняя порядок пользовательских файлов."""
+    extra = os.path.join(PROJECT_DIR, "compose.solobot-data.yaml")
+    if not os.path.isfile(extra):
+        return cmd
+    with open(extra, encoding="utf-8") as stream:
+        if stream.readline().strip() != "x-solobot-data: true":
+            return cmd
+    if "-f" in cmd:
+        return [*cmd, "-f", extra]
+    env = os.path.join(PROJECT_DIR, ".env")
+    paths = os.environ.get("COMPOSE_FILE") or _read_env_value(env, "COMPOSE_FILE")
+    if paths:
+        result = _run_command([*cmd, "config", "--environment"], cwd=PROJECT_DIR, capture_output=True, text=True)
+        if result.returncode:
+            raise OSError("Не удалось определить файлы Compose")
+        values = dict(line.split("=", 1) for line in result.stdout.splitlines() if "=" in line)
+        separator = values.get("COMPOSE_PATH_SEPARATOR") or os.pathsep
+        files = values.get("COMPOSE_FILE", paths).split(separator)
+    else:
+        files = []
+        for suffix in ("", ".override"):
+            for name in ("compose", "docker-compose"):
+                for ext in (".yaml", ".yml"):
+                    path = os.path.join(PROJECT_DIR, name + suffix + ext)
+                    if os.path.isfile(path):
+                        files.append(path)
+                        break
+                else:
+                    continue
+                break
+    if not files:
+        raise OSError("Не найден исходный файл Compose")
+    if extra not in (os.path.abspath(os.path.join(PROJECT_DIR, f)) for f in files):
+        files.append(extra)
+    return [*cmd, *(arg for path in files for arg in ("-f", path))]
+
+
+@contextmanager
+def _bot_compose_command(args):
+    """Использует одинаковые тома при проверках, переносе и запуске."""
+    with compose_command(PROJECT_DIR, []) as cmd:
+        yield [*_extra_compose_files(cmd), *args]
+
+
+def _add_bot_data_volume(config: dict) -> bool:
+    """Добавляет именованный том, проверяет итоговый Compose и откатывает неудачную правку."""
+    path = _data_override_path()
+    declared = config.get("volumes", {})
+    name = "bot_data"
+    used = any(
+        mount.get("source") == name for service in config["services"].values() for mount in service.get("volumes", [])
+    )
+    if used or (declared.get(name) or {}).get("external"):
+        step_fail("Имя bot_data уже занято другим хранилищем. Настройки Compose сохранены.")
+        return False
+    content = "x-solobot-data: true\nservices:\n  bot:\n    volumes:\n      - bot_data:/app/data\n"
+    if name not in declared:
+        content += "volumes:\n  bot_data: {}\n"
+    accepted = False
+    out = open(path, "x", encoding="utf-8")
+    try:
+        with out:
+            out.write(content)
+        if not _validate_bot_docker_config(add_data=False, expected=config):
+            return False
+        accepted = True
+        step_ok(f"Добавлен постоянный том bot_data для /app/data ({os.path.basename(path)}).")
+        return True
+    finally:
+        if not accepted:
+            os.unlink(path)
+
+
 def _dc(*args: str, capture: bool = False, check: bool = False):
     """Выполняет команду Compose в папке проекта."""
-    with compose_command(PROJECT_DIR, args) as cmd:
+    with _bot_compose_command(args) as cmd:
         return _run_command(
             cmd,
             cwd=PROJECT_DIR,
@@ -5406,7 +5505,7 @@ def _dc(*args: str, capture: bool = False, check: bool = False):
         )
 
 
-def _validate_bot_docker_config() -> bool:
+def _validate_bot_docker_config(*, add_data: bool = True, expected: dict | None = None) -> bool:
     """Проверяет сервисы и постоянные хранилища бота."""
     try:
         result = _dc("config", "--format", "json", capture=True)
@@ -5426,12 +5525,28 @@ def _validate_bot_docker_config() -> bool:
         if not _docker_redis_is_external() and "redis" not in services:
             step_fail("В Compose нет сервиса redis. Добавьте его или настройте внешний Redis в .env.")
             return False
+        if expected is not None:
+            import copy
+
+            original = copy.deepcopy(config)
+            volumes = original["services"]["bot"]["volumes"]
+            added = [m for m in volumes if m.get("target") == "/app/data"]
+            if len(added) != 1 or added[0].get("type") != "volume" or added[0].get("source") != "bot_data":
+                raise ValueError("Том не подключён")
+            volumes.remove(added[0])
+            if "bot_data" not in expected.get("volumes", {}):
+                original["volumes"].pop("bot_data", None)
+                if not original["volumes"] and "volumes" not in expected:
+                    original.pop("volumes")
+            original.pop("x-solobot-data", None)
+            if original != expected:
+                raise ValueError("Изменились другие настройки Compose")
         mounts = list(bot.get("volumes", []))
         tmpfs = bot.get("tmpfs") or []
         if isinstance(tmpfs, str):
             tmpfs = [tmpfs]
         mounts += [{"type": "tmpfs", "target": entry.split(":", 1)[0]} for entry in tmpfs]
-        for path in ("/app/static/web_packs", "/app/data/.license"):
+        for path in ("/app/static/web_packs", "/app/data", "/app/data/.license", "/app/data/.license-transfer"):
             covering = []
             for mount in mounts:
                 target = os.path.normpath(str(mount.get("target", "")))
@@ -5441,13 +5556,116 @@ def _validate_bot_docker_config() -> bool:
                 _, mount = max(covering, key=lambda item: (len(item[0]), item[1].get("type") == "tmpfs"))
                 if mount.get("type") in ("bind", "volume") and mount.get("source") and not mount.get("read_only"):
                     continue
-            required = "/app/data" if path.endswith("/.license") else path
+            if add_data and path == "/app/data" and not covering:
+                return _add_bot_data_volume(config)
+            required = "/app/data" if path.startswith("/app/data/") else path
             step_fail(f"В сервисе bot нужен постоянный том с записью в {required}. Контейнер не пересоздан.")
             return False
         return True
-    except (ValueError, AttributeError, TypeError):
-        step_fail("Не удалось прочитать конфигурацию Compose. Контейнер не пересоздан.")
+    except (OSError, ValueError, KeyError, AttributeError, TypeError):
+        step_fail("Не удалось проверить или дополнить конфигурацию Compose. Контейнер не пересоздан.")
         return False
+
+
+def _prepare_bot_data_permissions() -> bool:
+    """Проверяет доступ пользователя образа и исправляет права только для хранилища бота."""
+    script = """
+import os, stat, sys, tempfile
+from pathlib import Path
+
+root = Path("/app/data")
+repair = len(sys.argv) == 4
+if repair:
+    uid, gid = map(int, sys.argv[1:3])
+
+def check(path, directory):
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        if path == root:
+            raise
+        return False
+    if not (stat.S_ISDIR(info.st_mode) if directory else stat.S_ISREG(info.st_mode) and info.st_nlink == 1):
+        raise ValueError("Недопустимый путь")
+    mode = 0o700 if directory else 0o600
+    if path != root and not repair:
+        if stat.S_IMODE(info.st_mode) != mode or (os.geteuid() and info.st_uid != os.geteuid()):
+            raise PermissionError("Требуется настройка закрытого каталога")
+    if repair and path == root and sys.argv[3] == "skip":
+        return True
+    if repair:
+        flags = os.O_NOFOLLOW | os.O_NONBLOCK | os.O_RDONLY
+        fd = os.open(path, flags | (os.O_DIRECTORY if directory else 0))
+        try:
+            if not os.path.samestat(info, os.fstat(fd)):
+                raise ValueError("Путь изменён")
+            os.fchown(fd, uid, gid)
+            os.fchmod(fd, mode)
+        finally:
+            os.close(fd)
+    elif directory:
+        with tempfile.TemporaryFile(dir=path):
+            pass
+    else:
+        with path.open("rb"):
+            pass
+    return True
+
+root_access = False
+try:
+    check(root, True)
+    root_access = True
+    for folder in (".license", ".license-transfer"):
+        if check(root / folder, True):
+            for name in (".license_state", ".license_lease", ".license_proof", ".license_install.key"):
+                check(root / folder / name, False)
+    check(root / ".license-main-backup", False)
+except PermissionError:
+    print(os.geteuid(), os.getegid(), "skip" if root_access else "fix")
+    sys.exit(77)
+"""
+    args = ["run", "--rm", "--no-deps", "-T"]
+    probe = ["--entrypoint", "/app/venv/bin/python", "bot", "-I", "-S", "-B", "-c", script]
+    try:
+        result = _dc(*args, *probe, capture=True)
+        if result.returncode == 0:
+            return True
+        owner = re.fullmatch(r"(\d+) (\d+) (skip|fix)", result.stdout.strip())
+        if result.returncode == 77 and owner:
+            resolved = _dc("config", "--format", "json", capture=True)
+            if resolved.returncode:
+                raise OSError("Не удалось проверить источник данных")
+            services = json.loads(resolved.stdout)["services"]
+            mounts = services["bot"]["volumes"]
+            if any(os.path.normpath(m["target"]).startswith("/app/data/") for m in mounts):
+                raise OSError("Вложенное хранилище требует отдельной проверки")
+            if owner.group(3) == "fix":
+                target = next((m for m in mounts if os.path.normpath(m["target"]) == "/app/data"), None)
+                if not target or target.get("read_only") or target.get("type") not in ("volume", "bind"):
+                    raise OSError("Не выделен отдельный каталог данных")
+                source = target["source"]
+                if any(
+                    mount is not target and mount.get("source") == source
+                    for service in services.values()
+                    for mount in service.get("volumes", [])
+                ):
+                    raise OSError("Хранилище используется совместно")
+                if target["type"] == "bind":
+                    source = os.path.realpath(source)
+                    if len(source.strip("/").split("/")) < 2 or os.path.commonpath([source, PROJECT_DIR]) == source:
+                        raise OSError("Нельзя менять владельца общего каталога")
+                    if os.path.isdir(source) and os.path.commonpath([source, PROJECT_DIR]) != PROJECT_DIR:
+                        private = {".license", ".license-transfer", ".license-main-backup"}
+                        if set(os.listdir(source)) - private:
+                            raise OSError("Во внешнем каталоге есть другие данные")
+            fixed = _dc(*args, "--user", "0:0", *probe, *owner.groups(), capture=True)
+            if fixed.returncode == 0 and _dc(*args, *probe, capture=True).returncode == 0:
+                step_ok("Права на /app/data настроены и проверены от имени бота.")
+                return True
+    except (OSError, KeyError, TypeError, ValueError):
+        pass
+    step_fail("Нет доступа к /app/data от имени бота. Обновление остановлено до замены контейнера.")
+    return False
 
 
 def _docker_bot_state() -> tuple[str, str]:
@@ -5631,14 +5849,9 @@ def _docker_redis_is_external() -> bool:
 
 def _docker_redis_is_running() -> bool:
     try:
-        result = _run_command(
-            ["docker", "inspect", "-f", "{{.State.Status}}", "solobot-redis"],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        return result.returncode == 0 and (result.stdout or "").strip() == "running"
-    except Exception:
+        result = _dc("ps", "--status", "running", "--quiet", "redis", capture=True)
+        return result.returncode == 0 and bool(result.stdout.strip())
+    except OSError:
         return False
 
 
@@ -5651,12 +5864,7 @@ def _start_docker_redis_service() -> bool:
         step_fail("Не удалось запустить Redis-контейнер.")
         return False
     for _ in range(30):
-        chk = _run_command(
-            ["docker", "exec", "solobot-redis", "redis-cli", "ping"],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
+        chk = _dc("exec", "-T", "redis", "redis-cli", "ping", capture=True)
         if chk.returncode == 0 and (chk.stdout or "").strip().upper() == "PONG":
             return True
         sleep(2)
@@ -5664,7 +5872,7 @@ def _start_docker_redis_service() -> bool:
     return False
 
 
-def _docker_state_snapshot(container: str, directory: str) -> dict[str, str]:
+def _docker_state_snapshot(container: str, directory: str, target=None) -> dict[str, str]:
     """Читает только обычные файлы прежней установки в память."""
     import base64
     import io
@@ -5681,71 +5889,205 @@ def _docker_state_snapshot(container: str, directory: str) -> dict[str, str]:
             entry = archive.next()
             if not entry or not entry.isfile() or entry.name != name or not 0 < entry.size <= 8 * 1024 * 1024:
                 raise ValueError("Недопустимый файл состояния")
-            files[name] = base64.b64encode(archive.extractfile(entry).read()).decode("ascii")
+            raw = archive.extractfile(entry).read()
+            files[name] = base64.b64encode(raw).decode("ascii")
+            if target is not None:
+                item = tarfile.TarInfo(name)
+                item.uid, item.gid, item.mode, item.size = entry.uid, entry.gid, 0o600, len(raw)
+                target.addfile(item, io.BytesIO(raw))
     return files
 
 
-def _migrate_docker_state() -> bool:
-    """Переносит состояние до замены контейнера, в том числе остановленного."""
+def _docker_state_command(script: str, files: dict[str, str]) -> str:
+    """Передаёт снимок только через stdin одноразового контейнера."""
+    args = ["run", "--rm", "--no-deps", "-T", "--entrypoint", "/app/venv/bin/python", "bot", "-B", "-c", script]
+    with _bot_compose_command(args) as cmd:
+        result = _run_command(cmd, cwd=PROJECT_DIR, input=json.dumps(files), text=True, capture_output=True)
+    if result.returncode:
+        raise OSError("Не удалось проверить сохранение состояния")
+    return result.stdout.strip()
+
+
+def _docker_bot_id() -> str:
+    """Возвращает единственный контейнер бота, включая остановленный."""
+    result = _dc("ps", "--all", "--quiet", "bot", capture=True)
+    containers = result.stdout.split()
+    if result.returncode or len(containers) > 1:
+        raise OSError("Не удалось определить контейнер")
+    return containers[0] if containers else ""
+
+
+def _restore_main_state(old: str, files: dict[str, str]) -> None:
+    """Восстанавливает файлы в рабочем каталоге до первого запуска старого образа."""
+    import io
     import tarfile
 
+    if _docker_bot_id() != old:
+        raise OSError("Контейнер изменился")
+    if _dc("up", "--no-start", "--no-deps", "--force-recreate", "bot").returncode:
+        raise OSError("Не удалось подготовить контейнер")
+    new = _docker_bot_id()
+    if not new or new == old or _docker_state_snapshot(new, "/app"):
+        raise OSError("Нельзя перезаписать состояние контейнера")
+    pending = "/app/data/.license-transfer"
+    archive = io.BytesIO()
+    with tarfile.open(fileobj=archive, mode="w") as target:
+        snapshot = _docker_state_snapshot(new, pending, target)
+    if not snapshot or any(snapshot.get(name) != value for name, value in files.items()):
+        raise OSError("Снимок на томе отличается")
+    result = _run_command(["docker", "cp", "-a", "-", f"{new}:/app/"], input=archive.getvalue(), capture_output=True)
+    if result.returncode or _docker_state_snapshot(new, "/app") != snapshot:
+        raise OSError("Не удалось восстановить состояние")
+    _docker_state_command(
+        """
+import base64, json, os, sys, tempfile
+from pathlib import Path
+
+data = Path("/app/data")
+pending = data / ".license-transfer"
+files = json.load(sys.stdin)
+if data.is_symlink() or pending.is_symlink() or {p.name for p in pending.iterdir()} != files.keys():
+    raise ValueError("Снимок изменился")
+if any((pending / k).is_symlink() or (pending / k).read_bytes() != base64.b64decode(v, validate=True) for k,v in files.items()):
+    raise ValueError("Снимок изменился")
+with tempfile.NamedTemporaryFile(mode="w", dir=data, delete=False) as out:
+    json.dump(files, out)
+    out.flush()
+    os.fsync(out.fileno())
+os.replace(out.name, data / ".license-main-backup")
+with tempfile.TemporaryDirectory(dir=data) as tmp:
+    os.rename(pending, Path(tmp) / "verified")
+""",
+        snapshot,
+    )
+
+
+def _migrate_docker_state() -> str | None:
+    """Переносит состояние через RPC или восстанавливает его до запуска main."""
+    import tarfile
+
+    old = ""
+    restart = False
     try:
-        result = _dc("ps", "--all", "--quiet", "bot", capture=True)
-        containers = result.stdout.split()
-        if result.returncode or len(containers) > 1:
-            raise OSError("Не удалось определить контейнер")
+        old = _docker_bot_id()
         files = {}
-        if containers:
-            files = _docker_state_snapshot(containers[0], "/app/data/.license")
-            if not files:
-                files = _docker_state_snapshot(containers[0], "/app")
-        result = _run_command(
-            [
-                "docker",
-                "compose",
-                "run",
-                "--rm",
-                "--no-deps",
-                "-T",
-                "--entrypoint",
-                "/app/venv/bin/python",
-                "bot",
-                "-B",
-                "-c",
-                "from core.rpc import import_container_state; import_container_state()",
-            ],
-            cwd=PROJECT_DIR,
-            input=json.dumps(files),
-            text=True,
-            capture_output=True,
+        if old:
+            status = _run_command(["docker", "inspect", "-f", "{{.State.Status}}", old], capture_output=True, text=True)
+            if status.returncode or status.stdout.strip() not in ("created", "exited", "running"):
+                raise OSError("Неизвестный статус контейнера")
+            if status.stdout.strip() == "running":
+                if _run_command(["docker", "stop", old], capture_output=True).returncode:
+                    raise OSError("Не удалось остановить запись состояния")
+                restart = True
+            files = _docker_state_snapshot(old, "/app/data/.license")
+            root_files = _docker_state_snapshot(old, "/app")
+            if files and root_files and files != root_files:
+                raise ValueError("Конфликт источников состояния")
+            files = files or root_files
+        mode = _docker_state_command(
+            """
+import base64, json, os, sys, tempfile
+from pathlib import Path
+from core import rpc
+
+data = Path("/app/data")
+pending = data / ".license-transfer"
+directory = data / ".license"
+if data.is_symlink() or not data.is_dir() or pending.is_symlink() or directory.is_symlink():
+    raise OSError("Недоступен том данных")
+if hasattr(rpc, "import_container_state"):
+    if pending.exists():
+        raise ValueError("Завершите перенос на main")
+    rpc.import_container_state()
+    print("native")
+else:
+    names = {".license_state", ".license_lease", ".license_proof", ".license_install.key"}
+    def read(folder):
+        result = {}
+        if folder.exists():
+            for path in folder.iterdir():
+                if path.name not in names or path.is_symlink() or not path.is_file() or not 0 < path.stat().st_size <= 8388608:
+                    raise ValueError("Недопустимый файл")
+                result[path.name] = path.read_bytes()
+        return result
+
+    files = {k: base64.b64decode(v, validate=True) for k, v in json.load(sys.stdin).items()}
+    if not files.keys() <= names:
+        raise ValueError("Недопустимые имена")
+    current = read(directory)
+    staged = read(pending)
+    if staged and any(staged.get(name) != value for name, value in files.items()):
+        raise ValueError("Конфликт с незавершённым переносом")
+    if current:
+        print("incompatible")
+        sys.exit(0)
+    backup = data / ".license-main-backup"
+    if not files and not staged and (backup.exists() or backup.is_symlink()):
+        if backup.is_symlink() or not backup.is_file() or backup.stat().st_size > 48 * 1024 * 1024:
+            raise ValueError("Некорректная копия состояния")
+        files = {k: base64.b64decode(v, validate=True) for k, v in json.loads(backup.read_bytes()).items()}
+        if not files or not files.keys() <= names or any(not 0 < len(v) <= 8388608 for v in files.values()):
+            raise ValueError("Не удалось проверить копию")
+    if files and not staged:
+        with tempfile.TemporaryDirectory(dir=data) as tmp:
+            for name, raw in files.items():
+                with (Path(tmp) / name).open("xb") as out:
+                    os.fchmod(out.fileno(), 0o600)
+                    out.write(raw)
+                    out.flush()
+                    os.fsync(out.fileno())
+            os.rename(tmp, pending)
+        if read(pending) != files:
+            raise OSError("Не удалось проверить снимок")
+    with tempfile.TemporaryFile(dir=data):
+        pass
+    print("restore" if files or staged else "empty")
+""",
+            files,
         )
-        if result.returncode:
-            raise OSError("Не удалось проверить сохранение состояния")
-        return True
-    except (OSError, ValueError, tarfile.TarError):
+        if mode == "restore":
+            _restore_main_state(old, files)
+        elif mode == "incompatible":
+            raise ValueError("В томе есть состояние новой версии. Обновите бот на ветке с поддержкой этого формата.")
+        elif mode not in ("native", "empty"):
+            raise OSError("Не удалось определить формат состояния")
+        return mode
+    except (OSError, ValueError, tarfile.TarError, KeyboardInterrupt) as error:
+        if restart:
+            _run_command(["docker", "start", old], capture_output=True)
+        if isinstance(error, ValueError):
+            step_fail(str(error))
         step_fail(
-            "Не удалось перенести состояние установки. Проверьте прежний контейнер и том /app/data. "
-            "Контейнер не пересоздан."
+            "Перенос состояния не завершён. Проверьте права и конфликт данных в /app и /app/data. "
+            "Сохраните том и повторите обновление той же ветки. Бот с пустым состоянием не запущен."
         )
-        return False
+        return None
 
 
 def _migrate_docker_web_packs_to_volume() -> bool:
     pack_path = "/app/static/web_packs"
-    mounts = _run_command(
-        ["docker", "inspect", "--format", "{{range .Mounts}}{{println .Destination}}{{end}}", "solobot"],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if mounts.returncode != 0 or pack_path in (mounts.stdout or "").splitlines():
+    try:
+        container = _docker_bot_id()
+        if not container:
+            return True
+        mounts = _run_command(
+            ["docker", "inspect", "--format", "{{range .Mounts}}{{println .Destination}}{{end}}", container],
+            capture_output=True,
+            text=True,
+        )
+        if mounts.returncode:
+            raise OSError("Не удалось определить тома")
+    except OSError:
+        step_fail("Не удалось проверить хранилище наборов текущего проекта. Контейнер не пересоздан.")
+        return False
+    if pack_path in mounts.stdout.splitlines():
         return True
 
     with tempfile.TemporaryDirectory(prefix="solobot-web-packs-") as temp_dir:
         source_dir = os.path.join(temp_dir, "packs")
         os.makedirs(source_dir, exist_ok=True)
         copied = _run_command(
-            ["docker", "cp", f"solobot:{pack_path}/.", source_dir],
+            ["docker", "cp", f"{container}:{pack_path}/.", source_dir],
             capture_output=True,
             text=True,
             check=False,
@@ -5786,36 +6128,36 @@ def _migrate_docker_web_packs_to_volume() -> bool:
 
 
 def _wait_for_bot_container(timeout_sec: int = 120) -> bool:
-    """Ждёт, пока контейнер бота перейдёт в рабочее состояние и перестанет перезапускаться."""
+    """Ждёт успешной проверки здоровья или стабильного запуска без healthcheck."""
     deadline = time_mod.time() + timeout_sec
-    last_state = ""
-    with console.status("[brand]Жду, пока бот поднимется...[/brand]", spinner="dots"):
-        while time_mod.time() < deadline:
-            result = _run_command(
-                ["docker", "inspect", "-f", "{{.State.Status}} {{.RestartCount}}", "solobot"],
-                capture_output=True,
-                text=True,
-            )
-            out = (result.stdout or "").strip()
-            if result.returncode != 0 or not out:
-                sleep(2)
-                continue
-            parts = out.split()
-            last_state = parts[0]
-            restarts = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 0
-            if last_state == "running" and restarts == 0:
-                sleep(3)
-                again = _run_command(
-                    ["docker", "inspect", "-f", "{{.State.Status}} {{.RestartCount}}", "solobot"],
-                    capture_output=True,
-                    text=True,
-                )
-                if (again.stdout or "").strip().startswith("running"):
+    fmt = "{{.State.Status}} {{.RestartCount}} {{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}"
+    try:
+        container = _docker_bot_id()
+        if not container:
+            return False
+        with console.status("[brand]Жду, пока бот поднимется...[/brand]", spinner="dots"):
+            stable = False
+            while time_mod.time() < deadline:
+                result = _run_command(["docker", "inspect", "-f", fmt, container], capture_output=True, text=True)
+                parts = result.stdout.split()
+                if result.returncode or len(parts) != 3:
+                    return False
+                status, restarts, health = parts
+                if status in ("exited", "dead") or restarts != "0":
+                    return False
+                if status == "running" and health == "healthy":
                     return True
-            if last_state in ("exited", "dead") or restarts > 0:
-                return False
-            sleep(2)
-    return last_state == "running"
+                if status == "running" and health == "none":
+                    if stable:
+                        return True
+                    stable = True
+                    sleep(3)
+                else:
+                    stable = False
+                    sleep(2)
+    except OSError:
+        return False
+    return False
 
 
 def _show_bot_container_logs(lines: int = 40) -> None:
@@ -5980,9 +6322,15 @@ def install_bot_docker():
         if result.returncode != 0:
             step_fail("Сборка образа не удалась. Действующий контейнер не пересоздавался.")
             return
-        if not _migrate_docker_web_packs_to_volume() or not _migrate_docker_state():
+        if not _prepare_bot_data_permissions() or not _migrate_docker_web_packs_to_volume():
             return
-        result = _dc(*_compose_up_args())
+        mode = _migrate_docker_state()
+        if not mode:
+            return
+        args = _compose_up_args()
+        if mode == "restore":
+            args.insert(1, "--no-recreate")
+        result = _dc(*args)
         if result.returncode != 0:
             step_fail("Не удалось запустить контейнеры. Смотрите вывод выше.")
             return
@@ -6023,12 +6371,18 @@ def update_bot_docker():
     if result.returncode != 0:
         step_fail("Сборка образа не удалась. Действующий контейнер не пересоздавался.")
         return
-    if not _migrate_docker_web_packs_to_volume() or not _migrate_docker_state():
+    if not _prepare_bot_data_permissions() or not _migrate_docker_web_packs_to_volume():
         return
     if not _docker_redis_is_external():
         if not _start_docker_redis_service():
             return
-    result = _dc(*_compose_up_args())
+    mode = _migrate_docker_state()
+    if not mode:
+        return
+    args = _compose_up_args()
+    if mode == "restore":
+        args.insert(1, "--no-recreate")
+    result = _dc(*args)
     if result.returncode != 0:
         step_fail("Пересборка не удалась. Смотрите вывод выше.")
         return
