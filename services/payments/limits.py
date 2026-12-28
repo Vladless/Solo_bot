@@ -2,7 +2,7 @@ from decimal import Decimal, InvalidOperation
 
 from core.settings.payment_limits import payment_bounds, rubles
 from services.payments.providers import PROVIDERS_BASE
-from services.payments.yookassa.amounts import YOOKASSA_PROVIDERS, quote_yookassa_amount
+from services.payments.yookassa.amounts import YOOKASSA_METHODS, YOOKASSA_PROVIDERS, quote_yookassa_amount
 from settings import texts
 
 
@@ -22,7 +22,7 @@ def payment_limit_error(provider: str, amount_rub, *, currency: str = "RUB") -> 
         if PROVIDERS_BASE[provider].get("whole_rubles_only") and amount != amount.to_integral_value():
             return getattr(texts, "PAYMENT_WHOLE_RUBLES", "Этот способ принимает только целые рубли.")
         if provider in YOOKASSA_PROVIDERS:
-            amount = quote_yookassa_amount(amount, method="sbp" if provider == "YOOKASSA_SBP" else "ordinary").gross
+            amount = quote_yookassa_amount(amount, method=YOOKASSA_METHODS.get(provider, "ordinary")).gross
     except (InvalidOperation, ValueError):
         return "Некорректная сумма платежа."
     if amount < low:

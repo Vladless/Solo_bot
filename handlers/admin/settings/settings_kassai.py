@@ -30,7 +30,7 @@ from .settings_descriptions import KASSAI_AUTOPAY_SETTINGS_DESCRIPTION, KASSAI_A
 SETTING_INVALID_VALUE = "Некорректное значение настройки."
 SETTING_UPDATED = "Настройка обновлена."
 KASSAI_METHODS_HINT = (
-    "Карты, СБП и автоплатежи включаются независимо. "
+    "Карты, СБП, SberPay и автоплатежи включаются независимо. "
     "Автоплатежи через СБП требуют подключения рекуррентных платежей у KassaAI и согласия клиента."
 )
 KASSAI_AUTOPAY_SETTINGS_TITLE = "Автоплатежи KassaAI"

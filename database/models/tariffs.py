@@ -15,6 +15,7 @@ class Tariff(DictLikeMixin, Base):
     group_code = Column(String)
     duration_days = Column(Integer)
     price_rub = Column(Integer)
+    monthly_traffic_reset = Column(Boolean, nullable=False, server_default="false", default=False)
     traffic_limit = Column(BigInteger, nullable=True)
     device_limit = Column(Integer, nullable=True)
     is_active = Column(Boolean, default=True)
@@ -34,6 +35,7 @@ class Tariff(DictLikeMixin, Base):
 
     device_options = Column(JSONB, nullable=True)
     traffic_options_gb = Column(JSONB, nullable=True)
+    traffic_addon_options_gb = Column(JSONB, nullable=True)
 
     device_step_rub = Column(Integer, nullable=True)
     device_overrides = Column(JSONB, nullable=True)

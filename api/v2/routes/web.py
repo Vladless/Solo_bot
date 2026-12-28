@@ -206,6 +206,8 @@ _ADMIN_ACTION_PHRASES = {
     "design.import_pack_zip": "импортировал набор архивом",
     "design.pack_settings": "изменил настройки набора",
     "design.rollback": "откатил оформление",
+    "design.backup": "создал резервную копию сайта",
+    "design.restore": "восстановил сайт из резервной копии",
     "pack.update": "обновил набор и сохранил точку возврата",
     "pack.restore": "восстановил код, настройки и оформление набора",
     "design.showcase": "переключил режим витрины",
@@ -3150,6 +3152,49 @@ async def save_pack_settings(
     await bump_site_revision(session)
     await _audit_web_admin(session, _identity, "design.pack_settings", entity_type="pack", entity_id=pack)
     return {"ok": True, "pack": pack, "values": values, "variant_key": current.variant_key}
+
+
+@router.get("/api/web/design/backups")
+async def design_backups(session: AsyncSession = Depends(get_session), _identity=Depends(verify_identity_designer)):
+    """Возвращает историю сохранённых конфигураций текущего сайта."""
+    from database.web_design_backups import MANUAL_LIMIT, list_backups
+
+    return {"items": await list_backups(session), "limit": MANUAL_LIMIT}
+
+
+@router.post("/api/web/design/backups")
+async def create_design_backup(
+    session: AsyncSession = Depends(get_session), _identity=Depends(verify_identity_designer)
+):
+    """Создаёт ручную копию сайта."""
+    from database.web_design_backups import create_backup
+
+    try:
+        backup_id = await create_backup(session)
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    await _audit_web_admin(session, _identity, "design.backup", entity_type="design", entity_id=backup_id)
+    return {"id": backup_id}
+
+
+@router.post("/api/web/design/backups/{backup_id}/restore")
+async def restore_design_backup(
+    backup_id: uuid.UUID,
+    session: AsyncSession = Depends(get_session),
+    _identity=Depends(verify_identity_designer),
+):
+    """Восстанавливает сайт и сохраняет возможность отменить действие."""
+    from database.web_design_backups import restore_backup
+
+    try:
+        await restore_backup(session, str(backup_id))
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail="Копия не найдена или уже заменена.") from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    await bump_site_revision(session, defer_cache=True)
+    await _audit_web_admin(session, _identity, "design.restore", entity_type="design", entity_id=str(backup_id))
+    return {"ok": True}
 
 
 @router.get("/api/web/design/snapshot")

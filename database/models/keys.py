@@ -53,6 +53,7 @@ class Key(DictLikeMixin, Base):
     current_device_limit = Column(Integer, nullable=True)
     current_traffic_limit = Column(BigInteger, nullable=True)
     last_tariff_change_at = Column(DateTime, nullable=True)
+    traffic_reset_state = Column(JSONB(none_as_null=True), nullable=True)
     cashback_basis = Column(JSONB(none_as_null=True), nullable=True)
 
     @hybrid_property

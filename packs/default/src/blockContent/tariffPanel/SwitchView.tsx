@@ -1,5 +1,7 @@
 "use client";
 
+import { tariffDetails } from "./tariffDetails";
+import { TariffCarousel, TariffGroups, type useTariffCarousel } from "./TariffCarousel";
 import type { WebTariffPublic } from "@/components/constructor/blockContent/tariffTypes";
 import { useDefaultTheme, linkBtn } from "..";
 import { hexToRgba } from "@/components/constructor/utils";
@@ -17,6 +19,8 @@ export function SwitchView({
   t,
   activeKey,
   isPreview,
+  carousel,
+  selectionTitle,
   switchSortedTariffs,
   switchTariffsList,
   switchListLoading,
@@ -46,6 +50,8 @@ export function SwitchView({
   t: DefaultTheme;
   activeKey: { tariff_id?: number | null } | null | undefined;
   isPreview: boolean;
+  selectionTitle: string;
+  carousel: ReturnType<typeof useTariffCarousel>;
   switchSortedTariffs: WebTariffPublic[];
   switchTariffsList: WebTariffPublic[] | undefined;
   switchListLoading: boolean;
@@ -80,7 +86,18 @@ export function SwitchView({
     const sorted = switchSortedTariffs;
     const currentTariffId = activeKey?.tariff_id ?? null;
     return (
-      <div style={{ display: "flex", flexDirection: "column", gap: t.space.md, flex: "1 1 auto", minHeight: 0 }}>
+      <div style={{ display: "flex", flexDirection: "column", gap: t.space.md, flex: "1 1 auto", minHeight: 0, overflowY: "auto" }}>
+        {carousel.enabled ? (
+          <div style={{ display: "grid", gridTemplateColumns: "40px 1fr 40px", alignItems: "center", flexShrink: 0 }}>
+            <button type="button" aria-label={switchTariffBackLabel} onClick={closeSwitch}
+              style={{ ...linkBtn(t), color: t.ink, display: "grid", placeItems: "center", padding: 0, width: 40, height: 40, borderRadius: "50%", background: hexToRgba(t.ink, 0.06) }}>
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+                <path d="M20 12H4m7-7-7 7 7 7" />
+              </svg>
+            </button>
+            <b style={{ textAlign: "center", fontSize: t.px(18), lineHeight: 1.2, overflowWrap: "anywhere" }}>{selectionTitle}</b>
+          </div>
+        ) : (
         <button
           type="button"
           onClick={closeSwitch}
@@ -101,10 +118,22 @@ export function SwitchView({
         >
           {switchTariffBackLabel}
         </button>
+        )}
+        <TariffGroups t={t} position={carousel} resetPage={() => setPage(0)} />
         {!isPreview && switchListLoading && !switchTariffsList ? (
           <div style={{ color: t.inkDim, fontSize: t.font.sm }}>Загрузка...</div>
         ) : sorted.length === 0 ? (
           <div className={switchLoadedFade} style={{ color: t.inkDim, fontSize: t.font.sm }}>{switchTariffEmptyText}</div>
+        ) : carousel.enabled ? (
+          <TariffCarousel
+            t={t}
+            position={carousel}
+            currentId={currentTariffId}
+            currentLabel={switchTariffCurrentBadge}
+            actionLabel={currentTariffId == null ? switchTariffSelectLabel : switchTariffUpgradeLabel}
+            perDayLabel={switchTariffPerDayLabel}
+            onPick={onPickTariff}
+          />
         ) : (
           <div
             className={switchLoadedFade ? `scrollbar-hide ${switchLoadedFade}` : "scrollbar-hide"}
@@ -139,16 +168,7 @@ export function SwitchView({
             >
               {pageItems.map((tr: WebTariffPublic) => {
                 const isCurrent = currentTariffId === tr.id;
-                const pricePerDay = tr.duration_days > 0 ? tr.price_rub / tr.duration_days : tr.price_rub;
-                const devOpts = tr.device_options ?? [];
-                const trOptsPos = (tr.traffic_options_gb ?? []).filter((v) => v > 0);
-                const isCfg = Boolean(tr.configurable && ((tr.device_options ?? []).length > 0 || (tr.traffic_options_gb ?? []).length > 0));
-                const devicesText = devOpts.length > 1
-                  ? `${Math.min(...devOpts)}–${Math.max(...devOpts)} устр.`
-                  : tr.device_limit && tr.device_limit > 0 ? `${tr.device_limit} устр.` : "∞ устр.";
-                const trafficText = trOptsPos.length > 1
-                  ? `${Math.min(...trOptsPos)}–${Math.max(...trOptsPos)} ГБ`
-                  : tr.traffic_limit && tr.traffic_limit > 0 ? `${tr.traffic_limit} ГБ` : "∞";
+                const { pricePerDay, devicesText, trafficText, isCfg } = tariffDetails(tr);
                 const isHovered = switchHoverId === tr.id;
                 const actionLabel = isCurrent
                   ? switchTariffCurrentBadge

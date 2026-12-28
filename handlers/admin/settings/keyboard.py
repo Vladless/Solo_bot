@@ -10,6 +10,7 @@ from settings.buttons import BACK
 from ..panel.keyboard import AdminPanelCallback, build_admin_back_btn
 from .settings_config import (
     ADMIN_NOTIFICATION_TITLES,
+    ADMIN_ROUTE_TITLES,
     BUTTON_TITLES,
     GIFT_CASHBACK_RULE_TITLES,
     MODES_TITLES,
@@ -264,6 +265,15 @@ def build_settings_notifications_admin_kb(notifications_state: dict[str, object]
         titles=ADMIN_NOTIFICATION_TITLES,
         state={k: bool(notifications_state.get(k, False)) for k in ADMIN_NOTIFICATION_TITLES},
         action="settings_notification_admin_toggle",
+        extra_rows=[
+            [
+                InlineKeyboardButton(
+                    text=f"{title} · {notifications_state.get(key) or 0}",
+                    callback_data=AdminPanelCallback(action="settings_admin_route", page=index).pack(),
+                )
+            ]
+            for index, (key, title) in enumerate(ADMIN_ROUTE_TITLES.items(), 1)
+        ],
         columns=1,
         back_action="settings_notifications",
     )
@@ -410,6 +420,7 @@ def build_settings_remnawave_kb(
     node_enabled: bool,
     rotation_enabled: bool,
     load_monitor_enabled: bool = False,
+    auto_maintenance_enabled: bool = False,
 ) -> InlineKeyboardMarkup:
     builder = InlineKeyboardBuilder()
     builder.row(
@@ -419,6 +430,12 @@ def build_settings_remnawave_kb(
         InlineKeyboardButton(
             text="➕ Установка нод (beta)",
             callback_data=AdminPanelCallback(action="rw_install").pack(),
+        )
+    )
+    builder.row(
+        InlineKeyboardButton(
+            text=f"{'✅' if auto_maintenance_enabled else '❌'} Автотехрежим при потере связи",
+            callback_data=AdminPanelCallback(action="rw_auto_maintenance").pack(),
         )
     )
     builder.row(

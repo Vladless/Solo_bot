@@ -1,4 +1,36 @@
-import type { PackForm } from "@/components/constructor/packForms";
+import type { PackField, PackForm } from "@/components/constructor/packForms";
+
+function subgroupFields(mode: "all" | "tabs"): PackField[] {
+  return [
+    {
+      kind: "select",
+      key: "subgroupMode",
+      label: { ru: "Подгруппы тарифов", en: "Tariff subgroups" },
+      options: [
+        { value: "all", label: { ru: "Показывать все подряд", en: "Show all at once" } },
+        { value: "tabs", label: { ru: "Переключателем подгрупп", en: "With a subgroup switcher" } },
+        { value: "one", label: { ru: "Только одну подгруппу", en: "A single subgroup only" } },
+      ],
+      default: mode,
+    },
+    {
+      kind: "select",
+      key: "subgroup",
+      label: { ru: "Какая подгруппа", en: "Which subgroup" },
+      source: "tariffSubgroups",
+      allowEmpty: true,
+      emptyLabel: { ru: "— выберите подгруппу —", en: "— pick a subgroup —" },
+      when: { key: "subgroupMode", equals: "one" },
+    },
+    {
+      kind: "text",
+      key: "subgroupOtherLabel",
+      label: { ru: "Подпись вкладки «остальные»", en: "The “other” tab label" },
+      placeholder: "Остальные",
+      when: { key: "subgroupMode", equals: "tabs" },
+    },
+  ];
+}
 
 /** Формы блоков «Стандарта»: подписки. */
 export const DEFAULT_SUBSCRIPTION_FORMS: Record<string, PackForm> = {
@@ -167,6 +199,18 @@ export const DEFAULT_SUBSCRIPTION_FORMS: Record<string, PackForm> = {
       fields: [
         { kind: "text", key: "primaryButtonLabel", label: { ru: "Текст кнопки", en: "Label" }, placeholder: "Продлить" },
         { kind: "text", key: "primaryButtonHref", label: { ru: "Свой URL (опционально)", en: "Custom URL (optional)" }, placeholder: "пусто = авто /checkout" },
+        {
+          kind: "list", key: "renewalSubgroups",
+          label: { ru: "Подгруппы для продления", en: "Renewal subgroups" },
+          addLabel: { ru: "Добавить подгруппу", en: "Add subgroup" },
+          newItem: { title: "" },
+          item: [{
+            kind: "select", key: "title", source: "tariffSubgroups", allowEmpty: true,
+            label: { ru: "Подгруппа", en: "Subgroup" },
+            emptyLabel: { ru: "Выберите подгруппу", en: "Select a subgroup" },
+          }],
+        },
+        { kind: "note", label: { ru: "Пустой список оставляет все доступные тарифы. Выбранные подгруппы действуют только для стандартной ссылки продления.", en: "Leave empty for all eligible plans. Subgroups apply only to the default renewal link." } },
       ],
     },
     {
@@ -179,10 +223,12 @@ export const DEFAULT_SUBSCRIPTION_FORMS: Record<string, PackForm> = {
       ],
     },
     {
-      title: { ru: "Кнопка «Сменить тариф»", en: "«Switch tariff» button" },
+      title: { ru: "Покупка и смена тарифа", en: "Purchase and plan changes" },
       tab: "data",
       description: { ru: "Можно: показать список тарифов прямо в блоке (по умолчанию), переключить экран раздела или вести на отдельную страницу.", en: "Show tariff list inline (default), switch section screen, or navigate to a separate page." },
       fields: [
+        { kind: "boolean", key: "tariffCarousel", label: { ru: "Карусель тарифов со свайпом и стрелками", en: "Tariff carousel with swipe and arrows" }, default: true },
+        ...subgroupFields("tabs"),
         { kind: "text", key: "switchTariffLabel", label: { ru: "Текст кнопки", en: "Label" }, placeholder: "Сменить тариф" },
         { kind: "select", key: "checkoutSlug", label: { ru: "[inside] Slug страницы checkout", en: "[inside] Checkout slug" }, source: "pages", allowEmpty: true, emptyLabel: { ru: "Страница по умолчанию", en: "Default page" }, allowCustom: true, customPlaceholder: { ru: "checkout", en: "checkout" } },
         { kind: "text", key: "switchTariffScreenGroup", label: { ru: "[screen] Группа экрана", en: "[screen] Screen group" }, placeholder: "tariffs" },
@@ -248,33 +294,7 @@ export const DEFAULT_SUBSCRIPTION_FORMS: Record<string, PackForm> = {
       description: { ru: "Фильтр по группе и slug страницы checkout.", en: "Group filter and checkout slug." },
       fields: [
         { kind: "select", key: "groupCode", label: { ru: "Код группы (фильтр)", en: "Group code (filter)" }, source: "tariffGroups", allowEmpty: true, allowCustom: true, emptyLabel: { ru: "Все группы", en: "All groups" }, customPlaceholder: { ru: "Код группы или пусто = все", en: "Group code or empty = all" } },
-        {
-          kind: "select",
-          key: "subgroupMode",
-          label: { ru: "Подгруппы тарифов", en: "Tariff subgroups" },
-          options: [
-            { value: "all", label: { ru: "Показывать все подряд", en: "Show all at once" } },
-            { value: "tabs", label: { ru: "Переключателем подгрупп", en: "With a subgroup switcher" } },
-            { value: "one", label: { ru: "Только одну подгруппу", en: "A single subgroup only" } },
-          ],
-          default: "all",
-        },
-        {
-          kind: "select",
-          key: "subgroup",
-          label: { ru: "Какая подгруппа", en: "Which subgroup" },
-          source: "tariffSubgroups",
-          allowEmpty: true,
-          emptyLabel: { ru: "— выберите подгруппу —", en: "— pick a subgroup —" },
-          when: { key: "subgroupMode", equals: "one" },
-        },
-        {
-          kind: "text",
-          key: "subgroupOtherLabel",
-          label: { ru: "Подпись вкладки «остальные»", en: "The “other” tab label" },
-          placeholder: "Остальные",
-          when: { key: "subgroupMode", equals: "tabs" },
-        },
+        ...subgroupFields("all"),
         { kind: "select", key: "checkoutSlug", label: { ru: "Slug страницы checkout", en: "Checkout slug" }, source: "pages", allowEmpty: true, emptyLabel: { ru: "Страница по умолчанию", en: "Default page" }, allowCustom: true, customPlaceholder: { ru: "checkout", en: "checkout" } },
       ],
     },

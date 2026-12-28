@@ -92,6 +92,8 @@ async def update_key_on_cluster(
     external_squad_uuid: str | None = None,
     billing_user_id: int | None = None,
 ):
+    from services.tariffs.traffic_reset import traffic_strategy
+
     try:
         owner = UserId(billing_user_id) if billing_user_id is not None else tg_id
         panel_tg, panel_email = await panel_identity_fields(session, owner)
@@ -124,6 +126,7 @@ async def update_key_on_cluster(
             logger.warning(f"[Update] Нет серверов после фильтрации по привязкам в кластере {cluster_id}")
             raise ValueError(f"Нет серверов для перевыпуска в кластере {cluster_id}")
 
+        tariff = None
         if tariff_id is not None:
             tariff = await get_tariff_by_id(session, tariff_id)
             if tariff:
@@ -159,7 +162,7 @@ async def update_key_on_cluster(
 
             user_data = {
                 "username": email,
-                "trafficLimitStrategy": "NO_RESET",
+                "trafficLimitStrategy": traffic_strategy(tariff),
                 "expireAt": expire_iso,
                 "activeInternalSquads": inbound_ids,
                 "uuid": client_id,

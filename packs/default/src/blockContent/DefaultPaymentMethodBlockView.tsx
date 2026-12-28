@@ -22,8 +22,9 @@ const PAYMENT_METHOD_SCHEMA = {
 };
 
 const PROVIDER_LABEL: Record<string, string> = {
-  yookassa: "ЮKassa",
+  yookassa: "ЮKassa · карты",
   yookassa_sbp: "ЮKassa · СБП",
+  yookassa_smart: "ЮKassa · Умный платёж",
   cryptobot: "CryptoBot",
   cryptocloud: "CryptoCloud",
   freekassa: "Free-Kassa",

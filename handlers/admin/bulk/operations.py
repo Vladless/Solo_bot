@@ -15,6 +15,7 @@ from database.keys import (
 from database.models import Key
 from logger import logger
 from middlewares.session import operation_session
+from services.hwid_limits import saved_device_limit
 from services.operations import (
     delete_key_from_cluster,
     renew_key_in_cluster,
@@ -120,19 +121,13 @@ async def bulk_reissue_link(session: AsyncSession, keys: list[Key], bot) -> tupl
     return ok, fail, skipped, notified
 
 
-async def _key_limits(session: AsyncSession, key: Key) -> tuple[int, int]:
-    traffic = 0
-    device = 0
-    if key.tariff_id:
-        tariff = await get_tariff_by_id(session, key.tariff_id)
-        if tariff:
-            traffic = int(tariff.get("traffic_limit") or 0)
-            device = int(tariff.get("device_limit") or 0)
-    if key.current_traffic_limit is not None:
-        traffic = int(key.current_traffic_limit)
-    if key.current_device_limit is not None:
-        device = int(key.current_device_limit)
-    return traffic, device
+async def _key_limits(session: AsyncSession, key: Key) -> tuple[int, int | None]:
+    """Определяет лимиты для массовой операции с учётом оплаченных устройств."""
+    tariff = await get_tariff_by_id(session, key.tariff_id) if key.tariff_id else None
+    traffic = key.current_traffic_limit
+    if traffic is None:
+        traffic = (tariff or {}).get("traffic_limit")
+    return int(traffic or 0), saved_device_limit(key, tariff)
 
 
 async def bulk_add_days(session: AsyncSession, keys: list[Key], days: int) -> tuple[int, int, int]:

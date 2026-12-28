@@ -17,9 +17,12 @@ if SUPPORT_BOT_TOKEN:
     support_bot = Bot(SUPPORT_BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
     support_dp = Dispatcher(storage=MemoryStorage())
 
+    from handlers.support_bot.blocks import SupportBlockMiddleware
     from handlers.support_bot.client import router as _client_router
     from handlers.support_bot.forum import router as _forum_router
 
+    for observer in (_client_router.message, _client_router.edited_message, _client_router.callback_query):
+        observer.outer_middleware(SupportBlockMiddleware())
     support_dp.include_router(_forum_router)
     support_dp.include_router(_client_router)
 

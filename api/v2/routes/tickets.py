@@ -495,6 +495,7 @@ async def my_ticket_delete_message(
 
 @admin_router.get("/tickets")
 async def agent_inbox(
+    identity_id: str | None = Query(None, min_length=1, max_length=36),
     status: str | None = Query(None),
     search: str | None = Query(None),
     assigned_to: int | None = Query(None),
@@ -505,7 +506,14 @@ async def agent_inbox(
     session: AsyncSession = Depends(get_session),
 ) -> dict:
     total, items = await svc.list_for_agent(
-        session, status=status, search=search, assigned_to=assigned_to, tag=tag, limit=limit, offset=offset
+        session,
+        identity_id=identity_id,
+        status=status,
+        search=search,
+        assigned_to=assigned_to,
+        tag=tag,
+        limit=limit,
+        offset=offset,
     )
     return {"total": total, "items": [_ticket_dict(t) for t in items]}
 

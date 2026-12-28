@@ -5,7 +5,7 @@ from typing import Annotated, Literal
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query
 from pydantic import BaseModel
-from sqlalchemy import distinct, exists, func, select, update
+from sqlalchemy import distinct, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from api.admin_permissions import admin_action_capabilities, require_admin_action
@@ -35,7 +35,7 @@ from core.redis_cache import cache_incr
 from core.settings.management_config import update_management_config
 from database import async_session_maker
 from database.audit import fetch_campaign_audit_page
-from database.models import Identity, Key, Server, User
+from database.models import Identity, Key, Server
 from database.scheduled_broadcasts import (
     create_scheduled_broadcast,
     mark_scheduled_broadcast_cancelled,
@@ -209,16 +209,9 @@ async def restore_trials(
     """Сбрасывает trial=0 у пользователей без ключей."""
     await require_admin_action(session, identity, PERM_KEY_CREATE)
     await _admin_rate_limit(identity, "restore_trials", max_calls=3, window_sec=300)
-    stmt = (
-        update(User)
-        .where(
-            User.trial == 1,
-            ~exists(select(Key.user_id).where(Key.user_id == User.id)),
-        )
-        .values(trial=0)
-    )
-    result = await session.execute(stmt)
-    return {"restored": result.rowcount or 0}
+    from services.trial_restore import restore_trials_without_keys
+
+    return {"restored": await restore_trials_without_keys(session)}
 
 
 @router.post("/backup")
@@ -378,6 +371,7 @@ async def post_audit_drain(identity=Depends(verify_identity_admin_short)):
 async def launch_broadcast(
     payload: BroadcastLaunchPayload,
     identity=Depends(verify_identity_admin_short),
+    background: bool = False,
 ):
     """Запуск рассылки по выбранной аудитории. Сессия БД не держится на время рассылки."""
     await _admin_rate_limit(identity, "broadcast", max_calls=5, window_sec=300)
@@ -386,7 +380,7 @@ async def launch_broadcast(
             send_to=payload.send_to,
             text=payload.text,
             photo=payload.photo,
-            cluster_name=payload.cluster_name,
+            cluster_name=payload.audience_value,
             workers=payload.workers,
             messages_per_second=payload.messages_per_second,
             channel=payload.channel,
@@ -395,6 +389,9 @@ async def launch_broadcast(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     if getattr(payload, "_approved_audience", None):
         prepared["approved_audience"] = payload._approved_audience
+    prepared["created_by_tg_id"] = getattr(identity, "tg_id", None)
+    if background:
+        return await execute_broadcast_payload(prepared, bot=get_broadcast_bot(), background=True)
     return await execute_broadcast_payload(prepared, bot=get_broadcast_bot())
 
 
@@ -409,7 +406,7 @@ async def create_broadcast_schedule(
             send_to=payload.send_to,
             text=payload.text,
             photo=payload.photo,
-            cluster_name=payload.cluster_name,
+            cluster_name=payload.audience_value,
             workers=payload.workers,
             messages_per_second=payload.messages_per_second,
             channel=payload.channel,
@@ -486,13 +483,24 @@ async def send_broadcast_schedule_now(
         result = await execute_scheduled_broadcast(item, bot=get_broadcast_bot())
     except Exception as exc:
         logger.error("[Site:Broadcast] Немедленная отправка рассылки {} не удалась: {}", broadcast_id, exc)
-        await mark_scheduled_broadcast_failed(session, broadcast_id, str(exc))
+        await mark_scheduled_broadcast_failed(
+            session, broadcast_id, str(exc), worker_token=getattr(item, "worker_token", None)
+        )
         await session.commit()
         raise HTTPException(status_code=500, detail="Ошибка при выполнении рассылки") from exc
     if result.get("stopped"):
-        item = await mark_scheduled_broadcast_cancelled(session, broadcast_id, result)
+        item = await mark_scheduled_broadcast_cancelled(
+            session, broadcast_id, result, worker_token=getattr(item, "worker_token", None)
+        )
     elif result.get("success"):
-        item = await mark_scheduled_broadcast_sent(session, broadcast_id, result)
+        item = await mark_scheduled_broadcast_sent(
+            session, broadcast_id, result, worker_token=getattr(item, "worker_token", None)
+        )
     else:
-        item = await mark_scheduled_broadcast_failed(session, broadcast_id, result.get("message", "Broadcast failed"))
+        item = await mark_scheduled_broadcast_failed(
+            session,
+            broadcast_id,
+            result.get("message", "Broadcast failed"),
+            worker_token=getattr(item, "worker_token", None),
+        )
     return {"success": bool(result.get("success")), "item": scheduled_broadcast_to_dict(item), "result": result}

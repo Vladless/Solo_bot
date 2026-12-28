@@ -10,6 +10,7 @@ from sqlalchemy.orm import attributes
 
 from database.models import Tariff
 from filters.admin import IsAdminFilter
+from handlers.menu_dialog import menu_response, remember_menu
 
 from ...panel.headers import menu_text, quote, section
 from .. import router
@@ -36,19 +37,21 @@ async def ask_traffic_step(callback: CallbackQuery, state: FSMContext):
         quote("<code>0</code> выключает автодоплату за трафик."),
     )
     await callback.message.edit_text(text=text, reply_markup=build_cancel_config_kb(tariff_id))
+    await remember_menu(callback.message, state)
 
 
 @router.message(TariffConfigState.entering_traffic_step, IsAdminFilter())
 async def save_traffic_step(message: Message, state: FSMContext, session: AsyncSession):
+    respond = await menu_response(message, state)
     data = await state.get_data()
     tariff_id = data["tariff_id"]
 
     try:
-        price = int(message.text.strip())
+        price = int((message.text or "").strip())
         if price < 0:
             raise ValueError
     except ValueError:
-        await message.answer(
+        await respond(
             menu_text("Конфигуратор", "❌ Нужно число от нуля."),
             reply_markup=build_cancel_config_kb(tariff_id),
         )
@@ -57,7 +60,7 @@ async def save_traffic_step(message: Message, state: FSMContext, session: AsyncS
     result = await session.execute(select(Tariff).where(Tariff.id == tariff_id))
     tariff = result.scalar_one_or_none()
     if not tariff:
-        await message.answer(menu_text("Конфигуратор", "❌ Тариф не найден."))
+        await respond(menu_text("Конфигуратор", "❌ Тариф не найден."))
         await state.clear()
         return
 
@@ -67,7 +70,7 @@ async def save_traffic_step(message: Message, state: FSMContext, session: AsyncS
     await state.set_state(TariffConfigState.choosing_section)
 
     text = build_config_summary_text(tariff)
-    await message.answer(text=text, reply_markup=build_config_menu_kb(tariff_id))
+    await respond(text=text, reply_markup=build_config_menu_kb(tariff_id))
 
 
 @router.callback_query(F.data.startswith("cfg_edit_traffic_over|"), TariffConfigState.choosing_section, IsAdminFilter())
@@ -117,6 +120,8 @@ async def choose_traffic_override_option(callback: CallbackQuery, state: FSMCont
 
     if gb_value == 0:
         label = "безлимитный трафик"
+    elif gb_value in (tariff.traffic_addon_options_gb or []):
+        label = f"пакет +{gb_value} ГБ"
     else:
         label = f"лимит {gb_value} ГБ"
 
@@ -127,6 +132,7 @@ async def choose_traffic_override_option(callback: CallbackQuery, state: FSMCont
         quote("Пришлите новую доплату в рублях. Ноль вернёт расчёт по базовому шагу."),
     )
     await callback.message.edit_text(text=text, reply_markup=build_cancel_config_kb(tariff_id))
+    await remember_menu(callback.message, state)
 
 
 @router.callback_query(
@@ -156,20 +162,21 @@ async def clear_traffic_overrides(callback: CallbackQuery, state: FSMContext, se
 
 @router.message(TariffConfigState.entering_traffic_overrides, IsAdminFilter())
 async def save_traffic_override_price(message: Message, state: FSMContext, session: AsyncSession):
+    respond = await menu_response(message, state)
     data = await state.get_data()
     tariff_id = data.get("tariff_id")
     gb_value = data.get("traffic_override_gb")
 
     if not tariff_id or gb_value is None:
-        await message.answer(menu_text("Конфигуратор", "Сначала выберите вариант лимита трафика из списка."))
+        await respond(menu_text("Конфигуратор", "Сначала выберите вариант лимита трафика из списка."))
         return
 
     try:
-        extra_price = int(message.text.strip())
+        extra_price = int((message.text or "").strip())
         if extra_price < 0:
             raise ValueError
     except ValueError:
-        await message.answer(
+        await respond(
             menu_text("Конфигуратор", "❌ Нужно число от нуля."),
             reply_markup=build_cancel_config_kb(int(tariff_id)),
         )
@@ -178,7 +185,7 @@ async def save_traffic_override_price(message: Message, state: FSMContext, sessi
     result = await session.execute(select(Tariff).where(Tariff.id == int(tariff_id)))
     tariff = result.scalar_one_or_none()
     if not tariff:
-        await message.answer(menu_text("Конфигуратор", "❌ Тариф не найден."))
+        await respond(menu_text("Конфигуратор", "❌ Тариф не найден."))
         await state.clear()
         return
 
@@ -198,4 +205,4 @@ async def save_traffic_override_price(message: Message, state: FSMContext, sessi
     await state.update_data(traffic_override_gb=None)
 
     text, markup = build_traffic_overrides_screen(tariff)
-    await message.answer(text=menu_text("Конфигуратор", text), reply_markup=markup)
+    await respond(text=menu_text("Конфигуратор", text), reply_markup=markup)

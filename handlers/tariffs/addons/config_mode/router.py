@@ -13,7 +13,7 @@ from database.access.resolution import TelegramId, UserId
 from database.keys import lock_owned_key_for_operation, resolve_key_operation_owner
 from database.users import get_locked_balance
 from handlers.keys.view.payload import render_key_info, send_key_info
-from handlers.payments.fast_payment_flow import try_fast_payment_flow
+from handlers.payments.fast_payment_flow import payment_choice_enabled, try_fast_payment_flow
 from handlers.utils import edit_or_send_message
 from hooks.processors import process_addon_purchase_complete
 from logger import logger
@@ -601,18 +601,18 @@ async def handle_addons_confirm(callback: CallbackQuery, state: FSMContext, sess
     balance = await get_balance(session, tg_id)
     logger.debug(f"[ADDONS] Balance check: tg_id={tg_id} balance={balance} extra_price={extra_price}")
 
-    if balance < extra_price:
-        required_amount = ceil(extra_price - balance)
+    if balance < extra_price or payment_choice_enabled(extra_price):
+        required_amount = max(0, ceil(extra_price - balance))
         language_code = getattr(callback.from_user, "language_code", None)
         required_amount_text = await format_for_user(session, tg_id, float(required_amount), language_code)
 
         logger.info(
-            "[ADDONS] Недостаточно средств: "
+            "[ADDONS] Выбор оплаты: "
             f"balance={balance} extra_price={extra_price} required_amount={required_amount} "
             f"tg_id={tg_id} USE_NEW_PAYMENT_FLOW={USE_NEW_PAYMENT_FLOW}"
         )
 
-        if USE_NEW_PAYMENT_FLOW:
+        if USE_NEW_PAYMENT_FLOW or required_amount == 0:
             handled = await try_fast_payment_flow(
                 callback,
                 session,

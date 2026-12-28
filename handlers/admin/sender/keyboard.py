@@ -39,9 +39,10 @@ def build_sender_kb(include_scheduled: bool = True) -> InlineKeyboardMarkup:
     builder.button(text="🔥 Горячие лиды", callback_data=AdminSenderCallback(type="hotleads").pack())
     builder.button(text="📢 Кластер", callback_data=AdminSenderCallback(type="cluster-select").pack())
     builder.button(text="🔗 UTM-источник", callback_data=AdminSenderCallback(type="source-select").pack())
+    builder.button(text="📅 Период регистрации", callback_data=AdminSenderCallback(type="joined_since").pack())
     builder.button(text="📊 Опросы", callback_data=AdminPollCallback(action="menu").pack())
     if include_scheduled:
-        builder.button(text="🗓 Запланированные", callback_data=ScheduledBroadcastCallback(action="list").pack())
+        builder.button(text="🗓 Активные и отложенные", callback_data=ScheduledBroadcastCallback(action="list").pack())
     builder.adjust(2)
     builder.row(build_admin_back_btn())
 

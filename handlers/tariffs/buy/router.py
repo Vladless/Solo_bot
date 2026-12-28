@@ -6,6 +6,7 @@ from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery, InlineKeyboardButton
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
+from core.settings.tariffs_config import has_tariff_choices
 from database import get_tariff_by_id
 from database.access.resolution import TelegramId
 from database.notifications import check_cold_lead_discount, check_hot_lead_discount
@@ -119,7 +120,7 @@ async def select_tariff_plan(callback_query: CallbackQuery, session: Any, state:
 
     await clear_user_renewal_context(state)
 
-    if tariff.get("configurable"):
+    if has_tariff_choices(tariff):
         logger.info(f"[TARIFF_CFG] select_tariff_plan configurable: tg_id={tg_id} tariff_id={tariff_id}")
         try:
             await start_user_tariff_configurator(callback_query, session=session, state=state, tariff=tariff)

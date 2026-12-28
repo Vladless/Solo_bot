@@ -63,6 +63,7 @@ async def edit_message(
     message_id: str,
     body: str,
     attachments: list | None = None,
+    telegram_html: str | None = None,
     expected_revision: int | None = None,
 ) -> TicketMessage | None:
     """Редактирует сообщение без изменения порядка переписки."""
@@ -71,10 +72,11 @@ async def edit_message(
         return None
     body = (body or "").strip()
     next_attachments = msg.attachments if attachments is None else attachments or None
-    if msg.body == body and msg.attachments == next_attachments:
+    if msg.body == body and msg.attachments == next_attachments and msg.telegram_html == telegram_html:
         return msg
     now = datetime.now(UTC)
     msg.body = body
+    msg.telegram_html = telegram_html
     msg.attachments = next_attachments
     msg.edited_at = now
     msg.revision += 1
@@ -102,6 +104,7 @@ async def delete_message(
         return None
     now = datetime.now(UTC)
     msg.body = ""
+    msg.telegram_html = None
     msg.attachments = None
     msg.deleted_at = now
     msg.edited_at = now

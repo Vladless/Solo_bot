@@ -16,6 +16,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from core.settings.modes_config import resolve_protect_content
 from database import async_session_maker
 from database.access.resolution import TelegramId, UserId, chat_id_for_user
+from database.broadcast_delivery import DeliveryJournal, email_key
 from database.broadcasts import get_broadcast_addresses
 from database.db import isolated_sessionmaker
 from handlers.admin.sender.sender_utils import get_recipient_emails, is_telegram_chat_id, parse_channels
@@ -165,6 +166,8 @@ class BroadcastService:
         self.run = run
         self._session = session
         self._sessionmaker = sessionmaker or async_session_maker
+        self.journal = DeliveryJournal(run, self._sessionmaker) if run and run.worker_token else None
+        self.deliveries = {}
         self.rate_limiter = RateLimiter(max_rate=messages_per_second)
         self.max_attempts = max_attempts
         self.blocked_users: set[int] = set()
@@ -189,6 +192,8 @@ class BroadcastService:
         try:
             if not await self.rate_limiter.acquire(self.run):
                 return "stopped"
+            if self.journal and not await self.journal.change(msg.user_id, "bot", "sending", starting=True):
+                return "stopped"
             if msg.user_id is not None:
                 if self._session is not None:
                     async with self._owner_check_lock:
@@ -201,6 +206,8 @@ class BroadcastService:
                     return "fail"
 
             if self._stopped():
+                if self.journal:
+                    await self.journal.change(msg.user_id, "bot", "pending")
                 return "stopped"
             msg.attempt_started_at = datetime.now(UTC)
             if msg.photo:
@@ -297,6 +304,14 @@ class BroadcastService:
             try:
                 result = await self._send_single_message(msg)
 
+                if self.journal and not self.journal.failed:
+                    state = result
+                    if result == "retry":
+                        state = "pending" if msg.attempts < self.max_attempts else "fail"
+                    if result == "fail" and msg.tg_id in self.blocked_users:
+                        state = "blocked"
+                    if result != "stopped":
+                        await self.journal.change(msg.user_id, "bot", state)
                 if result == "ok":
                     self.total_sent += 1
                     self.results.append(True)
@@ -424,10 +439,18 @@ class BroadcastService:
         self.reachable_at = {}
         self.pending_retries = 0
 
+        if self.journal:
+            self.deliveries = await self.journal.pending()
+            self.blocked_users.update(row.tg_id for row in self.deliveries.values() if row.bot == "blocked")
         bot_recipient_count = 0
         if send_to_bot:
             for msg_data in messages:
                 tg_id = msg_data["tg_id"]
+                if self.journal:
+                    row = self.deliveries.get(msg_data["user_id"])
+                    if not row or row.bot != "pending":
+                        continue
+                    tg_id = row.tg_id
                 if not is_telegram_chat_id(tg_id):
                     continue
                 bot_recipient_count += 1
@@ -520,6 +543,10 @@ class BroadcastService:
         stats["stopped"] = self._stopped()
         stats["total_duration"] = time.time() - self.start_time
         stats["avg_speed"] = self.total_sent / stats["total_duration"] if stats["total_duration"] > 0 else 0
+        if self.journal:
+            if self.journal.failed:
+                raise RuntimeError("Не удалось сохранить ход рассылки")
+            await self.journal.totals(stats)
         return stats
 
     async def _send_emails(self, messages: list[dict], *, run=None) -> tuple[int, int]:
@@ -548,6 +575,14 @@ class BroadcastService:
             emails = sorted(
                 set(email_map.values()) | {address["email"] for address in addresses.values() if address["email"]}
             )
+            email_owners = {}
+            if self.journal:
+                for uid, address in addresses.items():
+                    row = self.deliveries.get(uid)
+                    addr = address.get("email")
+                    if addr and row and row.email == "pending" and row.email_hash == email_key(addr):
+                        email_owners[addr] = uid
+                emails = sorted(email_owners)
             if not emails:
                 return (0, 0)
 
@@ -573,12 +608,21 @@ class BroadcastService:
                 async with semaphore:
                     if run is not None and run.stop_event.is_set():
                         return
+                    if self.journal and not await self.journal.change(
+                        email_owners[addr], "email", "sending", starting=True
+                    ):
+                        return
                     try:
                         await send_broadcast_email(addr, subject, html_body, text_body, config=config)
                         sent += 1
+                        state = "ok"
                     except Exception as exc:
+                        state = "fail"
                         failed += 1
                         logger.warning(f"[Broadcast] Письмо на {addr} не отправлено: {exc}")
+
+                    if self.journal:
+                        await self.journal.change(email_owners[addr], "email", state)
 
             await asyncio.gather(*[_send_one(addr) for addr in emails])
             logger.info(f"📧 Email-рассылка завершена: отправлено {sent}, ошибок {failed}")
@@ -644,6 +688,16 @@ class BroadcastService:
                         user_id = msg.get("user_id")
                         ref = UserId(user_id) if user_id is not None else TelegramId(tg_id) if tg_id else None
                         if ref is not None and tg_id not in self.blocked_users:
+                            if self.journal:
+                                row = self.deliveries.get(user_id)
+                                if (
+                                    not row
+                                    or row.site != "pending"
+                                    or not await self.journal.change(
+                                        user_id, "site", "sending", starting=True, session=session
+                                    )
+                                ):
+                                    continue
                             notification = await notify_web(
                                 session,
                                 user_ref=ref,
@@ -652,6 +706,11 @@ class BroadcastService:
                                 message=body,
                                 data=notif_data or None,
                             )
+                            if self.journal:
+                                await self.journal.change(
+                                    user_id, "site", "ok" if notification else "fail", session=session
+                                )
+                                await session.commit()
                             if notification is not None:
                                 sent += 1
                     await session.commit()

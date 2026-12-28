@@ -34,11 +34,21 @@ NOTIFICATION_TITLES: Final[dict[str, str]] = {
     "TRAFFIC_WARNING_LEVEL_1_ENABLED": "Трафик: первый порог",
     "TRAFFIC_WARNING_LEVEL_2_ENABLED": "Трафик: второй порог",
     "TRAFFIC_EXHAUSTED_ENABLED": "Трафик: лимит исчерпан",
+    "ABANDONED_CHECKOUT_ENABLED": "Напоминания о незавершённой оплате",
+    "TRIAL_RESTORED_ENABLED": "Возврат пробного периода",
 }
 
 ADMIN_NOTIFICATION_TITLES: Final[dict[str, str]] = {
     "ADMIN_NEW_USER_ENABLED": "Новый пользователь",
     "ADMIN_PAYMENT_ENABLED": "Успешная оплата",
+    "ADMIN_BACKUP_S3_ENABLED": "Выгрузка бэкапов в S3",
+    "ADMIN_GROUP_COPY_ENABLED": "Копия в личные сообщения",
+}
+
+ADMIN_ROUTE_TITLES: Final[dict[str, str]] = {
+    "ADMIN_GROUP_ID": "ID группы для регистраций и оплат",
+    "ADMIN_NEW_USER_TOPIC_ID": "ID темы регистраций",
+    "ADMIN_PAYMENT_TOPIC_ID": "ID темы оплат",
 }
 
 NOTIFICATION_TIME_FIELDS: Final[dict[str, str]] = {
@@ -93,6 +103,10 @@ PAYMENT_PROVIDER_TITLES: Final[dict[str, str]] = {
     "PAYHOT_AUTOPAY": "PayHOT · автоплатёж карты / СБП",
     "PAYRED": PAYRED,
     "WATA_CARDS": "WATA карты РФ · отдельный терминал",
+    "PARITYPAY_CRYPTO": "ParityPay криптовалюта",
+    "PARITYPAY_FORM": "ParityPay · выбор на сайте",
+    "YOOKASSA_SMART": "ЮКасса · Умный платёж",
+    "KASSAI_SBERPAY": "KassaAI SberPay",
 }
 
 PAYMENT_CASHBOX_TITLES: Final[dict[str, str]] = {
@@ -115,12 +129,12 @@ PAYMENT_CASHBOX_TITLES: Final[dict[str, str]] = {
 }
 
 PAYMENT_CASHBOX_GROUPS: Final[dict[str, tuple[str, ...]]] = {
-    "YOOKASSA": ("YOOKASSA", "YOOKASSA_SBP", "YOOKASSA_AUTOPAY"),
+    "YOOKASSA": ("YOOKASSA_SMART", "YOOKASSA", "YOOKASSA_SBP", "YOOKASSA_AUTOPAY"),
     "YOOMONEY": ("YOOMONEY",),
     "ROBOKASSA": ("ROBOKASSA",),
-    "KASSAI": ("KASSAI_CARDS", "KASSAI_SBP", "KASSAI_AUTOPAY"),
+    "KASSAI": ("KASSAI_CARDS", "KASSAI_SBP", "KASSAI_AUTOPAY", "KASSAI_SBERPAY"),
     "WATA": ("WATA_RU", "WATA_CARDS", "WATA_INT"),
-    "PARITYPAY": ("PARITYPAY_SBP",),
+    "PARITYPAY": ("PARITYPAY_SBP", "PARITYPAY_CRYPTO", "PARITYPAY_FORM"),
     "PLATEGA": ("PLATEGA_SBP", "PLATEGA_CARDS", "PLATEGA_INT", "PLATEGA_CRYPTO"),
     "OVERPAY": ("OVERPAY_CARDS", "OVERPAY_SBP", "OVERPAY_AUTOPAY"),
     "TRIBUTE": ("TRIBUTE",),
@@ -160,6 +174,7 @@ MODES_TITLES: Final[dict[str, str]] = {
     "KEYWORD_REPLIES_ENABLED": "Горячие слова",
     "WEBAPP_ONLY_MODE": "Только веб-приложение",
     "SINGLE_SUBSCRIPTION_OPEN_PROFILE": "После создания: кабинет",
+    "ALWAYS_CHOOSE_PAYMENT": "Всегда выбирать способ оплаты",
 }
 
 SINGLE_SUBSCRIPTION_TITLES: Final[dict[str, str]] = {
@@ -200,6 +215,7 @@ GIFT_CASHBACK_RULE_TITLES: Final[dict[str, str]] = {
 
 TARIFFS_TITLES: Final[dict[str, str]] = {
     "ALLOW_DOWNGRADE": "Разрешить даунгрейд",
+    "SUBSCRIPTION_TRANSFER_PRICE": "Перенос подписки, ₽",
     "TARIFF_SWITCH_COOLDOWN_DAYS": "Интервал смены тарифа, дней",
     "KEY_ADDONS_PACK_MODE": "Режим докупки опций",
     "KEY_ADDONS_PRICE_BASE_MODE": "База цены докупки",
@@ -246,6 +262,7 @@ WEB_TITLES: Final[dict[str, str]] = {
 }
 
 REMNAWAVE_TITLES: Final[dict[str, str]] = {
+    "AUTO_MAINTENANCE_ENABLED": "Автотехрежим при потере связи",
     "NODE_HEALTH_ENABLED": "Мониторинг нод",
     "NODE_HEALTH_INTERVAL_MIN": "Интервал проверки (мин)",
     "HOST_AUTO_DISABLE_ON_NODE_DOWN": "Авто-отключение хостов",

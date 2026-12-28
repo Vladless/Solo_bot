@@ -32,6 +32,7 @@ async def ensure_on_remnawave(
     billing_user_id: int | None = None,
     subscription_url: str | None = None,
     old_device_limit: int | None = None,
+    strategy: str = "NO_RESET",
 ) -> tuple[str | None, str | None]:
     from panels.remnawave_runtime import remnawave_api
     from services.operations.renewal import renew_on_remnawave
@@ -96,6 +97,7 @@ async def ensure_on_remnawave(
                     reset_traffic=reset_traffic,
                     external_squad_uuid=external_squad_uuid,
                     old_device_limit=old_device_limit,
+                    strategy=strategy,
                     billing_user_id=billing_user_id,
                     subscription_url=subscription_url,
                     api=api,
@@ -123,7 +125,7 @@ async def ensure_on_remnawave(
             try:
                 payload = {
                     "username": email,
-                    "trafficLimitStrategy": "NO_RESET",
+                    "trafficLimitStrategy": strategy,
                     "expireAt": expire_iso,
                     "activeInternalSquads": inbounds,
                     "uuid": client_id,
@@ -240,6 +242,7 @@ async def migrate_between_subgroups(
     billing_user_id: int | None = None,
     subscription_url: str | None = None,
     old_device_limit: int | None = None,
+    strategy: str = "NO_RESET",
 ) -> tuple[str, str | None]:
     from services.operations.deletion import delete_on_3xui, delete_on_remnawave
     from services.operations.utils import norm_name, split_by_panel
@@ -294,6 +297,7 @@ async def migrate_between_subgroups(
             billing_user_id=billing_user_id,
             subscription_url=subscription_url,
             old_device_limit=old_device_limit,
+            strategy=strategy,
         )
         if not new_remna_id:
             raise ValueError("Перенос подписки не подтверждён на серверах целевой подгруппы")
@@ -322,6 +326,7 @@ async def migrate_between_subgroups(
         billing_user_id=billing_user_id,
         subscription_url=subscription_url,
         old_device_limit=old_device_limit,
+        strategy=strategy,
     )
 
     if not new_remna_id:

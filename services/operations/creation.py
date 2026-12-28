@@ -52,6 +52,7 @@ async def create_key_on_cluster(
     from panels.remnawave import get_vless_link_for_remnawave_by_username
     from panels.remnawave_runtime import remnawave_api
     from services.clusters import check_server_key_limit
+    from services.tariffs.traffic_reset import traffic_strategy
 
     try:
         owner_ref = await user_id_from_legacy_ref(session, tg_id)
@@ -162,7 +163,7 @@ async def create_key_on_cluster(
 
                         user_data = {
                             "username": email,
-                            "trafficLimitStrategy": "NO_RESET",
+                            "trafficLimitStrategy": traffic_strategy(tariff),
                             "expireAt": expire_at,
                             "activeInternalSquads": inbound_ids,
                             "uuid": client_id,
@@ -203,6 +204,7 @@ async def create_key_on_cluster(
                                     lookup_username=email,
                                     expire_at=expire_at,
                                     active_user_inbounds=inbound_ids,
+                                    traffic_limit_strategy=traffic_strategy(tariff),
                                     traffic_limit_bytes=traffic_limit_bytes_value,
                                     hwid_device_limit=device_limit_value,
                                     external_squad_uuid=external_squad_uuid or "",

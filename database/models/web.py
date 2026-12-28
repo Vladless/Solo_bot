@@ -24,6 +24,18 @@ from database.timestamps import utc_now_naive
 from ._base import Base, DictLikeMixin
 
 
+class WebDesignBackup(DictLikeMixin, Base):
+    __tablename__ = "web_design_backups"
+
+    id = Column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    site = Column(String(64), nullable=False, index=True)
+    created_at = Column(DateTime(timezone=True), nullable=False, default=lambda: datetime.now(UTC))
+    automatic = Column(Boolean, nullable=False)
+    pages = Column(Integer, nullable=False)
+    flows = Column(Integer, nullable=False)
+    snapshot = deferred(Column(JSONB, nullable=False))
+
+
 class WebPage(DictLikeMixin, Base):
     __tablename__ = "web_pages"
 

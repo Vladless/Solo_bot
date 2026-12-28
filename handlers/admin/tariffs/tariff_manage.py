@@ -18,8 +18,10 @@ from database.models import Gift, Server, Tariff
 from database.tariffs import (
     invalidate_tariff_cache,
     remove_admin_tariff,
+    set_monthly_traffic_reset,
 )
 from filters.admin import IsAdminFilter
+from handlers.menu_dialog import menu_response, remember_menu
 from settings.buttons import BACK
 
 from ..panel.headers import menu_text, quote, section
@@ -50,6 +52,7 @@ async def handle_tariff_menu(callback_query: CallbackQuery):
 
 @router.callback_query(AdminTariffCallback.filter(F.action == "create"), IsAdminFilter())
 async def start_tariff_creation(callback: CallbackQuery, state: FSMContext):
+    await state.clear()
     await state.set_state(TariffCreateState.group)
     await callback.message.edit_text(
         menu_text(
@@ -62,14 +65,16 @@ async def start_tariff_creation(callback: CallbackQuery, state: FSMContext):
         ),
         reply_markup=build_cancel_kb(),
     )
+    await remember_menu(callback.message, state)
 
 
 @router.message(TariffCreateState.group, IsAdminFilter())
 async def process_tariff_group(message: Message, state: FSMContext):
-    group_code = message.text.strip().lower()
+    respond = await menu_response(message, state)
+    group_code = (message.text or "").strip().lower()
 
     if not re.fullmatch(r"[a-z0-9_-]+", group_code):
-        await message.answer(
+        await respond(
             menu_text(
                 "Тарифы",
                 "❌ Код группы должен содержать только латинские буквы, цифры, дефисы и подчёркивания.",
@@ -81,7 +86,7 @@ async def process_tariff_group(message: Message, state: FSMContext):
 
     await state.update_data(group_code=group_code)
     await state.set_state(TariffCreateState.name)
-    await message.answer(
+    await respond(
         menu_text(
             "Тарифы",
             "📝 Введите <b>название тарифа</b>",
@@ -94,11 +99,12 @@ async def process_tariff_group(message: Message, state: FSMContext):
 
 @router.message(TariffCreateState.name, IsAdminFilter())
 async def process_tariff_name(message: Message, state: FSMContext):
-    name = message.text.strip()
+    respond = await menu_response(message, state)
+    name = (message.text or "").strip()
 
     is_valid, error_msg = validate_tariff_name(name)
     if not is_valid:
-        await message.answer(
+        await respond(
             menu_text("Тарифы", f"❌ {error_msg}", quote("Повторите ввод:")),
             reply_markup=build_cancel_kb(),
         )
@@ -106,7 +112,7 @@ async def process_tariff_name(message: Message, state: FSMContext):
 
     await state.update_data(name=name)
     await state.set_state(TariffCreateState.duration)
-    await message.answer(
+    await respond(
         menu_text("Тарифы", "📅 Введите <b>длительность тарифа в днях</b> (например: <i>30</i>):"),
         reply_markup=build_cancel_kb(),
     )
@@ -114,17 +120,18 @@ async def process_tariff_name(message: Message, state: FSMContext):
 
 @router.message(TariffCreateState.duration, IsAdminFilter())
 async def process_tariff_duration(message: Message, state: FSMContext):
+    respond = await menu_response(message, state)
     try:
-        days = int(message.text.strip())
+        days = int((message.text or "").strip())
         if days <= 0:
             raise ValueError
     except ValueError:
-        await message.answer(menu_text("Тарифы", "❌ Нужно число больше нуля."))
+        await respond(menu_text("Тарифы", "❌ Нужно число больше нуля."), reply_markup=build_cancel_kb())
         return
 
     await state.update_data(duration_days=days)
     await state.set_state(TariffCreateState.price)
-    await message.answer(
+    await respond(
         menu_text(
             "Тарифы",
             "💰 Введите <b>цену тарифа в рублях</b> (например: <i>150</i>)",
@@ -136,17 +143,18 @@ async def process_tariff_duration(message: Message, state: FSMContext):
 
 @router.message(TariffCreateState.price, IsAdminFilter())
 async def process_tariff_price(message: Message, state: FSMContext):
+    respond = await menu_response(message, state)
     try:
-        price = int(message.text.strip())
+        price = int((message.text or "").strip())
         if price < 0:
             raise ValueError
     except ValueError:
-        await message.answer(menu_text("Тарифы", "❌ Нужно число от нуля."))
+        await respond(menu_text("Тарифы", "❌ Нужно число от нуля."), reply_markup=build_cancel_kb())
         return
 
     await state.update_data(price_rub=price)
     await state.set_state(TariffCreateState.traffic)
-    await message.answer(
+    await respond(
         menu_text("Тарифы", "📦 Введите <b>лимит трафика в ГБ</b> (например: <i>100</i>, 0 — безлимит):"),
         reply_markup=build_cancel_kb(),
     )
@@ -154,36 +162,98 @@ async def process_tariff_price(message: Message, state: FSMContext):
 
 @router.message(TariffCreateState.traffic, IsAdminFilter())
 async def process_tariff_traffic(message: Message, state: FSMContext):
+    respond = await menu_response(message, state)
     try:
-        traffic = int(message.text.strip())
+        traffic = int((message.text or "").strip())
         if traffic < 0:
             raise ValueError
     except ValueError:
-        await message.answer(menu_text("Тарифы", "❌ Нужно число от нуля."))
+        await respond(menu_text("Тарифы", "❌ Нужно число от нуля."), reply_markup=build_cancel_kb())
         return
 
     await state.update_data(traffic_limit=traffic if traffic > 0 else None)
+    await state.set_state(TariffCreateState.traffic_reset)
+    await respond(_reset_prompt(), reply_markup=_reset_keyboard("new"))
+
+
+def _reset_prompt() -> str:
+    """Объясняет срок действия лимита."""
+    return menu_text(
+        "Сброс трафика",
+        "Без сброса лимит действует на весь срок. При ежемесячном сбросе лимит обновляется первого числа. Досрочное продление добавляет дни без обнуления расхода.",
+    )
+
+
+def _reset_keyboard(target: str) -> InlineKeyboardMarkup:
+    """Собирает выбор периода трафика."""
+    back = "cancel_tariff_creation" if target == "new" else AdminTariffCallback(action=f"view|{target}").pack()
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text="Без сброса", callback_data=f"set_reset|{target}|0"),
+                InlineKeyboardButton(text="Раз в месяц", callback_data=f"set_reset|{target}|1"),
+            ],
+            [InlineKeyboardButton(text="Отмена", callback_data=back)],
+        ]
+    )
+
+
+@router.callback_query(F.data.regexp(r"^edit_reset\|[0-9]+$"), IsAdminFilter())
+async def edit_reset(callback: CallbackQuery, state: FSMContext):
+    """Показывает выбор периода для существующего тарифа."""
+    target = callback.data.split("|")[1]
+    await state.set_state(TariffCreateState.traffic_reset)
+    await state.set_data({"reset_target": target})
+    await callback.message.edit_text(_reset_prompt(), reply_markup=_reset_keyboard(target))
+
+
+@router.callback_query(
+    F.data.regexp(r"^set_reset\|(new|[0-9]+)\|[01]$"), TariffCreateState.traffic_reset, IsAdminFilter()
+)
+async def select_reset(callback: CallbackQuery, state: FSMContext, session: AsyncSession):
+    """Сохраняет период трафика для нового или редактируемого тарифа."""
+    from database.timestamps import utc_now_naive
+
+    _, target, flag = callback.data.split("|")
+    if target != (await state.get_data()).get("reset_target", "new"):
+        await callback.answer("Откройте тариф заново.", show_alert=True)
+        return
+    if target != "new":
+        tariff = await session.get(Tariff, int(target))
+        await state.clear()
+        if tariff is None:
+            await callback.answer("Тариф не найден.", show_alert=True)
+            return
+        await set_monthly_traffic_reset(session, tariff, flag == "1")
+        tariff.updated_at = utc_now_naive()
+        await invalidate_tariff_cache(session, tariff.id)
+        text, markup = render_tariff_card(tariff)
+        await callback.message.edit_text(text=menu_text("Тарифы", text), reply_markup=markup)
+        return
+    await state.update_data(monthly_traffic_reset=flag == "1")
     await state.set_state(TariffCreateState.device_limit)
-    await message.answer(
+    await callback.message.edit_text(
         menu_text("Тарифы", "📱 Введите <b>лимит устройств (HWID)</b> для тарифа (например: <i>3</i>, 0 — безлимит):"),
         reply_markup=build_cancel_kb(),
     )
+    await remember_menu(callback.message, state)
 
 
 @router.message(TariffCreateState.device_limit, IsAdminFilter())
 async def process_tariff_device_limit(message: Message, state: FSMContext):
+    respond = await menu_response(message, state)
     try:
-        device_limit = int(message.text.strip())
+        device_limit = int((message.text or "").strip())
         if device_limit < 0:
             raise ValueError
     except ValueError:
-        await message.answer(menu_text("Тарифы", "❌ Нужно число от нуля."))
+        await respond(menu_text("Тарифы", "❌ Нужно число от нуля."), reply_markup=build_cancel_kb())
         return
 
     await state.update_data(device_limit=device_limit if device_limit > 0 else None)
     await state.set_state(TariffCreateState.vless)
 
-    await message.answer(
+    await respond(
         menu_text("Тарифы", "🔗 Этот тариф для выдачи VLESS (конфигурация для роутера)?"),
         reply_markup=InlineKeyboardMarkup(
             inline_keyboard=[
@@ -212,6 +282,7 @@ async def select_vless_creation(callback: CallbackQuery, state: FSMContext, sess
             "duration_days": data["duration_days"],
             "price_rub": data["price_rub"],
             "traffic_limit": data["traffic_limit"],
+            "monthly_traffic_reset": data.get("monthly_traffic_reset", False),
             "device_limit": data.get("device_limit"),
             "vless": vless_flag,
         },
@@ -246,6 +317,7 @@ async def handle_add_more_tariff(callback: CallbackQuery, state: FSMContext):
         menu_text("Тарифы", "📝 Введите <b>название следующего тарифа</b>:"),
         reply_markup=build_cancel_kb(),
     )
+    await remember_menu(callback.message, state)
 
 
 @router.callback_query(F.data == "done_tariff_group", IsAdminFilter())

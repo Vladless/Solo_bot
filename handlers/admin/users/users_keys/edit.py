@@ -5,6 +5,7 @@ from filters.admin_actions import admin_action_allowed
 from filters.permissions import PERM_KEY_VIEW
 from middlewares.session import operation_session
 from services.errors import ValidationError
+from services.profile_transfer import can_transfer_profile
 from services.subscription_keys import resolve_remnawave_server_ref
 
 from ...panel.headers import card, copy_fields, menu_text, quote, section
@@ -172,6 +173,7 @@ async def handle_key_edit(
             is_configurable=is_configurable,
             key_ref=str(key_ref),
             show_subscription_keys=show_subscription_keys,
+            can_transfer=await can_transfer_profile(session, callback_query.from_user.id),
         )
         kb_builder = InlineKeyboardBuilder.from_markup(kb_markup)
         hook_buttons = await process_admin_key_edit_menu(

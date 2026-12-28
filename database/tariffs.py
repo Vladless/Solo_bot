@@ -1,7 +1,7 @@
 import hashlib
 
 from collections import defaultdict
-from datetime import datetime
+from datetime import UTC, datetime
 
 from sqlalchemy import delete, func, insert, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -32,6 +32,18 @@ async def _invalidate_tariff_cache(tariff_id: int | None = None) -> None:
         await cache_delete(cache_key("tariff", tariff_id))
     await cache_delete_pattern("tariffs_cluster:*")
     await cache_delete_pattern("tariffs_public:*")
+
+
+async def set_monthly_traffic_reset(session: AsyncSession, tariff: Tariff, enabled: bool) -> None:
+    """Ставит смену режима в очередь без обнуления расхода посреди месяца."""
+    if tariff.monthly_traffic_reset == enabled:
+        return
+    tariff.monthly_traffic_reset = enabled
+    await session.execute(
+        update(Key)
+        .where(Key.tariff_id == tariff.id)
+        .values(traffic_reset_state={"pending": True, "completed": datetime.now(UTC).strftime("%Y-%m")})
+    )
 
 
 async def invalidate_tariff_cache(session: AsyncSession, tariff_id: int) -> None:

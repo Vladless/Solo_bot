@@ -2,6 +2,7 @@ import re
 
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.types import (
@@ -11,6 +12,7 @@ from aiogram.types import (
     InputMediaAnimation,
     InputMediaDocument,
     InputMediaPhoto,
+    InputMediaVideo,
 )
 from sqlalchemy import select
 
@@ -21,10 +23,8 @@ from database.tickets import get_ticket_delivery_identity
 
 def source_from_message(message) -> dict:
     """Сохраняет координаты исходного сообщения без его содержимого."""
-    media = message.animation or ((message.photo or [])[-1] if message.photo else message.document)
-    kind = (
-        "animation" if message.animation else "photo" if message.photo else "document" if message.document else "text"
-    )
+    kind = next((name for name in ("video", "animation", "photo", "document") if getattr(message, name, None)), "text")
+    media = message.photo[-1] if kind == "photo" else getattr(message, kind, None) if kind != "text" else None
     return {
         "bot_id": message.bot.id,
         "chat_id": message.chat.id,
@@ -83,6 +83,8 @@ def _media_kind(path: Path) -> str:
     """Определяет способ отправки сохранённого вложения."""
     if path.suffix.lower() == ".gif" or path.name.lower().endswith("_animation.mp4"):
         return "animation"
+    if path.name.lower().endswith("_video.mp4"):
+        return "video"
     return "photo" if path.suffix.lower() in {".jpg", ".jpeg", ".png", ".webp"} else "document"
 
 
@@ -110,6 +112,25 @@ def _client_ticket_keyboard(ticket_id: str) -> InlineKeyboardMarkup | None:
     if not url:
         return None
     return InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text=WEB_CABINET, url=url)]])
+
+
+async def _send_text(method, msg, value: str, **kwargs: Any):
+    """Доставляет форматированный ответ либо исходный текст при ошибке разметки."""
+    if msg.author == "agent" and kwargs["chat_id"] > 0:
+        from .formatting import agent_markup
+
+        markup = getattr(msg, "telegram_html", None) or agent_markup(value)
+        if markup:
+            try:
+                return await method(text=markup, **{**kwargs, "parse_mode": "HTML"})
+            except TelegramBadRequest as error:
+                reason = str(error).lower()
+                if not any(
+                    marker in reason
+                    for marker in ("parse entities", "parse message text", "entity", "url_invalid", "wrong http url")
+                ):
+                    raise
+    return await method(text=value, **kwargs)
 
 
 async def send_message_parts(
@@ -171,11 +192,14 @@ async def send_message_parts(
         if ref is not None:
             try:
                 if kind == "text":
-                    await bot.edit_message_text(text=value, message_id=ref.telegram_message_id, **kwargs)
+                    await _send_text(bot.edit_message_text, msg, value, message_id=ref.telegram_message_id, **kwargs)
                 else:
-                    cls = {"photo": InputMediaPhoto, "animation": InputMediaAnimation, "document": InputMediaDocument}[
-                        kind
-                    ]
+                    cls = {
+                        "photo": InputMediaPhoto,
+                        "animation": InputMediaAnimation,
+                        "document": InputMediaDocument,
+                        "video": InputMediaVideo,
+                    }[kind]
                     await bot.edit_message_media(
                         chat_id=chat_id,
                         reply_markup=kwargs.get("reply_markup"),
@@ -193,9 +217,9 @@ async def send_message_parts(
             if topic_id:
                 kwargs["message_thread_id"] = topic_id
             if kind == "text":
-                sent = await bot.send_message(text=value, **kwargs)
+                sent = await _send_text(bot.send_message, msg, value, **kwargs)
             else:
-                send = {"photo": bot.send_photo, "animation": bot.send_animation, "document": bot.send_document}[kind]
+                send = getattr(bot, f"send_{kind}")
                 sent = await send(**{kind: FSInputFile(value)}, **kwargs)
             ref = TicketTelegramMessage(
                 ticket_message_id=msg.id,
@@ -243,6 +267,7 @@ async def apply_telegram_edit(message, *, forum: bool) -> bool:
     """Применяет правку известного оригинала и обновляет копии."""
     from handlers.support_bot.media import collect_attachment
 
+    from .formatting import native_markup
     from .messages import edit_message
 
     source = source_from_message(message)
@@ -295,7 +320,8 @@ async def apply_telegram_edit(message, *, forum: bool) -> bool:
             session,
             ticket_id=ticket.id,
             message_id=msg.id,
-            body=(message.text or message.caption or "")[:4000],
+            body=(message.text or message.caption or "").strip()[:4000],
+            telegram_html=native_markup(message) if forum else None,
             attachments=attachments,
         )
         ref.source_edited_at = source["source_edited_at"] or datetime.now(UTC)

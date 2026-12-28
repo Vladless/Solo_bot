@@ -22,6 +22,7 @@ from services.payments.limits import payment_limit_error
 from services.payments.web_methods import issue_web_payment, resolve_web_method
 from services.payments.yookassa.amounts import (
     YOOKASSA_AMOUNTS,
+    YOOKASSA_METHODS,
     YOOKASSA_PROVIDERS,
     quote_yookassa_amount,
     saved_yookassa_amounts,
@@ -61,7 +62,7 @@ def quote_payment_amount(provider_id: str, amount, currency: str = "RUB") -> dic
         raise ValueError(texts.YOOKASSA_RUB_REQUIRED)
     quote = quote_yookassa_amount(
         amount,
-        method="sbp" if provider == "YOOKASSA_SBP" else "ordinary",
+        method=YOOKASSA_METHODS.get(provider, "ordinary"),
         percent=None if provider in YOOKASSA_PROVIDERS else 0,
     )
     return quote.public(provider, currency.upper())

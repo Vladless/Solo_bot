@@ -358,6 +358,7 @@ async def handle_sync_server(
     session: AsyncSession,
 ):
     from panels.remnawave_runtime import remnawave_api
+    from services.tariffs.traffic_reset import traffic_strategy
 
     server_name = callback_data.data
 
@@ -528,6 +529,7 @@ async def handle_sync_server(
                             telegram_id=_ptg,
                             email=_pemail or None,
                             active_user_inbounds=inbound_ids,
+                            traffic_limit_strategy=traffic_strategy(tariff),
                             traffic_limit_bytes=traffic_limit_bytes,
                             hwid_device_limit=saved_device_limit(key, tariff),
                         )
@@ -627,6 +629,8 @@ async def handle_sync_cluster(
     callback_data: AdminClusterCallback,
     session: AsyncSession,
 ):
+    from services.tariffs.traffic_reset import traffic_strategy
+
     cluster_name = callback_data.data
 
     try:
@@ -801,6 +805,7 @@ async def handle_sync_cluster(
                                 telegram_id=_ptg,
                                 email=_pemail or None,
                                 active_user_inbounds=inbound_ids,
+                                traffic_limit_strategy=traffic_strategy(tariff),
                                 traffic_limit_bytes=traffic_limit_bytes,
                                 hwid_device_limit=saved_device_limit(key, tariff),
                             )
@@ -861,7 +866,7 @@ async def handle_sync_cluster(
                                 "username": key["email"],
                                 "expireAt": expire_iso,
                                 "status": "ACTIVE",
-                                "trafficLimitStrategy": "NO_RESET",
+                                "trafficLimitStrategy": traffic_strategy(tariff),
                                 "trafficLimitBytes": traffic_limit_bytes,
                                 "hwidDeviceLimit": hwid_limit,
                                 "activeInternalSquads": inbound_ids,
@@ -1098,6 +1103,7 @@ async def handle_sync_cluster(
                                     telegram_id=_ptg,
                                     email=_pemail or None,
                                     active_user_inbounds=inbound_ids,
+                                    traffic_limit_strategy=traffic_strategy(tariff),
                                     traffic_limit_bytes=traffic_limit_bytes,
                                     hwid_device_limit=saved_device_limit(key, tariff),
                                 )
@@ -1107,7 +1113,7 @@ async def handle_sync_cluster(
                                     "username": key["email"],
                                     "expireAt": expire_iso,
                                     "status": "ACTIVE",
-                                    "trafficLimitStrategy": "NO_RESET",
+                                    "trafficLimitStrategy": traffic_strategy(tariff),
                                     "trafficLimitBytes": traffic_limit_bytes,
                                     "hwidDeviceLimit": hwid_limit,
                                     "activeInternalSquads": inbound_ids,

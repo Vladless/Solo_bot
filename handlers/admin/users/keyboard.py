@@ -91,6 +91,7 @@ async def build_user_edit_kb(
     has_email: bool = False,
     has_tg: bool = False,
     legacy_tg_id: int | None = None,
+    can_transfer: bool = False,
 ) -> InlineKeyboardMarkup:
     builder = InlineKeyboardBuilder()
     current_time = datetime.now(tz=timezone.utc)
@@ -116,7 +117,11 @@ async def build_user_edit_kb(
     builder.row(button("💸 Баланс", "users_balance_edit"), button("✉️ Написать", "users_send_message"))
     builder.row(button("🕘 Действия", "users_audit", "all|all|0"), button("🧾 Подписки", "users_sub_history"))
     builder.row(button("🤝 Рефералы", "users_export_referrals"), button("🎁 Подарки", "users_gifts"))
+    builder.row(button("🎟 Промокоды", "users_coupons", "0"))
     builder.row(button("🌐 Кабинет", "users_site"), button("♻️ Вернуть пробный", "users_trial_restore"))
+
+    if can_transfer:
+        builder.row(button("↗️ Перенести профиль", "users_transfer"))
 
     if has_email and has_tg:
         builder.row(
@@ -308,6 +313,7 @@ def build_key_edit_kb(
     is_configurable: bool = False,
     key_ref: str | None = None,
     show_subscription_keys: bool = False,
+    can_transfer: bool = False,
 ) -> InlineKeyboardMarkup:
     builder = InlineKeyboardBuilder()
     resolved_key_ref = key_ref or build_admin_key_ref(key_details.get("client_id"), email)
@@ -339,6 +345,8 @@ def build_key_edit_kb(
     for i in range(0, len(service), 2):
         builder.row(*service[i : i + 2])
 
+    if can_transfer:
+        builder.row(button("↗️ Сменить владельца", "users_move_key"))
     builder.row(
         button("▶️ Включить" if is_frozen else "⛔ Отключить", "users_unfreeze" if is_frozen else "users_freeze"),
         button("❌ Удалить", "users_delete_key"),

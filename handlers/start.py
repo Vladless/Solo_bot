@@ -187,13 +187,13 @@ async def process_start_logic(
             )
             return
 
-    _MAX_START_PAYLOAD_LEN = 256
-    _MAX_START_PARTS = 20
-    if text and len(text) > _MAX_START_PAYLOAD_LEN:
-        text = text[:_MAX_START_PAYLOAD_LEN]
+    max_start_payload_len = 256
+    max_start_parts = 20
+    if text and len(text) > max_start_payload_len:
+        text = text[:max_start_payload_len]
     parts = _split_start_payload(text)
-    if len(parts) > _MAX_START_PARTS:
-        parts = parts[:_MAX_START_PARTS]
+    if len(parts) > max_start_parts:
+        parts = parts[:max_start_parts]
 
     campaign = next((part.strip() for part in parts if part.strip().startswith("utm_")), None)
     set_client_invite(None, None)
@@ -214,6 +214,7 @@ async def process_start_logic(
             campaign = None
 
     gift_detected = False
+    coupon_links = []
     if parts:
         for part in parts:
             part = part.strip()
@@ -222,8 +223,8 @@ async def process_start_logic(
             await run_hooks("start_link", message=message, state=state, session=session, user_data=user_data, part=part)
             if part.startswith("utm_"):
                 continue
-            if "coupons" in part:
-                await handle_coupon_link(part, message, state, session, admin, user_data)
+            if part.startswith("coupons"):
+                coupon_links.append(part)
                 continue
             if "gift" in part:
                 await state.clear()
@@ -241,6 +242,8 @@ async def process_start_logic(
     inserted = None
     if not gift_detected and not await check_user_exists(session, user_data["tg_id"]):
         inserted = await add_user(session=session, **user_data)
+    for part in coupon_links:
+        await handle_coupon_link(part, message, state, session, admin, user_data)
     if campaign and inserted is None:
         user = await resolve_user_optional(session, TelegramId(user_data["tg_id"]))
         if user is not None and user.source_code is None:
@@ -336,7 +339,7 @@ async def handle_cabinet_tab_link(message, tab):
 
 
 async def handle_coupon_link(part, message, state, session, admin, user_data):
-    code = part.split("coupons")[1].strip("_")
+    code = part.partition("coupons")[2].removeprefix("_")
     await activate_coupon(message, state, session, code, admin=admin, user_data=user_data)
 
 

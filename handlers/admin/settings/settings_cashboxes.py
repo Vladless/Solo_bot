@@ -8,6 +8,7 @@ from core.bootstrap import PAYMENTS_CONFIG, update_payments_config
 from core.settings.payment_limits import payment_bounds, rubles, update_payment_limit
 from core.settings.providers_order_config import update_providers_order
 from filters.admin import IsAdminFilter, get_admin_context
+from handlers.menu_dialog import menu_response, remember_menu
 from services.payments.providers import PROVIDERS_BASE, _get_effective_order
 from settings import config as settings_config
 from settings.buttons import BACK
@@ -91,25 +92,27 @@ async def edit_cashbox_limit(callback: CallbackQuery, callback_data: AdminPanelC
         reply_markup=_back_to_cashbox(provider),
     )
     await callback.answer()
+    await remember_menu(callback.message, state)
 
 
 @router.message(CashboxLimitState.amount)
 async def save_cashbox_limit(message: Message, state: FSMContext, session: AsyncSession) -> None:
     """Сохраняет сумму и показывает действующие границы."""
+    respond = await menu_response(message, state)
     data = await state.get_data()
     provider = data.get("limit_provider")
     if not await _can_edit_limit(message, provider):
         await state.clear()
-        await message.answer("Недостаточно прав.")
+        await respond("Недостаточно прав.")
         return
     try:
         await update_payment_limit(session, provider, data.get("limit_field"), message.text or "")
     except ValueError as exc:
-        await message.answer(str(exc), reply_markup=_back_to_cashbox(provider))
+        await respond(str(exc), reply_markup=_back_to_cashbox(provider))
         return
     await state.clear()
     low, high = payment_bounds(provider)
-    await message.answer(
+    await respond(
         menu_text(
             PAYMENT_PROVIDER_TITLES[provider],
             SETTING_UPDATED,

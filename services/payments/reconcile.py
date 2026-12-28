@@ -73,7 +73,7 @@ async def reconcile_pending_payment(payment: dict) -> str:
         status = str((current or {}).get("status") or "").lower()
         return "success" if status == "success" else "canceled" if status in {"canceled", "cancelled"} else ""
 
-    if provider not in {"yookassa", "yookassa_sbp"}:
+    if provider not in {"yookassa", "yookassa_sbp", "yookassa_smart"}:
         from services.payments.web_methods import reconcile_web_payment
 
         return await reconcile_web_payment(payment)

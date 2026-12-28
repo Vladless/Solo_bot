@@ -365,10 +365,7 @@ async def key_cluster_mode(
                 raise ValueError(f"Ключ не найден после создания: {email}")
             created_client_id = key_record.get("client_id") or client_id
 
-            if price_to_charge and not skip_balance_charge:
-                await record_paid_purchase(
-                    operation, billing_user_id, int(price_to_charge), "tariff_purchase", created_client_id
-                )
+            gift = None
 
             if gift_id:
                 from database.gifts import get_gift_locked
@@ -379,6 +376,14 @@ async def key_cluster_mode(
                     raise ValueError("Подарок не найден")
                 await complete_gift_activation(operation, gift, uid, tg_notify)
 
+            await record_paid_purchase(
+                operation,
+                billing_user_id,
+                0 if skip_balance_charge else int(price_to_charge or 0),
+                "tariff_purchase",
+                created_client_id,
+                carried_credit_rub=int(getattr(gift, "selected_price_rub", None) or 0) if skip_balance_charge else 0,
+            )
             final_link = key_record.get("link", "")
 
             if is_trial:

@@ -1,4 +1,6 @@
-from datetime import datetime, timezone
+from dataclasses import dataclass
+from datetime import date, datetime, time, timezone
+from zoneinfo import ZoneInfo
 
 from sqlalchemy import and_, distinct, exists, func, not_, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -77,6 +79,47 @@ async def get_recipient_emails(session: AsyncSession, tg_ids: list[int]) -> dict
     return emails
 
 
+@dataclass(frozen=True)
+class RegistrationPeriod:
+    since: date
+    until: date | None = None
+
+    def __post_init__(self):
+        if not self.since:
+            raise ValueError("Укажите начальную дату регистрации.")
+        if self.until and self.until < self.since:
+            raise ValueError("Конечная дата не может быть раньше начальной.")
+        if self.since == date.min:
+            raise ValueError("Проверьте начальную дату регистрации.")
+
+    def encode(self) -> str:
+        """Сохраняет одну дату или период в параметре аудитории."""
+        return f"{self.since}/{self.until}" if self.until else self.since.isoformat()
+
+    @classmethod
+    def parse(cls, value: str | None) -> "RegistrationPeriod":
+        """Читает даты из параметра аудитории."""
+        start, separator, end = (value or "").partition("/")
+        try:
+            since = date.fromisoformat(start)
+            until = date.fromisoformat(end) if separator else None
+        except ValueError as exc:
+            raise ValueError("Проверьте даты регистрации.") from exc
+        period = cls(since, until)
+        if period.encode() != value:
+            raise ValueError("Укажите даты регистрации в формате ГГГГ-ММ-ДД.")
+        return period
+
+    def utc_bounds(self) -> tuple[datetime, datetime | None]:
+        """Переводит обе границы московских суток в UTC базы."""
+        moscow = ZoneInfo("Europe/Moscow")
+        start = datetime.combine(self.since, time.min, moscow).astimezone(timezone.utc).replace(tzinfo=None)
+        end = None
+        if self.until:
+            end = datetime.combine(self.until, time.max, moscow).astimezone(timezone.utc).replace(tzinfo=None)
+        return start, end
+
+
 async def get_recipients(
     session: AsyncSession,
     send_to: str,
@@ -95,7 +138,17 @@ async def get_recipients(
         User.tg_id, User.identity_id, channel=channel, telegram_only=telegram_only, canonical=canonical
     )
 
-    if send_to == "subscribed":
+    if send_to == "trial_restored":
+        return [], 0
+    if send_to == "joined_since":
+        start, end = RegistrationPeriod.parse(cluster_name).utc_bounds()
+        query = select(distinct(recipient_col)).where(
+            User.tg_id > 0, User.created_at >= start, *tg_filters, _not_banned(User.id)
+        )
+        if end is not None:
+            query = query.where(User.created_at <= end)
+
+    elif send_to == "subscribed":
         query = (
             select(distinct(recipient_col))
             .join(Key, Key.user_id == User.id)
@@ -217,3 +270,19 @@ async def get_broadcast_addresses(session: AsyncSession, user_ids: list[int]) ->
         )
         addresses.update({int(row.id): {"tg_id": public_tg_id(row.tg_id), "email": row.email} for row in result.all()})
     return addresses
+
+
+async def restored_trial_recipients(session, user_ids: list[int]) -> list[UserId]:
+    """Отбирает клиентов с доступным пробником и действующим Telegram-чатом."""
+    recipients = []
+    for start in range(0, len(user_ids), 2000):
+        ids = await session.scalars(
+            select(User.id).where(
+                User.id.in_(user_ids[start : start + 2000]),
+                User.trial.in_([0, -1]),
+                User.tg_id > 0,
+                _not_banned(User.id),
+            )
+        )
+        recipients.extend(UserId(uid) for uid in ids)
+    return recipients

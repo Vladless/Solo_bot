@@ -40,22 +40,14 @@ async def _forum_part(session, ticket, msg, bot, chat_id):
     """Восстанавливает доступность темы без потери сохранённых частей."""
     from aiogram.exceptions import TelegramBadRequest
 
-    from .queue import queue_topic_state
     from .telegram import send_message_parts
 
     try:
         return await send_message_parts(session, msg, chat_id=chat_id, topic_id=ticket.topic_id, one_part=True)
     except TelegramBadRequest as error:
-        reason = str(error).lower()
-        if "topic_closed" in reason or "topic is closed" in reason:
-            await bot.reopen_forum_topic(chat_id, ticket.topic_id)
-            await queue_topic_state(session, ticket)
-            return True
-        if "message thread not found" in reason or "topic_id_invalid" in reason or "topic_deleted" in reason:
-            ticket.topic_id = None
-            ticket.topic_header_message_id = None
-            return True
-        raise
+        from .forum_delivery import recover_topic
+
+        return await recover_topic(session, ticket, bot, chat_id, error)
 
 
 async def _message(job, *, sessionmaker) -> None:
@@ -64,11 +56,14 @@ async def _message(job, *, sessionmaker) -> None:
     from .forum import forum_chat_id
     from .telegram import _delete_ref, send_message_parts
 
+    created_topic = False
     while True:
         async with sessionmaker() as session:
             ticket = await session.scalar(select(Ticket).where(Ticket.id == job["ticket_id"]).with_for_update())
             if ticket is None:
                 return
+            if created_topic and not ticket.topic_id:
+                raise RuntimeError("Новая тема поддержки недоступна, доставка будет повторена")
             delivery = await _lease(session, job)
             msg = await session.get(TicketMessage, job["ticket_message_id"])
             if msg is None or msg.ticket_id != ticket.id:
@@ -106,6 +101,7 @@ async def _message(job, *, sessionmaker) -> None:
                         from .forum_delivery import ensure_delivery_header, ensure_delivery_topic
 
                         before = (ticket.topic_id, ticket.topic_chat_id, ticket.topic_bot_id)
+                        created_topic |= not ticket.topic_id
                         await ensure_delivery_topic(session, ticket)
                         if before != (ticket.topic_id, ticket.topic_chat_id, ticket.topic_bot_id):
                             changed = True
@@ -164,6 +160,7 @@ async def _message(job, *, sessionmaker) -> None:
                 from .forum_delivery import ensure_delivery_header, ensure_delivery_topic
 
                 before = (ticket.topic_id, ticket.topic_chat_id, ticket.topic_bot_id)
+                created_topic |= not ticket.topic_id
                 await ensure_delivery_topic(session, ticket)
                 if before != (ticket.topic_id, ticket.topic_chat_id, ticket.topic_bot_id):
                     await session.commit()

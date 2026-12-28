@@ -165,12 +165,13 @@ async def record_paid_purchase(
     previous_expiry_ms: int | None = None,
     new_expiry_ms: int | None = None,
     previous_basis: list | None = None,
+    carried_credit_rub: int = 0,
     switched: bool = False,
     cashback_withheld_rub: int = 0,
     quote: CashbackQuote | None = None,
 ) -> int:
     """Учитывает покупку, бонус и его возвращаемую часть в транзакции списания."""
-    if amount <= 0 and not previous_basis:
+    if amount <= 0 and operation == "gift_create":
         return 0
     from database.tracking_sources import record_campaign_purchase
 
@@ -187,7 +188,7 @@ async def record_paid_purchase(
         reward = int(
             await process_cashback(session, uid, amount, operation=operation, reference=reference, quote=quote)
         )
-    if operation == "gift_create" or not (previous_basis or reward):
+    if operation == "gift_create":
         return reward
 
     key_filter = (Key.user_id == uid, Key.client_id == reference)
@@ -198,10 +199,12 @@ async def record_paid_purchase(
             select(Key).where(*key_filter).with_for_update().execution_options(populate_existing=True)
         )
         if key is None:
+            if not reward:
+                return 0
             raise ValueError("Подписка для учёта кэшбэка не найдена")
         new_expiry_ms = normalize_expiry_ms(key.expiry_time)
         previous_basis = key.cashback_basis
-        previous_expiry_ms = new_expiry_ms
+        previous_expiry_ms = 0 if operation == "tariff_purchase" else new_expiry_ms
     now_ms = int(time() * 1000)
     new_basis = roll_cashback_basis(
         previous_basis,
@@ -210,6 +213,7 @@ async def record_paid_purchase(
         reward,
         switched=switched,
         withheld=cashback_withheld_rub,
+        paid_rub=amount + carried_credit_rub - cashback_withheld_rub,
     )
     result = await session.execute(
         update(Key).where(*key_filter).values(cashback_basis=new_basis or None).returning(Key.email)

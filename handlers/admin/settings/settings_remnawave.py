@@ -13,6 +13,7 @@ from core.settings.remnawave_config import (
     get_host_rotation_allowed,
     get_load_monitor_groups,
     get_node_health_allowed,
+    is_auto_maintenance_enabled,
     is_host_auto_disable_enabled,
     is_load_monitor_enabled,
     update_remnawave_config,
@@ -20,6 +21,7 @@ from core.settings.remnawave_config import (
 from database import async_session_maker, get_servers
 from logger import logger
 from panels import remnawave as remnawave_panel
+from services.remnawave_availability import panel_monitor
 from settings.buttons import BACK
 from settings.config import REMNAWAVE_LOGIN, REMNAWAVE_PASSWORD, REMNAWAVE_TOKEN_LOGIN_ENABLED
 
@@ -105,6 +107,9 @@ def _load_group_by_index(groups: list[dict[str, Any]], page: int) -> tuple[int, 
 
 
 def _root_text() -> str:
+    maintenance = "Включён" if is_auto_maintenance_enabled() else "Выключен"
+    if panel_monitor.active:
+        maintenance = "Бот на техработах из-за потери связи"
     node_state = "✅ Включён" if _node_health_enabled() else "❌ Выключен"
     rot_state = "✅ Включена" if _host_rotation_enabled() else "❌ Выключена"
     load_state = "✅ Включён" if is_load_monitor_enabled() else "❌ Выключен"
@@ -113,6 +118,12 @@ def _root_text() -> str:
         "Remnawave",
         "Фоновые задачи по API панели.",
         card(
+            section(
+                "🛠 Автотехрежим",
+                f"Статус: {maintenance}",
+                "Проверка каждые 30 секунд. Если все включённые панели недоступны дважды подряд, "
+                "бот приостановит обслуживание. При восстановлении связи ручной техрежим сохранится.",
+            ),
             section("🩺 Проверка нод", f"Статус: {node_state}", f"Интервал: {_node_interval()} мин"),
             section(
                 "🔀 Ротация хостов",
@@ -341,10 +352,21 @@ async def open_remnawave_settings(callback: CallbackQuery) -> None:
     await callback.message.edit_text(
         text=_root_text(),
         reply_markup=build_settings_remnawave_kb(
-            _node_health_enabled(), _host_rotation_enabled(), is_load_monitor_enabled()
+            _node_health_enabled(), _host_rotation_enabled(), is_load_monitor_enabled(), is_auto_maintenance_enabled()
         ),
     )
     await callback.answer()
+
+
+@router.callback_query(AdminPanelCallback.filter(F.action == "rw_auto_maintenance"))
+async def toggle_auto_maintenance(callback: CallbackQuery) -> None:
+    """Переключает автоматический техрежим при потере связи с панелями."""
+    async with async_session_maker() as session:
+        await update_remnawave_config(
+            session, {**REMNAWAVE_CONFIG, "AUTO_MAINTENANCE_ENABLED": not is_auto_maintenance_enabled()}
+        )
+    panel_monitor.reset()
+    await open_remnawave_settings(callback)
 
 
 @router.callback_query(AdminPanelCallback.filter(F.action == "rw_node_menu"))

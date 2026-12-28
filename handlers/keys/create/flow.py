@@ -24,7 +24,7 @@ from database.tariffs import create_subgroup_hash, get_tariffs
 from database.users import get_balance
 from handlers.admin.panel.keyboard import AdminPanelCallback
 from handlers.payments.cashback_display import cashback_rules, with_cashback
-from handlers.payments.fast_payment_flow import try_fast_payment_flow
+from handlers.payments.fast_payment_flow import payment_choice_enabled, try_fast_payment_flow
 from handlers.utils import edit_or_send_message, format_discount_time_left, get_least_loaded_cluster
 from hooks.hook_buttons import insert_hook_buttons
 from hooks.processors import process_tariff_menu
@@ -121,10 +121,10 @@ async def handle_key_creation(
 
                 if trial_price > 0:
                     balance = await get_balance(session, tg_id)
-                    if balance < trial_price:
-                        shortfall = ceil(trial_price - balance)
+                    if balance < trial_price or payment_choice_enabled(trial_price):
+                        shortfall = max(0, ceil(trial_price - balance))
                         handled = await try_fast_payment_flow(
-                            message_or_query if isinstance(message_or_query, CallbackQuery) else None,
+                            message_or_query,
                             session,
                             state,
                             tg_id=tg_id,

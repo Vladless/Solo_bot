@@ -45,6 +45,7 @@ type Props = {
   details: { device_limit?: number | null; traffic_limit_gb?: number | null } | null | undefined;
   deviceOptions: number[];
   trafficOptions: number[];
+  separatePacks?: boolean;
   checkoutSlug: string;
   labels: AddonsScreenLabels;
   onClose: () => void;
@@ -52,7 +53,7 @@ type Props = {
 };
 
 export function DefaultAddonsScreen({
-  t, focus, activeKey, details, deviceOptions, trafficOptions, checkoutSlug, labels, onClose, isPreview = false,
+  t, focus, activeKey, details, deviceOptions, trafficOptions, separatePacks = false, checkoutSlug, labels, onClose, isPreview = false,
 }: Props) {
   const navigate = useBlockNavigate();
   const mut = useAccountMutations();
@@ -64,13 +65,16 @@ export function DefaultAddonsScreen({
   const hasAnyAddonOption = hasDeviceOptions || hasTrafficOptions;
 
   const [deviceDraft, setDeviceDraft] = useState(() => {
+    if (separatePacks) return "";
     const dev = details?.device_limit ?? null;
     return dev != null && wantDevice && deviceOptions.length > 0 ? String(dev) : "";
   });
   const [trafficDraft, setTrafficDraft] = useState(() => {
+    if (separatePacks) return "";
     const tr = details?.traffic_limit_gb ?? null;
     return tr != null && wantTraffic && trafficOptions.length > 0 ? String(tr) : "";
   });
+  const canSubmit = hasAnyAddonOption && (!separatePacks || Boolean(trafficDraft || deviceDraft));
   const [submitBusy, setSubmitBusy] = useState(false);
   const [previewPriceRub, setPreviewPriceRub] = useState<number | null>(null);
   const [previewBusy, setPreviewBusy] = useState(false);
@@ -120,7 +124,7 @@ export function DefaultAddonsScreen({
   const totalText = previewBusy ? "..." : previewPriceRub != null ? `${previewPriceRub} ₽` : "—";
 
   const onSubmit = () => {
-    if (!activeKey || submitBusy) return;
+    if (!activeKey || submitBusy || !canSubmit) return;
     setSubmitBusy(true);
     try {
       const params = new URLSearchParams();
@@ -166,7 +170,7 @@ export function DefaultAddonsScreen({
           <button
             key={valStr}
             type="button"
-            onClick={() => onChange(valStr)}
+            onClick={() => onChange(separatePacks && isActive ? "" : valStr)}
             style={{
               padding: `${t.space.md}px ${t.space.sm}px`,
               borderRadius: t.radius.sm,
@@ -206,7 +210,10 @@ export function DefaultAddonsScreen({
       {hasTrafficOptions ? (
         <div>
           <div style={sectionLabelStyle}>{labels.trafficLabel}</div>
-          {renderOptions(trafficOptions.map((v) => ({ value: v, label: v <= 0 ? labels.trafficUnlimitedText : labels.trafficUnitFormat.replace("{n}", String(v)) })), trafficDraft, setTrafficDraft)}
+          {renderOptions(trafficOptions.map(value => {
+            const label = value <= 0 ? labels.trafficUnlimitedText : labels.trafficUnitFormat.replace("{n}", String(value));
+            return { value, label: separatePacks && value > 0 && !label.startsWith("+") ? "+" + label : label };
+          }), trafficDraft, setTrafficDraft)}
         </div>
       ) : null}
       {!hasAnyAddonOption ? (
@@ -240,13 +247,13 @@ export function DefaultAddonsScreen({
         <button
           type="button"
           onClick={onSubmit}
-          disabled={submitBusy || !hasAnyAddonOption}
+          disabled={submitBusy || !canSubmit}
           style={{
             ...btnRed(t),
             flex: 1,
             justifyContent: "center",
-            cursor: submitBusy || !hasAnyAddonOption ? "default" : "pointer",
-            opacity: submitBusy || !hasAnyAddonOption ? 0.5 : 1,
+            cursor: submitBusy || !canSubmit ? "default" : "pointer",
+            opacity: submitBusy || !canSubmit ? 0.5 : 1,
           }}
         >
           {submitBusy ? "..." : labels.submitLabel}

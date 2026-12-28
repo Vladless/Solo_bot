@@ -172,7 +172,7 @@ class RemoveCoupon(Confirmed):
 
 @tool("coupon_delete", RemoveCoupon, perm.PERM_COUPONS, write=True, full=True)
 async def delete_coupon(session, args, actor):
-    """Удалить купон вместе с историей использований."""
+    """Удалить купон с сохранением истории активаций."""
     from database.coupons import delete_coupon as remove
 
     code = await session.scalar(select(Coupon.code).where(Coupon.id == args.coupon_id).with_for_update())
@@ -202,11 +202,14 @@ async def delete_gift(session, args, actor):
 async def restore_all_trials(session, args, actor):
     """Вернуть пробный период всем клиентам без подписок."""
     from api.v2.routes.management import _admin_rate_limit
-
-    from .review import trial_condition
+    from services.trial_restore import restore_trials_without_keys
 
     await _admin_rate_limit(actor, "restore_trials", 3, 300)
-    return {"restored": await apply_targets(session, update(User).where(trial_condition()).values(trial=0), User.id)}
+    targets = session.info.pop("mcp_targets")
+    restored = await restore_trials_without_keys(session, targets)
+    if restored != len(targets):
+        raise HTTPException(409)
+    return {"restored": restored}
 
 
 @tool("backup", Confirmed, perm.PERM_MANAGEMENT, write=True, full=True)

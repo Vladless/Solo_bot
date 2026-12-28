@@ -267,12 +267,18 @@ async def mark_trial_started_if_eligible(session: AsyncSession, tg_id: int) -> N
     await write_resource_rows(session, stmt, User.id, "core.summary")
 
 
-async def update_trial(session: AsyncSession, legacy_user_ref: int, status: int):
+async def update_trial(session: AsyncSession, legacy_user_ref: int, status: int) -> UserId | None:
+    """Обновляет пробный период, сохраняя уже доступное право при восстановлении."""
     u = await resolve_user_optional(session, legacy_user_ref)
     if u is None:
         return
     uid = u.id
-    await session.execute(update(User).where(User.id == uid).values(trial=status))
+    stmt = update(User).where(User.id == uid)
+    if status == 0:
+        stmt = stmt.where(or_(User.trial.is_(None), User.trial.notin_([0, -1])))
+    result = await session.execute(stmt.values(trial=status))
+    if not result.rowcount:
+        return None
     defer_resource_change(session, "core.summary", user_id=uid)
     refs = [uid] if u.tg_id is None else [uid, u.tg_id]
     keys = [
@@ -288,6 +294,7 @@ async def update_trial(session: AsyncSession, legacy_user_ref: int, status: int)
             await invalidate_profile_cache(u.tg_id)
             invalidate_user_snapshot(u.tg_id)
     logger.info(f"[DB] Триал статус обновлён для пользователя id={uid}: {status}")
+    return UserId(uid)
 
 
 async def grant_extended_trial_for_users(session: AsyncSession, user_ids: list[int]) -> None:
@@ -302,6 +309,11 @@ async def grant_extended_trial_for_users(session: AsyncSession, user_ids: list[i
             .returning(User.id, User.tg_id)
         )
     ).all()
+    await invalidate_trial_profiles(session, rows)
+
+
+async def invalidate_trial_profiles(session: AsyncSession, rows) -> None:
+    """Обновляет кэш и сводки клиентов после изменения пробного периода."""
     for uid, _ in rows:
         defer_resource_change(session, "core.summary", user_id=uid)
     keys = [
@@ -425,6 +437,14 @@ async def upsert_user(
     return dict(row)
 
 
+async def stop_user_autopay(session: AsyncSession, uid: int) -> None:
+    """Отзывает согласия на списания при удалении владельца."""
+    await delete_recurring_user_data(session, uid)
+    await delete_kassai_recurring_user_data(session, uid)
+    await delete_overpay_recurring_user_data(session, uid)
+    await delete_payhot_recurring_user_data(session, uid)
+
+
 async def delete_user_data(session: AsyncSession, legacy_user_ref: int):
     from database.keys import delete_key
 
@@ -478,10 +498,7 @@ async def delete_user_data(session: AsyncSession, legacy_user_ref: int):
     await delete_key(session, UserId(uid))
     await session.execute(delete(TemporaryData).where(TemporaryData.user_id == uid))
     await session.execute(delete(BlockedUser).where(BlockedUser.user_id == uid))
-    await delete_recurring_user_data(session, uid)
-    await delete_kassai_recurring_user_data(session, uid)
-    await delete_overpay_recurring_user_data(session, uid)
-    await delete_payhot_recurring_user_data(session, uid)
+    await stop_user_autopay(session, uid)
     await delete_partner_user_data(session, uid)
 
     for model in (WebPushSubscription, WebNotification):

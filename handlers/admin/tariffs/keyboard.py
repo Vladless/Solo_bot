@@ -305,6 +305,12 @@ def build_edit_tariff_fields_kb(tariff_id: int) -> InlineKeyboardMarkup:
             ],
             [
                 InlineKeyboardButton(
+                    text="🔄 Сброс трафика",
+                    callback_data=f"edit_reset|{tariff_id}",
+                )
+            ],
+            [
+                InlineKeyboardButton(
                     text="📱 Лимит устройств",
                     callback_data=f"edit_field|{tariff_id}|device_limit",
                 )

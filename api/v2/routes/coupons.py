@@ -56,6 +56,7 @@ async def list_coupons_admin(
             "code": c.code,
             "amount": c.amount,
             "percent": c.percent,
+            "tariff_ids": c.tariff_ids,
             "days": c.days,
             "usage_limit": c.usage_limit,
             "usage_count": c.usage_count,
@@ -164,6 +165,8 @@ async def _execute_coupon(
     elif quote.kind == "percent":
         held = await hold_percent_coupon(session=session, user_id=owner, code=code)
         message = f"Скидка {held.percent}% сохранена — применится при оплате"
+        if held.tariff_ids:
+            message += " выбранных тарифов (ID " + ", ".join(map(str, held.tariff_ids)) + ")"
     elif quote.kind == "days":
         if key is None:
             raise ValidationError("Купон на продление применяйте через Telegram-бота")

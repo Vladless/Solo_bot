@@ -10,7 +10,43 @@ from database.tickets import get_ticket_delivery_identity
 def _missing_topic(error: TelegramBadRequest) -> bool:
     """Распознаёт подтверждённое отсутствие Telegram-темы."""
     reason = str(error).lower()
-    return "message thread not found" in reason or "topic_id_invalid" in reason or "topic_deleted" in reason
+    normalized = reason.replace("_", " ")
+    return any(
+        marker in normalized
+        for marker in (
+            "message thread not found",
+            "message thread is not found",
+            "message thread invalid",
+            "message thread id invalid",
+            "topic id invalid",
+            "topic deleted",
+            "topic was deleted",
+            "topic not found",
+            "topic has been deleted",
+            "forum topic not found",
+        )
+    )
+
+
+async def recover_topic(session, ticket, bot, chat_id, error: TelegramBadRequest) -> bool:
+    """Повторяет доставку после открытия темы или сброса удалённой привязки."""
+    from .queue import queue_topic_state
+
+    reason = str(error).lower()
+    if "topic_closed" in reason or "topic is closed" in reason:
+        try:
+            await bot.reopen_forum_topic(chat_id=chat_id, message_thread_id=ticket.topic_id)
+        except TelegramBadRequest as reopen_error:
+            if not _missing_topic(reopen_error):
+                raise
+        else:
+            await queue_topic_state(session, ticket)
+            return True
+    elif not _missing_topic(error):
+        raise error
+    ticket.topic_id = None
+    ticket.topic_header_message_id = None
+    return True
 
 
 async def ensure_delivery_topic(session, ticket: Ticket) -> int:
@@ -48,8 +84,8 @@ async def ensure_delivery_header(session, ticket: Ticket) -> bool:
     if ticket.topic_header_message_id is not None:
         return False
     from .delivery import support_bot_instance
-    from .forum import _context_lines, agent_controls_kb, forum_chat_id
-    from .service import build_client_context, resolve_billing_user_ref
+    from .forum import _context_lines, forum_chat_id, header_controls
+    from .service import build_client_context
 
     bot = support_bot_instance()
     chat_id = forum_chat_id()
@@ -59,7 +95,6 @@ async def ensure_delivery_header(session, ticket: Ticket) -> bool:
         raise ValueError("Тема не привязана к текущему форуму поддержки")
     client = await get_ticket_delivery_identity(session, ticket.id)
     context = await build_client_context(session, client) if client is not None else None
-    admin_ref = await resolve_billing_user_ref(session, client) if client is not None else None
     short = ticket.id.split("-")[0][:8]
     header = f"🎫 <b>Обращение</b> <code>{escape(short)}</code>"
     if ticket.subject:
@@ -71,6 +106,7 @@ async def ensure_delivery_header(session, ticket: Ticket) -> bool:
     header += (
         "\n\nОтвечайте в этой теме — сообщение уйдёт клиенту."
         "\nДоп. команды: /note заметка · /assign [id] · /tag метка"
+        "\nБлокировать клиента в поддержке могут администраторы группы."
         "\nУдаление своего сообщения: /delete ответом на него."
     )
     try:
@@ -78,22 +114,11 @@ async def ensure_delivery_header(session, ticket: Ticket) -> bool:
             chat_id=chat_id,
             text=header,
             message_thread_id=ticket.topic_id,
-            reply_markup=agent_controls_kb(ticket, admin_ref),
+            reply_markup=await header_controls(session, ticket, client, bot.id),
             parse_mode="HTML",
         )
     except TelegramBadRequest as error:
-        reason = str(error).lower()
-        if "topic_closed" in reason or "topic is closed" in reason:
-            from .queue import queue_topic_state
-
-            await bot.reopen_forum_topic(chat_id=chat_id, message_thread_id=ticket.topic_id)
-            await queue_topic_state(session, ticket)
-            return True
-        if not _missing_topic(error):
-            raise
-        ticket.topic_id = None
-        ticket.topic_header_message_id = None
-        return True
+        return await recover_topic(session, ticket, bot, chat_id, error)
     ticket.topic_header_message_id = sent.message_id
     await session.flush()
     return True
@@ -153,7 +178,10 @@ async def deliver_forum_action(job: dict, *, sessionmaker) -> None:
                 await call(chat_id=chat_id, message_thread_id=ticket.topic_id)
             except TelegramBadRequest as error:
                 reason = str(error).lower()
-                if "topic_not_modified" not in reason and "topic is already" not in reason:
+                if _missing_topic(error):
+                    ticket.topic_id = None
+                    ticket.topic_header_message_id = None
+                elif "topic_not_modified" not in reason and "topic is already" not in reason:
                     raise
         else:
             raise ValueError("Неизвестное действие с темой поддержки")

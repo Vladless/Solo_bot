@@ -12,7 +12,7 @@ from aiogram.utils.keyboard import InlineKeyboardBuilder
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.bootstrap import NOTIFICATIONS_CONFIG
-from core.settings.tariffs_config import normalize_tariff_config
+from core.settings.tariffs_config import has_tariff_choices, normalize_tariff_config
 from database import (
     get_balance,
     get_key_by_server,
@@ -24,7 +24,7 @@ from database.access.resolution import TelegramId
 from database.notifications import check_cold_lead_discount, check_hot_lead_discount
 from database.tariffs import create_subgroup_hash, find_subgroup_by_hash, get_subgroup_description, get_tariffs
 from handlers.payments.cashback_display import cashback_rules, with_cashback
-from handlers.payments.fast_payment_flow import try_fast_payment_flow
+from handlers.payments.fast_payment_flow import payment_choice_enabled, try_fast_payment_flow
 from handlers.utils import edit_or_send_message, format_discount_time_left, render_text
 from hooks.hook_buttons import insert_hook_buttons
 from hooks.processors import (
@@ -517,7 +517,7 @@ async def process_callback_renew_plan(callback_query: CallbackQuery, state: FSMC
             current_traffic_limit=record.get("current_traffic_limit"),
         )
 
-        if tariff.get("configurable"):
+        if has_tariff_choices(tariff):
             cfg = normalize_tariff_config(tariff)
 
             traffic_options = cfg.get("traffic_options_gb") or tariff.get("traffic_options_gb") or []
@@ -614,10 +614,10 @@ async def process_callback_renew_plan(callback_query: CallbackQuery, state: FSMC
         duration_days = pricing.duration_days
         total_gb = pricing.total_gb
 
-        if balance < cost:
-            required_amount = ceil(cost - balance)
+        if balance < cost or payment_choice_enabled(cost):
+            required_amount = max(0, ceil(cost - balance))
 
-            if USE_NEW_PAYMENT_FLOW:
+            if USE_NEW_PAYMENT_FLOW or required_amount == 0:
                 handled = await try_fast_payment_flow(
                     callback_query,
                     session,
@@ -781,10 +781,10 @@ async def handle_renew_config_confirm(callback_query: CallbackQuery, state: FSMC
         balance = round(await get_balance(session, tg_id), 2)
         cost = round(final_price, 2)
 
-        if balance < cost:
-            required_amount = ceil(cost - balance)
+        if balance < cost or payment_choice_enabled(cost):
+            required_amount = max(0, ceil(cost - balance))
 
-            if USE_NEW_PAYMENT_FLOW:
+            if USE_NEW_PAYMENT_FLOW or required_amount == 0:
                 handled = await try_fast_payment_flow(
                     callback_query,
                     session,

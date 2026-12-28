@@ -222,6 +222,7 @@ async def user_key_details(
         is_tariff_configurable,
         addons_devices_enabled,
         addons_traffic_enabled,
+        monthly_traffic_reset,
     ) = await get_key_tariff_addons_state(
         session=session,
         key_record=key_details,
@@ -264,6 +265,7 @@ async def user_key_details(
         tariff_name=str(tariff_name or ""),
         subgroup_title=str(subgroup_title or ""),
         traffic_limit_gb=int(traffic_limit_gb or 0),
+        monthly_traffic_reset=monthly_traffic_reset,
         used_traffic_gb=used_traffic_gb,
         device_limit=int(device_limit or 0),
         connected_devices=int(connected_devices or 0),

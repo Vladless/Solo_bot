@@ -278,6 +278,7 @@ async def site_config(session: AsyncSession = Depends(get_session)):
             "robokassa_enabled": pay_flags.get("ROBOKASSA", False),
             "kassai_cards_enabled": pay_flags.get("KASSAI_CARDS", False),
             "kassai_sbp_enabled": pay_flags.get("KASSAI_SBP", False),
+            "kassai_sberpay_enabled": pay_flags.get("KASSAI_SBERPAY", False),
             "tribute_enabled": pay_flags.get("TRIBUTE", False),
             "heleket_enabled": pay_flags.get("HELEKET", False),
             "cryptobot_enabled": pay_flags.get("CRYPTOBOT", False),

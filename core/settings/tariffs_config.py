@@ -16,6 +16,7 @@ TARIFFS_CONFIG: dict[str, Any] = {
     "KEY_ADDONS_RECALC_PRICE": False,
     "KEY_ADDONS_CARRY_ON_RENEWAL": False,
     "TARIFF_SWITCH_COOLDOWN_DAYS": 0,
+    "SUBSCRIPTION_TRANSFER_PRICE": 0,
 }
 register_runtime_config("TARIFFS_CONFIG", TARIFFS_CONFIG)
 
@@ -45,8 +46,24 @@ async def load_tariffs_config(session: AsyncSession) -> None:
     await session.flush()
 
 
+def transfer_price(config: dict) -> int:
+    """Проверяет стоимость смены владельца в целых рублях."""
+    price = config.get("SUBSCRIPTION_TRANSFER_PRICE", 0)
+    if type(price) is not int or not 0 <= price <= 2**53 - 1:
+        raise ValueError("Введите стоимость переноса в целых рублях от 0. 0 — бесплатно.")
+    return price
+
+
+async def get_transfer_price(session: AsyncSession, *, lock: bool = False) -> int:
+    """Сверяет цену с БД и защищает её от изменения во время списания."""
+    query = select(Setting.value).where(Setting.key == "TARIFFS_CONFIG")
+    config = await session.scalar(query.with_for_update(read=True) if lock else query)
+    return transfer_price(config if config is not None else TARIFFS_CONFIG)
+
+
 async def update_tariffs_config(session: AsyncSession, new_values: dict[str, Any]) -> None:
     """Обновляет конфиг тарифов."""
+    transfer_price(new_values)
     if "TARIFF_SWITCH_COOLDOWN_DAYS" in new_values:
         days = new_values["TARIFF_SWITCH_COOLDOWN_DAYS"]
         if isinstance(days, bool) or not isinstance(days, int) or days < 0:
@@ -90,6 +107,18 @@ def get_override_value(overrides: Any, key: int | str | None) -> Any:
     except (TypeError, ValueError):
         return None
     return overrides.get(int_key)
+
+
+def has_tariff_choices(tariff: dict[str, Any]) -> bool:
+    """Пропускает конфигуратор покупки, если настроены только пакеты докупки."""
+    return bool(
+        tariff.get("configurable")
+        and (
+            tariff.get("device_options")
+            or tariff.get("traffic_options_gb")
+            or not tariff.get("traffic_addon_options_gb")
+        )
+    )
 
 
 def normalize_tariff_config(tariff: dict[str, Any]) -> dict[str, Any]:

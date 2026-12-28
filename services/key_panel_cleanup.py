@@ -136,6 +136,8 @@ async def _delete_binding(
 
 async def _restore_remnawave_placement(session, key: Key, server: dict) -> bool:
     """Восстанавливает размещение общей записи после отката базы."""
+    from services.tariffs.traffic_reset import traffic_strategy
+
     tariff = await session.get(Tariff, key.tariff_id) if key.tariff_id else None
     traffic = key.current_traffic_limit
     if traffic is None:
@@ -159,6 +161,7 @@ async def _restore_remnawave_placement(session, key: Key, server: dict) -> bool:
                 status="DISABLED" if key.is_frozen else "ACTIVE",
                 expire_at=datetime.fromtimestamp(expiry / 1000, UTC).isoformat(),
                 active_user_inbounds=placement["active_user_inbounds"],
+                traffic_limit_strategy=traffic_strategy(tariff),
                 traffic_limit_bytes=int(traffic or 0) * 1024**3,
                 hwid_device_limit=saved_device_limit(key, tariff),
                 external_squad_uuid=placement.get("external_squad_uuid") or "",

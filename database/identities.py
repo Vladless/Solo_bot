@@ -19,6 +19,7 @@ from database.invite_attribution import capture_signup_invites, transfer_signup_
 from database.kassai_autopay import transfer_recurring_user_data as transfer_kassai_recurring_user_data
 from database.models import (
     Admin,
+    ArchivedCouponUsage,
     AuditEvent,
     BlockedUser,
     CouponHold,
@@ -549,7 +550,9 @@ async def _lock_users(session: AsyncSession, *user_ids: int) -> dict[int, User]:
     return {int(row.id): row for row in rows}
 
 
-async def _combine_billing_users(session: AsyncSession, src_uid: int, dst_uid: int, identity_id: str) -> None:
+async def _combine_billing_users(
+    session: AsyncSession, src_uid: int, dst_uid: int, identity_id: str | None, *, recovery: bool = False
+) -> None:
     if src_uid == dst_uid:
         return
     owners = await _lock_users(session, src_uid, dst_uid)
@@ -567,7 +570,7 @@ async def _combine_billing_users(session: AsyncSession, src_uid: int, dst_uid: i
     )
     if merged_trial != target_trial:
         await session.execute(update(User).where(User.id == dst_uid).values(trial=merged_trial))
-    await _transfer_user_data(session, src_uid, dst_uid, target.tg_id, identity_id)
+    await _transfer_user_data(session, src_uid, dst_uid, target.tg_id, identity_id, recovery=recovery)
 
 
 async def _consolidate_billing_users(session: AsyncSession, identity: Identity, preferred_uid: int) -> None:
@@ -612,7 +615,9 @@ async def _transfer_user_data(
     src_uid: int,
     dst_uid: int,
     dst_tg: int | None,
-    dst_identity_id: str,
+    dst_identity_id: str | None,
+    *,
+    recovery: bool = False,
 ) -> None:
     """Переносит данные между записями клиентов."""
     if src_uid == dst_uid:
@@ -626,7 +631,7 @@ async def _transfer_user_data(
     values = {
         field: getattr(source, field)
         for field in ("username", "first_name", "last_name", "language_code", "source_code")
-        if not getattr(target, field) and getattr(source, field)
+        if (not recovery or field == "source_code") and not getattr(target, field) and getattr(source, field)
     }
     source_first = source.created_at is not None and (
         target.created_at is None or source.created_at < target.created_at
@@ -645,20 +650,27 @@ async def _transfer_user_data(
         values["source_on_signup"] = False if later_id == src_uid else source.source_on_signup
     elif target.source_code and later_id == dst_uid and target.source_on_signup:
         values["source_on_signup"] = bool(source.source_code == target.source_code and source.source_on_signup)
-    for field in ("created_at", "legal_accepted_at"):
+    for field in ("created_at",) if recovery else ("created_at", "legal_accepted_at"):
         src_value, dst_value = getattr(source, field), getattr(target, field)
         if src_value is not None and (dst_value is None or src_value < dst_value):
             values[field] = src_value
     if values:
         await session.execute(update(User).where(User.id == dst_uid).values(**values))
     await transfer_signup_partner_owner(session, src_uid, dst_uid)
-    await invalidate_identity_cache(session, identity_ids=(dst_identity_id,), user_ids=(src_uid, dst_uid))
+    await invalidate_identity_cache(
+        session, identity_ids=(dst_identity_id,) if dst_identity_id else (), user_ids=(src_uid, dst_uid)
+    )
     await session.execute(update(Key).where(Key.user_id == src_uid).values(user_id=dst_uid))
     await session.execute(update(Payment).where(Payment.user_id == src_uid).values(user_id=dst_uid))
-    await transfer_recurring_user_data(session, src_uid, dst_uid)
-    await transfer_kassai_recurring_user_data(session, src_uid, dst_uid)
-    await transfer_overpay_recurring_user_data(session, src_uid, dst_uid)
-    await transfer_payhot_recurring_user_data(session, src_uid, dst_uid)
+    if recovery:
+        from database.users import stop_user_autopay
+
+        await stop_user_autopay(session, src_uid)
+    else:
+        await transfer_recurring_user_data(session, src_uid, dst_uid)
+        await transfer_kassai_recurring_user_data(session, src_uid, dst_uid)
+        await transfer_overpay_recurring_user_data(session, src_uid, dst_uid)
+        await transfer_payhot_recurring_user_data(session, src_uid, dst_uid)
 
     for notification in (
         (await session.execute(select(Notification).where(Notification.user_id == src_uid))).scalars().all()
@@ -703,6 +715,10 @@ async def _transfer_user_data(
         {"src": src_uid, "dst": dst_uid},
     )
     await session.execute(update(CouponUsage).where(CouponUsage.user_id == src_uid).values(user_id=dst_uid))
+
+    await session.execute(
+        update(ArchivedCouponUsage).where(ArchivedCouponUsage.user_id == src_uid).values(user_id=dst_uid)
+    )
 
     for model in (TemporaryData, CouponHold):
         if await session.scalar(select(model.user_id).where(model.user_id == dst_uid)) is not None:
@@ -778,7 +794,10 @@ async def _transfer_user_data(
         scope = (model.user_id == src_uid) & model.identity_id.is_(None)
         if source.identity_id is not None:
             scope |= model.identity_id == source.identity_id
-        await session.execute(update(model).where(scope).values(user_id=dst_uid))
+        if recovery:
+            await session.execute(delete(model).where(scope))
+        else:
+            await session.execute(update(model).where(scope).values(user_id=dst_uid))
 
     dst_ban = (await session.execute(select(ManualBan).where(ManualBan.user_id == dst_uid))).scalar_one_or_none()
     src_ban = (await session.execute(select(ManualBan).where(ManualBan.user_id == src_uid))).scalar_one_or_none()
@@ -813,7 +832,7 @@ async def _transfer_user_data(
         )
         .values(entity_id=str(dst_uid))
     )
-    if dst_tg is not None and dst_tg > 0:
+    if dst_identity_id and dst_tg is not None and dst_tg > 0:
         await session.execute(
             update(AuditEvent)
             .where(AuditEvent.actor_identity_id == dst_identity_id, AuditEvent.actor_tg_id.is_(None))

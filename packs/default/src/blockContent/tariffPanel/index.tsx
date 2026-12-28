@@ -87,6 +87,7 @@ export function DefaultTariffPanelBlockView({ block, context, editMode }: TypedB
     switchListLoading,
     switchLoadedFade,
     switchSortedTariffs,
+    carousel,
     switchPaged,
     switchCards,
     switchCompact,
@@ -111,6 +112,7 @@ export function DefaultTariffPanelBlockView({ block, context, editMode }: TypedB
     switchTariffCurrentBadge, switchTariffSelectLabel, switchTariffUpgradeLabel, switchTariffPerDayLabel,
     switchTariffPageLabel,
   } = cfg;
+  const carouselOpen = panelMode === "switch" && carousel.enabled;
   const showPurchaseHeader = isBuying && (panelMode === "switch" || panelMode === "pickOptions");
 
   const tabsBar = !isPreview && list.length > 1 ? (
@@ -159,6 +161,9 @@ export function DefaultTariffPanelBlockView({ block, context, editMode }: TypedB
 
   const renderSwitchView = () => (
     <SwitchView
+      key={isBuying ? "buy" : "switch"}
+      carousel={carousel}
+      selectionTitle={isBuying ? buyTariffLabel : switchTariffLabel || panelHeader}
       t={t}
       activeKey={isBuying ? null : activeKey}
       isPreview={isPreview}
@@ -218,7 +223,8 @@ export function DefaultTariffPanelBlockView({ block, context, editMode }: TypedB
           focus="both"
           activeKey={activeKey}
           details={details}
-          deviceOptions={tariffDeviceOptions}
+          deviceOptions={details?.addons_devices_enabled === false ? [] : tariffDeviceOptions}
+          separatePacks={Boolean(tariff?.traffic_addon_options_gb?.length)}
           trafficOptions={tariffTrafficOptions}
           checkoutSlug={checkoutSlug}
           labels={{
@@ -655,11 +661,11 @@ export function DefaultTariffPanelBlockView({ block, context, editMode }: TypedB
 
   return wrap(
     <div ref={mergeRefs(revealRef, screenFlip)} className={ELEMENT_FILL_CLASS} style={{ ...panelStyle(t), ...decor }}>
-      <div style={panelHeaderStyle(t)}>
+      {!carouselOpen && <div style={panelHeaderStyle(t)}>
         <b style={{ color: t.ink, fontWeight: t.weight.bold }}>{showPurchaseHeader ? buyTariffLabel : panelHeader}</b>
         {!showPurchaseHeader ? <span style={{ color: t.accent }}>{headerHint}</span> : null}
-      </div>
-      <div className={panelModeFadeClass.trim() || undefined} style={{ ...panelBodyStyle(t), display: "flex", flexDirection: "column", gap: t.space.mdPlus }}>{body}</div>
+      </div>}
+      <div className={panelModeFadeClass.trim() || undefined} style={{ ...panelBodyStyle(t), ...(carouselOpen ? { padding: t.px(16) } : {}), display: "flex", flexDirection: "column", gap: t.space.mdPlus }}>{body}</div>
     </div>,
     false,
     true,

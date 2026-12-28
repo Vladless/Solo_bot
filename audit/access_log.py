@@ -68,6 +68,9 @@ _rule("GET", r"^/api/web/pages/(?P<slug>[^/]+)$", "открывает стран
 _rule("PUT PATCH", r"^/api/web/pages/(?P<slug>[^/]+)$", "сохраняет страницу «{slug}»")
 _rule("DELETE", r"^/api/web/pages/(?P<slug>[^/]+)$", "удаляет страницу «{slug}»")
 _rule("GET", r"^/api/web/pages$", "смотрит список страниц")
+_rule("GET", r"^/api/web/design/backups$", "просматривает резервные копии сайта")
+_rule("POST", r"^/api/web/design/backups$", "создаёт резервную копию сайта")
+_rule("POST", r"^/api/web/design/backups/[^/]+/restore$", "восстанавливает сайт из резервной копии")
 _rule("GET", r"^/api/web/design/snapshot$", "снимает слепок оформления")
 _rule(None, r"^/api/web/uploads/", "берёт загруженный файл")
 

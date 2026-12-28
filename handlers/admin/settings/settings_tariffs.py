@@ -9,10 +9,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.settings.tariffs_config import TARIFFS_CONFIG, update_tariffs_config
 from filters.admin import IsAdminFilter
+from handlers.menu_dialog import menu_response, remember_menu
 from settings.buttons import BACK
 
 from ..panel.headers import menu_text, note, quote, section
-from ..panel.keyboard import AdminPanelCallback
+from ..panel.keyboard import AdminPanelCallback, build_admin_back_kb
 
 
 router = Router()
@@ -24,6 +25,13 @@ PACK_MODES = ["", "traffic", "devices", "all"]
 
 class TariffsSettingsState(StatesGroup):
     waiting_switch_cooldown = State()
+    waiting_transfer_price = State()
+
+
+def transfer_price_label() -> str:
+    """Показывает стоимость смены владельца."""
+    price = TARIFFS_CONFIG.get("SUBSCRIPTION_TRANSFER_PRICE", 0)
+    return f"Перенос подписки · {price} ₽" if price else "Перенос подписки · бесплатно"
 
 
 def format_pack_mode_label(mode: str | None) -> str:
@@ -60,6 +68,13 @@ def build_tariffs_settings_kb() -> InlineKeyboardMarkup:
         InlineKeyboardButton(
             text=f"Смена тарифа: раз в {switch_cooldown} дн." if switch_cooldown else "Смена тарифа: без ограничений",
             callback_data=AdminPanelCallback(action="settings_tariffs_switch_cooldown").pack(),
+        )
+    )
+
+    builder.row(
+        InlineKeyboardButton(
+            text=transfer_price_label(),
+            callback_data=AdminPanelCallback(action="settings_tariffs_transfer_price").pack(),
         )
     )
 
@@ -104,6 +119,7 @@ def build_tariffs_settings_text() -> str:
     switch_cooldown = TARIFFS_CONFIG.get("TARIFF_SWITCH_COOLDOWN_DAYS", 0)
 
     rules = [
+        transfer_price_label(),
         f"Понижение: {'да' if allow_downgrade else 'нет'}",
         f"Смена тарифа: раз в {switch_cooldown} дн." if switch_cooldown else "Смена тарифа: без ограничений",
         f"Доплаты: {format_pack_mode_label(pack_mode)}",
@@ -220,6 +236,48 @@ async def open_tariffs_settings(callback: CallbackQuery, session: AsyncSession, 
     await refresh_tariffs_settings_screen(callback)
 
 
+@router.callback_query(AdminPanelCallback.filter(F.action == "settings_tariffs_transfer_price"))
+async def edit_transfer_price(callback: CallbackQuery, state: FSMContext) -> None:
+    """Запрашивает цену переноса одной подписки."""
+    await state.set_state(TariffsSettingsState.waiting_transfer_price)
+    await callback.message.edit_text(
+        menu_text(
+            "Перенос подписки",
+            "Введите стоимость в целых рублях. 0 — бесплатно.",
+            quote(
+                "При смене владельца администратор выбирает, с чьего баланса списать сумму.",
+                "Перенос всего профиля остаётся бесплатным.",
+            ),
+        ),
+        reply_markup=InlineKeyboardMarkup(
+            inline_keyboard=[
+                [InlineKeyboardButton(text=BACK, callback_data=AdminPanelCallback(action="settings_tariffs").pack())]
+            ]
+        ),
+    )
+    await callback.answer()
+    await remember_menu(callback.message, state)
+
+
+@router.message(TariffsSettingsState.waiting_transfer_price)
+async def save_transfer_price(message: Message, state: FSMContext, session: AsyncSession) -> None:
+    """Сохраняет стоимость переноса подписки."""
+    respond = await menu_response(message, state)
+    raw = (message.text or "").strip()
+    if not raw.isascii() or not raw.isdecimal() or len(raw) > 16:
+        await respond(
+            "Введите целое число рублей от 0. 0 — бесплатно.", reply_markup=build_admin_back_kb("settings_tariffs")
+        )
+        return
+    try:
+        await update_tariffs_config(session, {**TARIFFS_CONFIG, "SUBSCRIPTION_TRANSFER_PRICE": int(raw)})
+    except ValueError as exc:
+        await respond(str(exc), reply_markup=build_admin_back_kb("settings_tariffs"))
+        return
+    await state.clear()
+    await respond(build_tariffs_settings_text(), reply_markup=build_tariffs_settings_kb())
+
+
 @router.callback_query(AdminPanelCallback.filter(F.action == "settings_tariffs_switch_cooldown"))
 async def edit_tariffs_switch_cooldown(callback: CallbackQuery, state: FSMContext) -> None:
     """Запрашивает интервал смены тарифа."""
@@ -240,19 +298,23 @@ async def edit_tariffs_switch_cooldown(callback: CallbackQuery, state: FSMContex
         ),
     )
     await callback.answer()
+    await remember_menu(callback.message, state)
 
 
 @router.message(TariffsSettingsState.waiting_switch_cooldown)
 async def save_tariffs_switch_cooldown(message: Message, state: FSMContext, session: AsyncSession) -> None:
     """Сохраняет интервал смены тарифа."""
+    respond = await menu_response(message, state)
     try:
         days = int((message.text or "").strip())
         await update_tariffs_config(session, {**TARIFFS_CONFIG, "TARIFF_SWITCH_COOLDOWN_DAYS": days})
     except ValueError:
-        await message.answer("Введите целое число дней от 0; 0 — без ограничений.")
+        await respond(
+            "Введите целое число дней от 0; 0 — без ограничений.", reply_markup=build_admin_back_kb("settings_tariffs")
+        )
         return
     await state.clear()
-    await message.answer(build_tariffs_settings_text(), reply_markup=build_tariffs_settings_kb())
+    await respond(build_tariffs_settings_text(), reply_markup=build_tariffs_settings_kb())
 
 
 @router.callback_query(AdminPanelCallback.filter(F.action == "settings_tariffs_toggle_downgrade"))

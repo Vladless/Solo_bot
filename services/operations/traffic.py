@@ -1,9 +1,12 @@
 import asyncio
 
+from datetime import UTC, datetime, timedelta
+from hashlib import sha256
 from typing import Any
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from core.redis_cache import cache_get, cache_key, cache_set
 from database import get_key_details, get_servers
 from database.access.resolution import UserId, resolve_user_optional
 from database.keys import (
@@ -29,7 +32,39 @@ from utils.traffic_resources import traffic_resource_id
 TRAFFIC_RESET_FAILED = "Не удалось сбросить трафик: панели не подтвердили операцию. Попробуйте позже."
 
 
-async def get_user_traffic(session: AsyncSession, tg_id: int, email: str) -> dict[str, Any]:
+async def _node_usage(session: AsyncSession, key, api_url: str, email: str) -> dict:
+    """Сохраняет разбивку на время листания без повторного запроса к панели."""
+    end = datetime.now(UTC).date()
+    start = end - timedelta(days=29)
+    period = f"{start:%d.%m.%Y} – {end:%d.%m.%Y} UTC"
+    client_id = key.client_id
+    url = key_panel_subscription_url(key, email)
+    binding = sha256((url or "").encode()).hexdigest()
+    token = cache_key("remna_node_usage", api_url.rstrip("/"), key.user_id, client_id, email, binding, end)
+    nodes = await cache_get(token)
+    if not isinstance(nodes, list):
+
+        async def fetch(api):
+            return await api.get_user_node_usage(client_id, email, start.isoformat(), end.isoformat())
+
+        nodes = await with_remnawave_api(
+            session,
+            key.server_id,
+            fetch,
+            api_url=api_url,
+            client_id=client_id,
+            username=email,
+            subscription_url=url,
+            timeout_sec=8.0,
+        )
+        if nodes is not None:
+            await cache_set(token, nodes, 60)
+    return {"period": period, "nodes": nodes}
+
+
+async def get_user_traffic(
+    session: AsyncSession, tg_id: int, email: str, *, include_nodes: bool = False
+) -> dict[str, Any]:
     """Получает трафик клиента на серверах его ключей."""
     user = await resolve_user_optional(session, tg_id)
     key = await get_key_by_user_and_email(session, user.id, email) if user is not None else None
@@ -82,6 +117,7 @@ async def get_user_traffic(session: AsyncSession, tg_id: int, email: str) -> dic
         label = ", ".join(names) + " (общий)" if len(names) > 1 else names[0]
         user_traffic_data[label] = used_gb
 
+    result_data = {"status": "success", "traffic": user_traffic_data}
     if remnawave_api_urls(servers):
         _, _, api_url = await key_panel_placement(session, key, scope=scope, require_enabled=True)
         used_gb = None
@@ -99,7 +135,14 @@ async def get_user_traffic(session: AsyncSession, tg_id: int, email: str) -> dic
             round(float(used_gb), 2) if used_gb is not None else "Данные недоступны"
         )
 
-    return {"status": "success", "traffic": user_traffic_data}
+        if include_nodes and api_url:
+            try:
+                result_data["node_usage"] = await _node_usage(session, key, api_url, email)
+            except Exception as error:
+                logger.warning("[Traffic] Не удалось получить разбивку по нодам: {}", type(error).__name__)
+                result_data["node_usage"] = {"nodes": None}
+
+    return result_data
 
 
 async def _reset_xui_traffic(api_url: str, inbound_id: int, email: str, client_id: str):

@@ -50,6 +50,9 @@ def addon_tariff_config(
         if not enabled or (pack_mode and current == 0):
             config[field] = []
             continue
+        if pack_mode and field == "traffic_options_gb" and tariff.get("traffic_addon_options_gb") is not None:
+            config[field] = sorted({v for v in tariff["traffic_addon_options_gb"] if type(v) is int and v > 0})
+            continue
         options = set(config.get(field) or ())
         if any(str(value).strip() == "0" for value in (tariff.get(field) or ())):
             options.add(0)

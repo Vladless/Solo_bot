@@ -21,11 +21,15 @@ from settings.config import ADMIN_ID
 
 
 def _active():
-    """Выбирает активные ключи со сроком в секундах или миллисекундах."""
-    now = int(time.time())
+    """Выбирает действующие ключи со сроком в секундах, миллисекундах или микросекундах."""
+    now = time.time()
     return (
         Key.is_frozen.is_not(True),
-        or_(Key.expiry_time > now * 1000, (Key.expiry_time < 10**11) & (Key.expiry_time > now)),
+        or_(
+            (Key.expiry_time < 10**10) & (Key.expiry_time > int(now)),
+            (Key.expiry_time <= 10**13) & (Key.expiry_time > int(now * 1000)),
+            Key.expiry_time > int(now * 1_000_000),
+        ),
     )
 
 

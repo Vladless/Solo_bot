@@ -349,6 +349,7 @@ EVENT_TYPE_LABELS.update({
     "admin_user_cabinet_sent": "Администратор отправил ссылку на кабинет",
     "admin_user_autorenew_disabled": "Администратор отключил автопродление",
     "admin_user_gift_deleted": "Администратор удалил подарок",
+    "admin_user_transfer": "Администратор перенёс профиль клиента",
     "admin_user_profile_updated": "Администратор обновил профиль",
     "admin_user_balance_adjusted": "Администратор изменил баланс",
     "admin_user_banned": "Администратор заблокировал клиента",
@@ -360,6 +361,7 @@ EVENT_CATEGORY_MAP["subscriptions"].update({
     "admin_user_autorenew_disabled",
 })
 EVENT_CATEGORY_MAP["auth"].update({
+    "admin_user_transfer",
     "admin_user_email_detached",
     "admin_user_telegram_detached",
     "admin_user_banned",

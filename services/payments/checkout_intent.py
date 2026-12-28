@@ -415,6 +415,7 @@ async def freeze_checkout_intent(
             session=session,
             billing_user_id=user_id,
             base_price_rub=price,
+            tariff_id=int(tariff_id),
             coupon_code=data.get("applied_coupon_code"),
         )
         data.update(
@@ -526,7 +527,9 @@ async def _freeze_addons(session, data, key, tariff, devices, traffic, now_ms, *
     if trusted_legacy:
         cfg = normalize_tariff_config(tariff)
         has_device = bool(cfg.get("device_options")) and (not pack_mode or pack_devices)
-        has_traffic = bool(cfg.get("traffic_options_gb")) and (not pack_mode or pack_traffic)
+        has_traffic = bool(
+            cfg.get("traffic_options_gb") or (pack_mode and tariff.get("traffic_addon_options_gb"))
+        ) and (not pack_mode or pack_traffic)
     else:
         if not tariff.get("configurable"):
             raise ValidationError("Тариф не поддерживает изменение конфигурации")

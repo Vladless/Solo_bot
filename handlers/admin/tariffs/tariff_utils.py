@@ -100,6 +100,7 @@ def format_price_monotonicity_warning(warnings: list[str]) -> str:
 
 def render_tariff_card(tariff: Tariff) -> tuple[str, InlineKeyboardMarkup]:
     traffic_text = f"{tariff.traffic_limit} ГБ" if tariff.traffic_limit else "Безлимит"
+    reset_text = "Раз в месяц" if getattr(tariff, "monthly_traffic_reset", False) else "Без сброса"
     device_text = f"{tariff.device_limit}" if tariff.device_limit is not None else "Безлимит"
     sort_order = getattr(tariff, "sort_order", 1)
     vless_text = "Да" if getattr(tariff, "vless", False) else "Нет"
@@ -123,6 +124,7 @@ def render_tariff_card(tariff: Tariff) -> tuple[str, InlineKeyboardMarkup]:
         f"📅 Длительность: <b>{tariff.duration_days} дней</b>\n"
         f"💰 Стоимость: <b>{tariff.price_rub}₽</b>\n"
         f"📦 Трафик: <b>{traffic_text}</b>\n"
+        f"🔄 Сброс трафика: <b>{reset_text}</b>\n"
         f"📱 Устройств: <b>{device_text}</b>\n"
         f"🔗 VLESS: <b>{vless_text}</b>\n"
         f"⚙️ Конфигуратор: <b>{configurable_text}</b>\n"

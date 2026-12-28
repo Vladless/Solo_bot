@@ -365,7 +365,7 @@ async def on_delete_confirmation(callback: CallbackQuery) -> None:
     await confirm_delete(callback, forum=False)
 
 
-@router.edited_message(F.chat.type == "private", F.text | F.caption | F.photo | F.document | F.animation)
+@router.edited_message(F.chat.type == "private", F.text | F.caption | F.photo | F.document | F.animation | F.video)
 async def on_client_edit(message: Message, state: FSMContext) -> None:
     if await state.get_state() == IntakeSG.categorizing.state:
         data = await state.get_data()
@@ -387,7 +387,7 @@ async def on_client_edit(message: Message, state: FSMContext) -> None:
     await apply_telegram_edit(message, forum=False)
 
 
-@router.message(IntakeSG.describing, F.text | F.caption | F.photo | F.document | F.animation)
+@router.message(IntakeSG.describing, F.text | F.caption | F.photo | F.document | F.animation | F.video)
 async def on_intake(message: Message, state: FSMContext) -> None:
     data = await state.get_data()
     category = data.get("category")
@@ -425,7 +425,7 @@ async def _shadow_reopen_and_append(message: Message, ticket_id: str) -> bool:
     return True
 
 
-@router.message(F.text | F.caption | F.photo | F.document | F.animation)
+@router.message(F.text | F.caption | F.photo | F.document | F.animation | F.video)
 async def on_free_text(message: Message, state: FSMContext) -> None:
     try:
         await _handle_free_text(message, state)

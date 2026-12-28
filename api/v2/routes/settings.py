@@ -31,7 +31,12 @@ from core.settings.kassai_autopay_config import (
 from core.settings.management_config import MANAGEMENT_CONFIG, update_management_config
 from core.settings.modes_config import MODES_CONFIG, update_modes_config
 from core.settings.money_config import CASHBACK_RATE_FIELDS, CASHBACK_WINDOW_FIELDS, MONEY_CONFIG, update_money_config
-from core.settings.notifications_config import NOTIFICATIONS_CONFIG, update_notifications_config
+from core.settings.notifications_config import (
+    ADMIN_ROUTE_LIMITS,
+    NOTIFICATIONS_CONFIG,
+    NotificationRouteError,
+    update_notifications_config,
+)
 from core.settings.overpay_autopay_config import (
     OVERPAY_AUTOPAY_CONFIG,
     OVERPAY_AUTOPAY_SETTING_KEY,
@@ -63,6 +68,7 @@ from database.settings import set_setting
 from database.settings_cache import settings_cache
 from handlers.admin.settings.settings_config import (
     ADMIN_NOTIFICATION_TITLES,
+    ADMIN_ROUTE_TITLES,
     BUTTON_TITLES,
     GIFT_CASHBACK_RULE_TITLES,
     KASSAI_AUTOPAY_TITLES,
@@ -153,7 +159,7 @@ _SCHEMA_SECTIONS: list[tuple[str, str, dict, dict]] = [
         "notifications",
         "Уведомления",
         NOTIFICATIONS_CONFIG,
-        {**NOTIFICATION_TITLES, **ADMIN_NOTIFICATION_TITLES, **NOTIFICATION_TIME_FIELDS},
+        {**NOTIFICATION_TITLES, **ADMIN_NOTIFICATION_TITLES, **ADMIN_ROUTE_TITLES, **NOTIFICATION_TIME_FIELDS},
     ),
     ("modes", "Режимы", MODES_CONFIG, MODES_TITLES),
     ("tariffs", "Тарификация", TARIFFS_CONFIG, TARIFFS_TITLES),
@@ -253,6 +259,7 @@ _FIELD_OPTIONS: dict[str, list[dict[str, str]]] = {
 
 _FIELD_NUMBER_LIMITS: dict[str, dict[str, int | float]] = {
     **{key: {"min": minimum, "max": maximum} for key, (minimum, maximum) in AUTOPAY_SETTING_LIMITS.items()},
+    "SUBSCRIPTION_TRANSFER_PRICE": {"min": 0, "step": 1},
     "TARIFF_SWITCH_COOLDOWN_DAYS": {"min": 0, "step": 1},
     **{key: {"min": 0, "max": 100} for key in CASHBACK_RATE_FIELDS.values()},
 }
@@ -305,6 +312,9 @@ def _schema_fields(config: dict, titles: dict, scope: str | None = None) -> list
         if scope == "yookassa" and key == "PAGE_LINK_TTL_MINUTES":
             field.update(min=1, max=1440, step=1)
         field.update(_FIELD_NUMBER_LIMITS.get(key, {}))
+        if key in ADMIN_ROUTE_LIMITS:
+            minimum, maximum = ADMIN_ROUTE_LIMITS[key]
+            field.update(min=minimum, max=maximum, step=1)
         if scope == "kassai_autopay" and key in KASSAI_AUTOPAY_SETTING_LIMITS:
             minimum, maximum = KASSAI_AUTOPAY_SETTING_LIMITS[key]
             field.update(min=minimum, max=maximum)
@@ -428,11 +438,15 @@ async def update_config_scope(
         await update_buttons_config(session, cleaned)
         return {"buttons": dict(BUTTONS_CONFIG)}
     if normalized == "notifications":
+        if any(key in data and data[key] != NOTIFICATIONS_CONFIG.get(key, 0) for key in ADMIN_ROUTE_LIMITS):
+            await require_full_admin(session, identity)
         boolean_keys = {*NOTIFICATION_TITLES, *ADMIN_NOTIFICATION_TITLES}
         if any(key in boolean_keys and not isinstance(value, bool) for key, value in data.items()):
             raise HTTPException(status_code=400, detail=SETTING_INVALID_VALUE)
         try:
             await update_notifications_config(session, data)
+        except NotificationRouteError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=TRAFFIC_SETTINGS_INVALID) from exc
         return {"notifications": dict(NOTIFICATIONS_CONFIG)}
@@ -543,6 +557,8 @@ async def update_config_scope(
         await update_web_config(session, data)
         return {"web": dict(WEB_CONFIG)}
     if normalized == "remnawave":
+        if "AUTO_MAINTENANCE_ENABLED" in data and not isinstance(data["AUTO_MAINTENANCE_ENABLED"], bool):
+            raise HTTPException(status_code=400, detail="Для автотехрежима укажите логическое значение")
         merged = dict(REMNAWAVE_CONFIG)
         merged.update({k: v for k, v in data.items() if k not in _SCHEMA_HIDDEN_KEYS})
         await update_remnawave_config(session, merged)

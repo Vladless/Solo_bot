@@ -41,7 +41,21 @@ def _client_bot_link(admin_ref: int | None):
     )
 
 
-def agent_controls_kb(ticket: Ticket, admin_ref: int | None = None):
+async def header_controls(session, ticket: Ticket, client: Identity | None, bot_id: int):
+    """Собирает кнопки темы с текущей блокировкой клиента в этом боте."""
+    from database.models.tickets import SupportBotBlock
+
+    from .service import resolve_billing_user_ref
+
+    tg_id = getattr(client, "tg_id", None)
+    blocked = False
+    if tg_id and tg_id > 0:
+        blocked = await session.get(SupportBotBlock, (bot_id, tg_id)) is not None
+    admin_ref = await resolve_billing_user_ref(session, client) if client is not None else None
+    return agent_controls_kb(ticket, admin_ref, tg_id=tg_id, blocked=blocked)
+
+
+def agent_controls_kb(ticket: Ticket, admin_ref: int | None = None, *, tg_id: int | None = None, blocked: bool = False):
     from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
     rows = []
@@ -64,6 +78,13 @@ def agent_controls_kb(ticket: Ticket, admin_ref: int | None = None):
                 text=("🔻 Обычный приоритет" if high else "🔺 Высокий приоритет"),
                 callback_data=f"sf:prio:{tid}",
             ),
+        ])
+    if tg_id and tg_id > 0:
+        rows.append([
+            InlineKeyboardButton(
+                text="🔓 Разблокировать в поддержке" if blocked else "🚫 Заблокировать в поддержке",
+                callback_data=f"sb:{'unban' if blocked else 'ban'}:{tg_id}",
+            )
         ])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
@@ -90,6 +111,8 @@ async def _post(topic_id: int, text: str | None = None, attachments: list | None
             kind = _media_kind(local)
             if kind == "animation":
                 await bot.send_animation(chat_id, FSInputFile(str(local)), message_thread_id=topic_id)
+            elif kind == "video":
+                await bot.send_video(chat_id, FSInputFile(str(local)), message_thread_id=topic_id)
             elif kind == "photo":
                 await bot.send_photo(chat_id, FSInputFile(str(local)), message_thread_id=topic_id)
             else:

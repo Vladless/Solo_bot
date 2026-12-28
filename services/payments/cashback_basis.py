@@ -1,13 +1,31 @@
 from decimal import ROUND_HALF_UP, Decimal
 
 
+def _unused_ms(period: dict, remaining_ms: int) -> int:
+    """Возвращает неиспользованное время одного периода."""
+    return min(period["duration_ms"], max(0, remaining_ms - period["end_offset_ms"]))
+
+
+def unused_payment(basis: list | None, remaining_ms: int) -> tuple[Decimal, int]:
+    """Возвращает остаток оплаты и срок без истории списаний."""
+    paid = Decimal(0)
+    legacy_ms = 0
+    tracked = False
+    for period in basis or ():
+        if "paid_rub" in period:
+            tracked = True
+            paid += Decimal(period["paid_rub"]) * _unused_ms(period, remaining_ms) / period["duration_ms"]
+            if "legacy_ms" in period:
+                before = remaining_ms - period["end_offset_ms"] - period["duration_ms"]
+                legacy_ms = min(period["legacy_ms"], max(0, before))
+    return paid, legacy_ms if tracked else remaining_ms
+
+
 def unused_cashback(basis: list | None, remaining_ms: int) -> Decimal:
     """Считает бонус за оставшуюся часть каждого оплаченного периода."""
     remaining = Decimal(0)
     for period in basis or ():
-        duration = period["duration_ms"]
-        unused_ms = min(duration, max(0, remaining_ms - period["end_offset_ms"]))
-        remaining += Decimal(period["reward_rub"]) * unused_ms / duration
+        remaining += Decimal(period["reward_rub"]) * _unused_ms(period, remaining_ms) / period["duration_ms"]
     return remaining
 
 
@@ -27,16 +45,16 @@ def roll_cashback_basis(
     *,
     switched: bool = False,
     withheld: int = 0,
+    paid_rub: float | None = None,
 ) -> list[dict]:
-    """Переносит интервалы бонусов на новый срок подписки."""
+    """Переносит оплаты и бонусы на новый срок подписки."""
     if new_remaining_ms <= 0:
         return []
     if switched:
         carry = max(Decimal(0), unused_cashback(basis, old_remaining_ms) - withheld)
-        amount = carry + reward
-        if amount == 0:
-            return []
-        return [{"duration_ms": new_remaining_ms, "end_offset_ms": 0, "reward_rub": str(amount)}]
+        reward = carry + reward
+        basis = None
+        old_remaining_ms = 0
 
     appended_ms = max(0, new_remaining_ms - old_remaining_ms)
     periods = [
@@ -45,11 +63,21 @@ def roll_cashback_basis(
         if old_remaining_ms > period["end_offset_ms"]
     ]
     duration = appended_ms or new_remaining_ms
-    if reward > 0:
+    tracked = any("paid_rub" in period for period in periods)
+    if not tracked and not appended_ms:
+        paid_rub = None
+
+    if reward or paid_rub is not None:
         for period in periods:
             if period["end_offset_ms"] == 0 and period["duration_ms"] == duration:
-                period["reward_rub"] = str(Decimal(period["reward_rub"]) + reward)
                 break
         else:
-            periods.append({"duration_ms": duration, "end_offset_ms": 0, "reward_rub": str(reward)})
+            period = {"duration_ms": duration, "end_offset_ms": 0, "reward_rub": "0"}
+            periods.append(period)
+        period["reward_rub"] = str(Decimal(period["reward_rub"]) + reward)
+        if paid_rub is not None:
+            if not tracked and old_remaining_ms:
+                period["legacy_ms"] = old_remaining_ms
+            payment = max(Decimal(0), Decimal(str(paid_rub)))
+            period["paid_rub"] = str(Decimal(period.get("paid_rub", "0")) + payment)
     return periods

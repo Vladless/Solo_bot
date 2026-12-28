@@ -6,17 +6,24 @@ from aiogram.utils.keyboard import InlineKeyboardBuilder
 from handlers.payments.access import balance_topup_enabled
 from handlers.payments.cashback_display import cashback_amount_label
 from services.payments.currency_rates import format_for_user
-from services.payments.limits import payment_limit_error
+from services.payments.limits import payment_limit_error, provider_label
 from settings.buttons import BACK, CUSTOM_AMOUNT, MAIN_MENU
 from settings.config import RENEWAL_PRICES
 
 
-async def reject_payment_amount(message, provider: str, amount) -> bool:
+async def reject_payment_amount(message, provider: str, amount, *, back_cb: str | None = None, respond=None) -> bool:
     """Сообщает о недопустимой сумме до создания счёта."""
     error = payment_limit_error(provider, amount)
     if not error:
         return False
-    await message.answer(error)
+    if respond is None and getattr(getattr(message, "from_user", None), "is_bot", False) is True:
+        from handlers.utils import edit_or_send_message
+
+        await edit_or_send_message(target_message=message, text=error, reply_markup=back_keyboard(back_cb or "balance"))
+    elif back_cb:
+        await (respond or message.answer)(error, reply_markup=back_keyboard(back_cb))
+    else:
+        await (respond or message.answer)(error)
     return True
 
 
@@ -83,7 +90,7 @@ def build_amounts_keyboard(
         b.row(*row)
     if custom_cb:
         cb = custom_cb[1] if isinstance(custom_cb, tuple) else custom_cb
-        b.row(InlineKeyboardButton(text=CUSTOM_AMOUNT, callback_data=cb))
+        b.row(InlineKeyboardButton(text=provider_label(provider, CUSTOM_AMOUNT), callback_data=cb))
     b.row(InlineKeyboardButton(text=BACK, callback_data=back_cb))
     return b.as_markup()
 

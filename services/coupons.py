@@ -30,19 +30,28 @@ if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession
 
 
+def coupon_matches_tariff(coupon: Coupon, tariff_id: int | None) -> bool:
+    """Проверяет целевой тариф заказа без расходования купона."""
+    allowed = getattr(coupon, "tariff_ids", None)
+    if allowed is None:
+        return True
+    return isinstance(allowed, list) and type(tariff_id) is int and tariff_id in allowed
+
+
 async def resolve_percent_coupon(
     session: AsyncSession,
     billing_user_id: int,
     base_price_rub: int,
     coupon_code: str | None,
     *,
+    tariff_id: int | None = None,
     cleanup_invalid_hold: bool = True,
 ) -> tuple[int, int, int | None, str | None]:
     """Рассчитывает скидку по введённому или закреплённому купону."""
     normalized = (coupon_code or "").strip()
     if not normalized:
         return await _resolve_held_coupon(
-            session, billing_user_id, base_price_rub, cleanup_invalid_hold=cleanup_invalid_hold
+            session, billing_user_id, base_price_rub, tariff_id=tariff_id, cleanup_invalid_hold=cleanup_invalid_hold
         )
 
     coupon = await get_coupon_by_code_ci(session, normalized)
@@ -50,6 +59,8 @@ async def resolve_percent_coupon(
         raise NotFoundError("Купон не найден")
 
     await _check_percent_coupon(session, coupon, billing_user_id)
+    if not coupon_matches_tariff(coupon, tariff_id):
+        raise ValidationError("Купон не действует для этого заказа")
 
     discounted_price, discount_rub = apply_percent_coupon(int(base_price_rub), coupon)
     if int(discount_rub) <= 0:
@@ -64,6 +75,7 @@ async def resolve_percent_coupon_soft(
     base_price_rub: int,
     coupon_code: str | None,
     *,
+    tariff_id: int | None = None,
     cleanup_invalid_hold: bool = True,
 ) -> tuple[int, int, int | None, str | None]:
     """Возвращает цену со скидкой, а при непригодном купоне — базовую цену."""
@@ -73,6 +85,7 @@ async def resolve_percent_coupon_soft(
             billing_user_id=billing_user_id,
             base_price_rub=base_price_rub,
             coupon_code=coupon_code,
+            tariff_id=tariff_id,
             cleanup_invalid_hold=cleanup_invalid_hold,
         )
     except ServiceError as e:
@@ -85,11 +98,12 @@ async def _resolve_held_coupon(
     billing_user_id: int,
     base_price_rub: int,
     *,
+    tariff_id: int | None = None,
     cleanup_invalid_hold: bool,
 ) -> tuple[int, int, int | None, str | None]:
     """Применяет закреплённый купон или снимает непригодную скидку."""
     coupon = await get_coupon_hold(session, billing_user_id)
-    if coupon is None:
+    if coupon is None or not coupon_matches_tariff(coupon, tariff_id):
         return int(base_price_rub), 0, None, None
 
     try:
@@ -123,12 +137,19 @@ async def _check_percent_coupon(session: AsyncSession, coupon: Coupon, billing_u
 
 
 async def reserve_percent_coupon(
-    session: AsyncSession, coupon_id: int, billing_user_id: UserId, *, paid_quote: bool = False
+    session: AsyncSession,
+    coupon_id: int,
+    billing_user_id: UserId,
+    *,
+    tariff_id: int | None = None,
+    paid_quote: bool = False,
 ) -> None:
     """Закрепляет одно использование скидки до обращения к панели."""
     coupon = await lock_coupon_for_usage(session, coupon_id)
     if coupon is None:
         raise NotFoundError("Купон не найден")
+    if not coupon_matches_tariff(coupon, tariff_id):
+        raise ValidationError("Купон не действует для этого заказа")
     if paid_quote:
         if coupon.percent is None:
             raise ValidationError("Поддерживаются только процентные купоны")
@@ -146,6 +167,7 @@ class CouponHoldResult:
     percent: int
     max_discount_amount: int | None
     min_order_amount: int | None
+    tariff_ids: list[int] | None = None
 
 
 async def hold_percent_coupon(session: AsyncSession, user_id: int, code: str) -> CouponHoldResult:
@@ -164,6 +186,7 @@ async def hold_percent_coupon(session: AsyncSession, user_id: int, code: str) ->
         raise ValidationError("Не удалось сохранить скидку")
 
     return CouponHoldResult(
+        tariff_ids=getattr(coupon, "tariff_ids", None),
         coupon_code=str(coupon.code or normalized),
         percent=int(getattr(coupon, "percent", 0) or 0),
         max_discount_amount=(
@@ -188,6 +211,7 @@ async def peek_percent_hold(session: AsyncSession, user_id: int) -> CouponHoldRe
         return None
 
     return CouponHoldResult(
+        tariff_ids=getattr(coupon, "tariff_ids", None),
         coupon_code=str(coupon.code or ""),
         percent=int(getattr(coupon, "percent", 0) or 0),
         max_discount_amount=(

@@ -112,6 +112,8 @@ async def _provision_location(
     session, key, old_server, target, tariff, traffic_bytes: int, devices: int, intent_id: str
 ):
     """Создаёт или переносит запись без удаления исходной подписки."""
+    from services.tariffs.traffic_reset import traffic_strategy
+
     panel = str(target.panel_type or "").lower()
     if panel == "3x-ui":
         confirmed = await create_client_on_server(
@@ -148,6 +150,7 @@ async def _provision_location(
                 lookup_username=key.email,
                 expire_at=expire_at,
                 active_user_inbounds=[target.inbound_id],
+                traffic_limit_strategy=traffic_strategy(tariff),
                 traffic_limit_bytes=traffic_bytes,
                 hwid_device_limit=devices,
                 external_squad_uuid=external_squad,
@@ -157,7 +160,7 @@ async def _provision_location(
             payload = {
                 "username": key.email,
                 "uuid": key.client_id,
-                "trafficLimitStrategy": "NO_RESET",
+                "trafficLimitStrategy": traffic_strategy(tariff),
                 "expireAt": expire_at,
                 "activeInternalSquads": [target.inbound_id],
                 "trafficLimitBytes": traffic_bytes,

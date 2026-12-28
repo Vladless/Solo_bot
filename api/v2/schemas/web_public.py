@@ -56,6 +56,7 @@ class AccountKeyDetailsResponse(BaseModel):
     tariff_name: str = ""
     subgroup_title: str = ""
     traffic_limit_gb: int = 0
+    monthly_traffic_reset: bool = False
     used_traffic_gb: float | None = None
     device_limit: int = 0
     connected_devices: int = 0

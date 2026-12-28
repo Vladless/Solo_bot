@@ -253,6 +253,7 @@ async def _build_key_card(session: AsyncSession, db_key: Key, record: dict | Non
     )
 
     tariff_name = ""
+    monthly_traffic_reset = False
     traffic_limit_gb = 0
     device_limit = 0
     vless_enabled = False
@@ -270,6 +271,7 @@ async def _build_key_card(session: AsyncSession, db_key: Key, record: dict | Non
             is_tariff_configurable,
             addons_devices_enabled,
             addons_traffic_enabled,
+            monthly_traffic_reset,
         ) = await get_key_tariff_addons_state(
             session=session,
             key_record=record,
@@ -322,6 +324,7 @@ async def _build_key_card(session: AsyncSession, db_key: Key, record: dict | Non
         hwid_count=hwid_count,
         tariff_name=tariff_name,
         traffic_limit=traffic_limit_gb,
+        monthly_traffic_reset=monthly_traffic_reset,
         device_limit=device_limit,
         is_remnawave=is_full_remnawave,
         remna_used_gb=remna_used_gb,
@@ -504,6 +507,7 @@ async def _build_single_subscription_text(
     traffic_limit = 0
     device_limit = 0
     base_device_limit = 0
+    tariff = None
     used_traffic_gb = None
     hwid_count = None
 
@@ -576,6 +580,7 @@ async def _build_single_subscription_text(
         key=key_link,
         tariff_name=tariff_name,
         traffic_limit=traffic_limit,
+        monthly_traffic_reset=bool((tariff or {}).get("monthly_traffic_reset")),
         used_traffic_gb=used_traffic_gb,
         device_limit=device_limit,
         base_device_limit=base_device_limit,

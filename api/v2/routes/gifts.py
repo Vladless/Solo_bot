@@ -51,10 +51,7 @@ from api.v2.schemas.web_public import (
 )
 from core.bootstrap import BUTTONS_CONFIG
 from core.settings.payments_config import PAYMENTS_CONFIG
-from database import (
-    get_balance,
-    identities as idb,
-)
+from database import identities as idb
 from database.access.resolution import TelegramId, UserId, public_tg_id, resolve_user_optional
 from database.models import Gift, GiftUsage, Identity, Payment, Tariff
 from database.tariffs import get_tariff_by_id
@@ -249,12 +246,11 @@ async def create_gift_for_user(
     duration = int(tariff.get("duration_days") or 0)
     if duration <= 0 or price < 0:
         raise HTTPException(400, detail="Некорректные условия подарка")
-    if reserved_owner is None:
-        balance = float(await get_balance(session, billing_user_id))
-    else:
-        balance = await get_checkout_balance(session, reserved_owner, lock=not preview)
-        if balance is None:
-            raise HTTPException(404, detail="Пользователь не найден")
+    balance = await get_checkout_balance(
+        session, UserId(billing_user_id), lock=reserved_owner is not None and not preview
+    )
+    if balance is None:
+        raise HTTPException(404, detail="Пользователь не найден")
     required_amount = int(max(0, ceil(float(price) - balance)))
     data = {
         "payment_flow": "gift_create",
@@ -394,11 +390,7 @@ async def create_gift_for_user(
     except NotFoundError as e:
         raise HTTPException(status_code=404, detail=str(e)) from None
 
-    new_balance = (
-        await get_checkout_balance(session, reserved_owner)
-        if reserved_owner is not None
-        else float(await get_balance(session, billing_user_id))
-    )
+    new_balance = await get_checkout_balance(session, UserId(billing_user_id))
     message = f"Подарок создан — {result.tariff_name} на {result.duration_text}"
     if result.cashback_rub:
         message += ". " + texts.CASHBACK_GIFT_CREDITED_PLAIN.format(reward=result.cashback_rub)

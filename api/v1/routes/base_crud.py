@@ -17,9 +17,10 @@ from core.redis_cache import cache_key
 from database.access.identity_cache import invalidate_identity_cache
 from database.access.resolution import TelegramId, resolve_user_optional
 from database.cache_purge import defer_purge
+from database.coupons import delete_coupon
 from database.invite_attribution import record_source_invitation
 from database.models import Admin, TrackingSource, User
-from database.tariffs import delete_tariff, invalidate_tariff_cache
+from database.tariffs import delete_tariff, invalidate_tariff_cache, set_monthly_traffic_reset
 from services.formatting import get_site_gift_link, get_telegram_gift_link
 
 
@@ -234,6 +235,8 @@ def generate_crud_router(
             validated = schema_update.model_validate(payload)
             values = validated.model_dump(exclude_unset=True)
             assigned = await stamp_user_source(session, obj, values)
+            if model.__name__ == "Tariff" and "monthly_traffic_reset" in values:
+                await set_monthly_traffic_reset(session, obj, values.pop("monthly_traffic_reset"))
             for k, v in values.items():
                 setattr(obj, k, v)
 
@@ -277,6 +280,9 @@ def generate_crud_router(
                 defer_purge(session, cache_key("utm_exists", obj.code))
             if model.__name__ == "Tariff":
                 await delete_tariff(session, obj.id)
+            elif model.__name__ == "Coupon":
+                if not await delete_coupon(session, obj.code, coupon_id=obj.id):
+                    raise HTTPException(status_code=404, detail="Coupon not found")
             else:
                 await session.delete(obj)
             return {"detail": f"{model.__name__} deleted"}

@@ -1,6 +1,8 @@
 import asyncio
+import re
 
 from datetime import datetime, timezone
+from html import escape
 
 from aiogram import F, Router
 from aiogram.exceptions import TelegramBadRequest
@@ -11,7 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.executor import run_io, should_run_heavy_tasks_separately, spawn
 from database import async_session_maker
-from database.broadcasts import get_broadcast_addresses
+from database.broadcasts import RegistrationPeriod, get_broadcast_addresses
 from database.models import Server
 from database.scheduled_broadcasts import (
     cancel_scheduled_broadcast,
@@ -27,6 +29,7 @@ from database.scheduled_broadcasts import (
 from database.tracking_sources import get_all_tracking_sources
 from filters.admin import HasPermission, IsAdminFilter
 from filters.permissions import PERM_BROADCASTING
+from handlers.menu_dialog import menu_response, remember_menu
 from logger import logger
 from middlewares.session import release_session_early
 from services.broadcast_control import (
@@ -57,9 +60,12 @@ from .keyboard import (
     channel_label,
 )
 from .scheduled_service import (
+    _watch_scheduled_cancellation,
     execute_scheduled_broadcast,
+    finish_job,
     format_moscow_datetime,
     parse_moscow_datetime_input,
+    persist_immediate,
     prepare_broadcast_payload,
 )
 from .sender_service import BroadcastService, run_broadcast_in_thread
@@ -119,13 +125,22 @@ def _scheduled_status_label(status: str) -> str:
 def _truncate_text(value: str, limit: int = 500) -> str:
     text = (value or "").strip()
     if len(text) <= limit:
-        return text
-    return text[: limit - 1] + "…"
+        return escape(text)
+    return escape(text[: limit - 1]) + "…"
 
 
-def _scheduled_broadcast_text(item) -> str:
+def _audience_label(send_to: str, value: str | None) -> str:
+    """Показывает дату регистрации в привычном формате."""
+    if send_to == "joined_since" and value:
+        period = RegistrationPeriod.parse(value)
+        end = f" по {period.until:%d.%m.%Y}" if period.until else ""
+        return f"Регистрация с {period.since:%d.%m.%Y}{end} (МСК)"
+    return escape(f"{send_to} ({value})" if value else send_to)
+
+
+def _scheduled_broadcast_text(item, result: dict | None = None) -> str:
     """Возвращает карточку запланированной рассылки."""
-    target = f"{item.send_to} ({item.cluster_name})" if item.cluster_name else item.send_to
+    target = _audience_label(item.send_to, item.cluster_name)
     blocks = [
         section(
             "🗓 Рассылка",
@@ -140,13 +155,16 @@ def _scheduled_broadcast_text(item) -> str:
     ]
     if item.error_text:
         blocks.append(section("⚠️ Ошибка", _truncate_text(item.error_text, 250)))
-    if item.stats_json:
+    if result:
+        blocks.append(_broadcast_result_text(result.get("recipients", 0), result.get("stats") or {}))
+    elif item.stats_json:
         stats = item.stats_json.get("stats") or {}
         blocks.append(
             section(
                 "📊 Итог",
                 f"Доставлено: {stats.get('success_count', 0)}",
                 f"Не дошло: {stats.get('failed_count', 0)}",
+                f"Без подтверждения: {stats['uncertain_count']}" if stats.get("uncertain_count") else "",
             )
         )
     return card(*blocks)
@@ -155,10 +173,10 @@ def _scheduled_broadcast_text(item) -> str:
 def _scheduled_broadcasts_list_text(items: list, page: int) -> str:
     """Возвращает страницу списка запланированных рассылок."""
     if not items:
-        return quote("Запланированных рассылок пока нет")
+        return quote("Рассылок пока нет")
     blocks = []
     for item in items:
-        target = item.send_to if not item.cluster_name else f"{item.send_to}/{item.cluster_name}"
+        target = _audience_label(item.send_to, item.cluster_name)
         blocks.append(
             section(
                 f"🗓 {format_moscow_datetime(item.scheduled_for) or '—'}",
@@ -182,6 +200,8 @@ def _broadcast_result_text(recipients: int, stats: dict) -> str:
         f"Не дошло: {stats.get('failed_count', 0)}",
         f"Заблокировали: {stats.get('blocked_users', 0)}",
     ]
+    if stats.get("uncertain_count"):
+        rows.append(f"Без подтверждения, повторно не отправлялись: {stats['uncertain_count']}")
     if stats.get("stopped"):
         rows.insert(0, "Статус: остановлена")
         rows.append(f"Не отправлено в Telegram: {stats.get('unsent_count', 0)}")
@@ -235,7 +255,7 @@ async def handle_cluster_select(callback_query: CallbackQuery, session: AsyncSes
     if data.get("edit_action") == "audience":
         text = menu_text("Рассылка", "✍️ Выберите новый кластер для запланированной рассылки:")
 
-    await callback_query.message.answer(
+    await callback_query.message.edit_text(
         text,
         reply_markup=build_clusters_kb(clusters),
     )
@@ -248,7 +268,7 @@ async def handle_cluster_select(callback_query: CallbackQuery, session: AsyncSes
 async def handle_source_select(callback_query: CallbackQuery, session: AsyncSession, state: FSMContext):
     sources = await get_all_tracking_sources(session)
     if not sources:
-        await callback_query.message.answer(
+        await callback_query.message.edit_text(
             menu_text("Рассылка", "❌ Нет UTM-источников. Создайте источник трафика, чтобы делать рассылку по метке."),
             reply_markup=build_admin_back_kb("sender"),
         )
@@ -259,7 +279,7 @@ async def handle_source_select(callback_query: CallbackQuery, session: AsyncSess
     if data.get("edit_action") == "audience":
         text = menu_text("Рассылка", "✍️ Выберите новый UTM-источник для запланированной рассылки:")
 
-    await callback_query.message.answer(
+    await callback_query.message.edit_text(
         text,
         reply_markup=build_sources_kb(sources),
     )
@@ -275,6 +295,51 @@ async def handle_broadcast_type(
     state: FSMContext,
     session: AsyncSession,
 ):
+    if callback_data.type == "joined_since":
+        await state.set_state(AdminSender.waiting_for_joined_since)
+        await remember_menu(callback_query.message, state)
+        await callback_query.message.edit_text(
+            menu_text(
+                "Период регистрации",
+                "Введите период одним сообщением, например <code>01.11.2026 — 30.11.2026</code>.",
+                "Без конечной даты отправьте только <code>01.11.2026</code>.",
+                quote("Обе даты включительно по Москве. Только пользователи с Telegram."),
+            ),
+            reply_markup=build_admin_back_kb("sender"),
+        )
+        return
+    await _select_audience(callback_query.message.edit_text, callback_data, state, session)
+
+
+@router.message(AdminSender.waiting_for_joined_since, IsAdminFilter())
+async def handle_joined_since(message: Message, state: FSMContext, session: AsyncSession):
+    """Проверяет дату регистрации для новой или отложенной рассылки."""
+    respond = await menu_response(message, state)
+    try:
+        text = (message.text or "").strip().lower().removeprefix("с ").strip()
+        parts = re.split(r"\s*(?:[-–—]|по)\s*|\s+", text, maxsplit=1)
+        dates = [datetime.strptime(part, "%d.%m.%Y").date() for part in parts]
+    except ValueError:
+        await respond(
+            menu_text(
+                "Период регистрации", "Введите одну дату или период, например <code>01.11.2026 — 30.11.2026</code>."
+            ),
+            reply_markup=build_admin_back_kb("sender"),
+        )
+        return
+    try:
+        value = RegistrationPeriod(*dates).encode()
+    except ValueError as exc:
+        await respond(
+            menu_text("Период регистрации", str(exc)),
+            reply_markup=build_admin_back_kb("sender"),
+        )
+        return
+    await _select_audience(respond, AdminSenderCallback(type="joined_since", data=value), state, session)
+
+
+async def _select_audience(respond, callback_data: AdminSenderCallback, state: FSMContext, session: AsyncSession):
+    """Сохраняет аудиторию или переходит к выбору каналов."""
     data = await state.get_data()
     if data.get("edit_action") == "audience":
         broadcast_id = data.get("edit_broadcast_id")
@@ -282,7 +347,7 @@ async def handle_broadcast_type(
         item = await get_scheduled_broadcast(session, broadcast_id)
         if item is None:
             await state.clear()
-            await callback_query.message.edit_text(
+            await respond(
                 menu_text("Рассылка", "❌ Запланированная рассылка не найдена."),
                 reply_markup=build_admin_back_kb("sender"),
             )
@@ -298,7 +363,7 @@ async def handle_broadcast_type(
                 channel=item.channel,
             )
         except ValueError as exc:
-            await callback_query.message.edit_text(
+            await respond(
                 menu_text("Рассылка", str(exc)),
                 reply_markup=build_admin_back_kb("sender"),
             )
@@ -312,19 +377,19 @@ async def handle_broadcast_type(
         )
         await state.clear()
         if updated is None:
-            await callback_query.message.edit_text(
+            await respond(
                 menu_text("Рассылка", "❌ Эту рассылку уже нельзя изменить."),
                 reply_markup=build_admin_back_kb("sender"),
             )
             return
-        await callback_query.message.edit_text(
+        await respond(
             menu_text("Рассылка", _scheduled_broadcast_text(updated)),
             reply_markup=build_scheduled_broadcast_detail_kb(updated, page=page),
         )
         return
     await state.update_data(type=callback_data.type, cluster_name=callback_data.data, channels=["bot", "site"])
     await state.set_state(AdminSender.waiting_for_channel)
-    await callback_query.message.edit_text(
+    await respond(
         text=menu_text("Рассылка", "📢 Куда отправить рассылку?", quote("Отметьте каналы и нажмите «Продолжить».")),
         reply_markup=build_channel_kb(["bot", "site"]),
     )
@@ -363,6 +428,7 @@ async def handle_channel_select(
             await callback_query.answer("Выберите хотя бы один канал", show_alert=True)
             return
         await state.update_data(channel=channels_to_str(channels))
+        await remember_menu(callback_query.message, state)
         await state.set_state(AdminSender.waiting_for_message)
         await callback_query.message.edit_text(
             text=_compose_message_text(),
@@ -373,6 +439,7 @@ async def handle_channel_select(
 
 @router.message(AdminSender.waiting_for_message, IsAdminFilter())
 async def handle_message_input(message: Message, state: FSMContext, session: AsyncSession):
+    respond = await menu_response(message, state)
     original_text = message.html_text or message.text or message.caption or ""
     photo = message.photo[-1].file_id if message.photo else None
 
@@ -380,7 +447,7 @@ async def handle_message_input(message: Message, state: FSMContext, session: Asy
 
     max_len = 1024 if photo else 4096
     if len(clean_text) > max_len:
-        await message.answer(
+        await respond(
             menu_text(
                 "Рассылка",
                 "⚠️ Сообщение слишком длинное.",
@@ -402,7 +469,7 @@ async def handle_message_input(message: Message, state: FSMContext, session: Asy
             keyboard_dict = keyboard.model_dump()
             InlineKeyboardMarkup.model_validate(keyboard_dict)
         except Exception as e:
-            await message.answer(
+            await respond(
                 menu_text(
                     "Рассылка",
                     "❌ Клавиатура не собралась.",
@@ -422,10 +489,11 @@ async def handle_message_input(message: Message, state: FSMContext, session: Asy
     else:
         await message.answer(text=clean_text, parse_mode="HTML", reply_markup=keyboard)
 
-    await message.answer(
+    await respond(
         menu_text(
             "Предпросмотр",
             "Отправить рассылку?",
+            _audience_label(send_to, cluster_name) if send_to == "joined_since" else "",
             section("📊 Отправка", f"Получателей: {user_count}", f"Канал: {channel_label(channel)}"),
         ),
         reply_markup=build_broadcast_preview_kb(),
@@ -438,6 +506,7 @@ async def _run_confirmed_broadcast(
     """Выполняет рассылку и не даёт прогрессу затереть её завершение."""
     ui_lock = asyncio.Lock()
     finalized = False
+    interrupted = False
 
     async def on_progress(completed: int, total: int, sent: int, failed: int, pending: int) -> None:
         async with ui_lock:
@@ -492,6 +561,10 @@ async def _run_confirmed_broadcast(
             progress_every=200,
             channel=channel,
         )
+    except asyncio.CancelledError:
+        interrupted = True
+        run.stop_event.set()
+        raise
     except BaseException:
         run.stop_event.set()
         raise
@@ -499,9 +572,10 @@ async def _run_confirmed_broadcast(
         async with ui_lock:
             finalized = True
             try:
-                await bot.edit_message_reply_markup(
-                    chat_id=status_message.chat.id, message_id=status_message.message_id, reply_markup=None
-                )
+                if not interrupted:
+                    await bot.edit_message_reply_markup(
+                        chat_id=status_message.chat.id, message_id=status_message.message_id, reply_markup=None
+                    )
             except Exception as exc:
                 logger.debug("[Sender] Не удалось убрать кнопку остановки: {}", exc)
 
@@ -559,13 +633,42 @@ async def handle_broadcast_confirm(callback_query: CallbackQuery, state: FSMCont
     else:
         total_users_for_bar = 0
     bot = callback_query.bot
+    job = await persist_immediate(
+        session,
+        {
+            "send_to": send_to,
+            "cluster_name": cluster_name,
+            "channel": channel,
+            "text": text_message,
+            "photo": photo,
+            "keyboard_json": keyboard_data,
+            "workers": 5,
+            "messages_per_second": 25,
+        },
+        callback_query.from_user.id,
+        ids=tg_ids,
+        status_message=status_message,
+    )
     await release_session_early(session)
-    run = start_broadcast_run(callback_query.from_user.id, "broadcast")
+    run = start_broadcast_run(callback_query.from_user.id, "broadcast", run_id=job.id, worker_token=job.worker_token)
+    monitor = asyncio.create_task(_watch_scheduled_cancellation(job.id, run))
     try:
         stats = await _run_confirmed_broadcast(
             bot, status_message, tg_ids, text_message, photo, keyboard, channel, run, total_users_for_bar
         )
+        stopped = bool(stats.get("stopped"))
+        result = {"success": not stopped, "stopped": stopped, "recipients": total_users, "stats": stats}
+        async with async_session_maker() as db_session:
+            await finish_job(db_session, job, result)
+            await db_session.commit()
+    except Exception as exc:
+        async with async_session_maker() as db_session:
+            await mark_scheduled_broadcast_failed(db_session, job.id, str(exc), worker_token=job.worker_token)
+            await db_session.commit()
+        raise
     finally:
+        monitor.cancel()
+        await asyncio.gather(monitor, return_exceptions=True)
         finish_broadcast_run(run.run_id)
 
     blocked_pairs = stats.get("blocked_user_pairs") or []
@@ -588,7 +691,7 @@ async def handle_broadcast_confirm(callback_query: CallbackQuery, state: FSMCont
         except Exception as e:
             logger.error(f"❌ Ошибка при сохранении заблокированных пользователей: {e}")
 
-    await callback_query.message.answer(
+    await callback_query.message.edit_text(
         text=menu_text("Рассылка", _broadcast_result_text(total_users, stats)),
         reply_markup=build_admin_back_kb("sender"),
     )
@@ -603,10 +706,13 @@ async def handle_broadcast_stop(callback_query: CallbackQuery, session: AsyncSes
     if run is not None and run.kind != "scheduled" and run.owner_tg_id != owner:
         await callback_query.answer("Остановить рассылку может только её автор", show_alert=True)
         return
-    if run is None or run.kind == "scheduled":
+    if run is None or run.kind == "scheduled" or run.worker_token:
         item = await get_scheduled_broadcast(session, run_id)
         if item is None or item.status != "running":
             await callback_query.answer("Рассылка уже завершена или остановлена", show_alert=True)
+            return
+        if getattr(item, "status_chat", None) and item.created_by_tg_id != owner:
+            await callback_query.answer("Остановить рассылку может только её автор", show_alert=True)
             return
         cancelled = await cancel_scheduled_broadcast(session, run_id)
         await session.commit()
@@ -636,19 +742,23 @@ async def handle_schedule_broadcast(callback_query: CallbackQuery, state: FSMCon
         menu_text("Рассылка", "🕒 Дата и время по Москве в формате <code>ДД.ММ.ГГГГ ЧЧ:ММ</code>."),
         reply_markup=build_admin_back_kb("sender"),
     )
+    await remember_menu(callback_query.message, state)
     await state.set_state(AdminSender.waiting_for_schedule_datetime)
 
 
 @router.message(AdminSender.waiting_for_schedule_datetime, IsAdminFilter())
 async def handle_schedule_datetime_input(message: Message, state: FSMContext, session: AsyncSession):
+    respond = await menu_response(message, state)
     data = await state.get_data()
     try:
         scheduled_for = parse_moscow_datetime_input(message.text or "")
     except ValueError as exc:
-        await message.answer(menu_text("Рассылка", str(exc)))
+        await respond(menu_text("Рассылка", str(exc)), reply_markup=build_admin_back_kb("sender"))
         return
     if scheduled_for <= datetime.now(timezone.utc):
-        await message.answer(menu_text("Рассылка", "⚠️ Время отправки должно быть в будущем."))
+        await respond(
+            menu_text("Рассылка", "⚠️ Время отправки должно быть в будущем."), reply_markup=build_admin_back_kb("sender")
+        )
         return
     created = await create_scheduled_broadcast(
         session,
@@ -664,7 +774,7 @@ async def handle_schedule_datetime_input(message: Message, state: FSMContext, se
         messages_per_second=25,
     )
     await state.clear()
-    await message.answer(
+    await respond(
         menu_text("Рассылка", _scheduled_broadcast_text(created)),
         reply_markup=build_scheduled_broadcast_detail_kb(created, page=0),
     )
@@ -720,6 +830,7 @@ async def handle_scheduled_broadcast_edit_message(
         )
         return
     await state.update_data(edit_broadcast_id=item.id, edit_page=callback_data.page)
+    await remember_menu(callback_query.message, state)
     await state.set_state(AdminSender.waiting_for_edit_message)
     await callback_query.message.edit_text(
         menu_text("Рассылка", "✏️ Пришлите новое сообщение рассылки."),
@@ -733,13 +844,14 @@ async def handle_scheduled_broadcast_edit_message_input(
     state: FSMContext,
     session: AsyncSession,
 ):
+    respond = await menu_response(message, state)
     data = await state.get_data()
     broadcast_id = data.get("edit_broadcast_id")
     page = int(data.get("edit_page", 0))
     item = await get_scheduled_broadcast(session, broadcast_id)
     if item is None:
         await state.clear()
-        await message.answer(
+        await respond(
             menu_text("Рассылка", "❌ Запланированная рассылка не найдена."),
             reply_markup=build_admin_back_kb("sender"),
         )
@@ -756,7 +868,7 @@ async def handle_scheduled_broadcast_edit_message_input(
             messages_per_second=item.messages_per_second,
         )
     except ValueError as exc:
-        await message.answer(menu_text("Рассылка", str(exc)))
+        await respond(menu_text("Рассылка", str(exc)), reply_markup=build_admin_back_kb("sender"))
         return
     updated = await update_scheduled_broadcast(
         session,
@@ -768,12 +880,12 @@ async def handle_scheduled_broadcast_edit_message_input(
     )
     await state.clear()
     if updated is None:
-        await message.answer(
+        await respond(
             menu_text("Рассылка", "❌ Эту рассылку уже нельзя изменить."),
             reply_markup=build_admin_back_kb("sender"),
         )
         return
-    await message.answer(
+    await respond(
         menu_text("Рассылка", _scheduled_broadcast_text(updated)),
         reply_markup=build_scheduled_broadcast_detail_kb(updated, page=page),
     )
@@ -794,6 +906,7 @@ async def handle_scheduled_broadcast_edit_time(
         )
         return
     await state.update_data(edit_broadcast_id=item.id, edit_page=callback_data.page)
+    await remember_menu(callback_query.message, state)
     await state.set_state(AdminSender.waiting_for_edit_schedule_datetime)
     await callback_query.message.edit_text(
         menu_text("Рассылка", "🕒 Новое время по Москве в формате <code>ДД.ММ.ГГГГ ЧЧ:ММ</code>."),
@@ -807,16 +920,19 @@ async def handle_scheduled_broadcast_edit_time_input(
     state: FSMContext,
     session: AsyncSession,
 ):
+    respond = await menu_response(message, state)
     data = await state.get_data()
     broadcast_id = data.get("edit_broadcast_id")
     page = int(data.get("edit_page", 0))
     try:
         scheduled_for = parse_moscow_datetime_input(message.text or "")
     except ValueError as exc:
-        await message.answer(menu_text("Рассылка", str(exc)))
+        await respond(menu_text("Рассылка", str(exc)), reply_markup=build_admin_back_kb("sender"))
         return
     if scheduled_for <= datetime.now(timezone.utc):
-        await message.answer(menu_text("Рассылка", "⚠️ Время отправки должно быть в будущем."))
+        await respond(
+            menu_text("Рассылка", "⚠️ Время отправки должно быть в будущем."), reply_markup=build_admin_back_kb("sender")
+        )
         return
     updated = await update_scheduled_broadcast(
         session,
@@ -827,12 +943,12 @@ async def handle_scheduled_broadcast_edit_time_input(
     )
     await state.clear()
     if updated is None:
-        await message.answer(
+        await respond(
             menu_text("Рассылка", "❌ Эту рассылку уже нельзя изменить."),
             reply_markup=build_admin_back_kb("sender"),
         )
         return
-    await message.answer(
+    await respond(
         menu_text("Рассылка", _scheduled_broadcast_text(updated)),
         reply_markup=build_scheduled_broadcast_detail_kb(updated, page=page),
     )
@@ -896,7 +1012,12 @@ async def handle_scheduled_broadcast_send_now(
         )
         return
     await session.commit()
-    run = start_broadcast_run(item.created_by_tg_id or callback_query.from_user.id, "scheduled", run_id=item.id)
+    run = start_broadcast_run(
+        item.created_by_tg_id or callback_query.from_user.id,
+        "scheduled",
+        run_id=item.id,
+        worker_token=getattr(item, "worker_token", None),
+    )
     try:
         await callback_query.message.edit_text(
             menu_text("Рассылка", "⏳ Запускаю рассылку..."), reply_markup=build_broadcast_stop_kb(run.run_id)
@@ -904,7 +1025,9 @@ async def handle_scheduled_broadcast_send_now(
         await release_session_early(session)
         result = await execute_scheduled_broadcast(item, bot=callback_query.bot, run=run)
     except Exception as exc:
-        failed_item = await mark_scheduled_broadcast_failed(session, callback_data.broadcast_id, str(exc))
+        failed_item = await mark_scheduled_broadcast_failed(
+            session, callback_data.broadcast_id, str(exc), worker_token=run.worker_token
+        )
         await session.commit()
         await callback_query.message.edit_text(
             menu_text("Рассылка", _scheduled_broadcast_text(failed_item)),
@@ -913,40 +1036,25 @@ async def handle_scheduled_broadcast_send_now(
         return
     finally:
         finish_broadcast_run(run.run_id)
-    if result.get("stopped"):
-        updated = await mark_scheduled_broadcast_cancelled(session, callback_data.broadcast_id, result)
+    if result.get("stopped") or result.get("success"):
+        finish = mark_scheduled_broadcast_cancelled if result.get("stopped") else mark_scheduled_broadcast_sent
+        updated = await finish(session, callback_data.broadcast_id, result, worker_token=run.worker_token)
+        await session.commit()
+        if updated is None:
+            await callback_query.answer("Рассылка не найдена.", show_alert=True)
+            return
         await callback_query.message.edit_text(
-            menu_text("Рассылка", _scheduled_broadcast_text(updated)),
+            menu_text("Рассылка", _scheduled_broadcast_text(updated, result)),
             reply_markup=build_scheduled_broadcast_detail_kb(updated, page=callback_data.page),
-        )
-        await callback_query.message.answer(
-            menu_text("Рассылка", _broadcast_result_text(result.get("recipients", 0), result.get("stats") or {})),
-            reply_markup=build_admin_back_kb("sender"),
-        )
-        return
-    if result.get("success"):
-        updated = await mark_scheduled_broadcast_sent(session, callback_data.broadcast_id, result)
-        await callback_query.message.edit_text(
-            menu_text("Рассылка", _scheduled_broadcast_text(updated)),
-            reply_markup=build_scheduled_broadcast_detail_kb(updated, page=callback_data.page),
-        )
-        stats = result.get("stats") or {
-            "total_duration": 0,
-            "success_count": 0,
-            "failed_count": 0,
-            "blocked_users": 0,
-            "avg_speed": 0,
-        }
-        await callback_query.message.answer(
-            menu_text("Рассылка", _broadcast_result_text(result.get("recipients", 0), stats)),
-            reply_markup=build_admin_back_kb("sender"),
         )
         return
     failed_item = await mark_scheduled_broadcast_failed(
         session,
         callback_data.broadcast_id,
         result.get("message", "Broadcast failed"),
+        worker_token=run.worker_token,
     )
+    await session.commit()
     await callback_query.message.edit_text(
         menu_text("Рассылка", _scheduled_broadcast_text(failed_item)),
         reply_markup=build_scheduled_broadcast_detail_kb(failed_item, page=callback_data.page),

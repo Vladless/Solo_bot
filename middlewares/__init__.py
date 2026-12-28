@@ -86,6 +86,10 @@ def register_middleware(
     if middleware_enabled("admin"):
         dispatcher.update.outer_middleware(wrap(AdminMiddleware(), "admin"))
     if middleware_enabled("maintenance"):
+        from services.remnawave_availability import panel_monitor
+
+        dispatcher.startup.register(panel_monitor.start)
+        dispatcher.shutdown.register(panel_monitor.stop)
         dispatcher.update.outer_middleware(wrap(MaintenanceModeMiddleware(), "maintenance"))
     if middleware_enabled("subscription"):
         dispatcher.update.outer_middleware(wrap(SubscriptionMiddleware(), "subscription"))

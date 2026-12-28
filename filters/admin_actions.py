@@ -24,6 +24,9 @@ from filters.permissions import (
 ANY_KEY_LIMIT = "any_key_limit"
 FULL_ADMIN = "full_admin"
 ACTION_BY_CALLBACK = {
+    "users_transfer": (FULL_ADMIN,),
+    "users_move_key": (FULL_ADMIN,),
+    "users_move_ok": (FULL_ADMIN,),
     "users_key_edit": (PERM_KEY_VIEW,),
     "view_key": (PERM_KEY_VIEW,),
     "users_keys_list": (PERM_KEY_VIEW,),
@@ -203,6 +206,8 @@ def callback_action_permissions(value: str | None, state_data: dict | None = Non
 
 def state_action_permissions(state: str | None, data: dict) -> tuple[str, ...]:
     """Проверяет разрешения продолжения сохранённого сценария."""
+    if state in ("ProfileTransfer:recipient", "ProfileTransfer:confirmation"):
+        return (FULL_ADMIN,)
     if state == "UserEditorState:waiting_for_balance":
         return (PERM_USER_BALANCE,)
     if state and state.startswith(("AdminState:", "DatabaseState:", "FileUploadState:", "AdminNewsState:")):

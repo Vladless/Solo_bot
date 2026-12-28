@@ -119,13 +119,18 @@ async def lock_payment_operation(
 def canonical_payment_provider(provider: str) -> str:
     """Приводит названия одной кассы к общему идентификатору."""
     name = str(provider or "").strip().lower()
-    aliases = {"kassa2328": "2328", "yookassa_autopay_web": "yookassa_autopay", "yookassa_sbp": "yookassa"}
+    aliases = {
+        "kassa2328": "2328",
+        "yookassa_autopay_web": "yookassa_autopay",
+        "yookassa_sbp": "yookassa",
+        "yookassa_smart": "yookassa",
+    }
     for base, suffixes in {
         "wata": ("ru", "int"),
-        "kassai": ("cards", "sbp"),
+        "kassai": ("cards", "sbp", "sberpay"),
         "platega": ("cards", "sbp", "int", "crypto"),
         "overpay": ("cards", "sbp"),
-        "paritypay": ("sbp",),
+        "paritypay": ("sbp", "crypto", "form"),
         "payhot": ("cards", "sbp", "sberpay"),
     }.items():
         aliases.update({f"{base}_{suffix}": base for suffix in suffixes})
@@ -584,6 +589,7 @@ async def _notify_admins_payment(
             amount=float(amount or 0),
             payment_system=payment_system,
             origin=(metadata or {}).get("origin"),
+            metadata=metadata,
             payment_id=payment_id,
             internal_id=internal_id,
         )

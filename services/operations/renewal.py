@@ -53,6 +53,7 @@ async def renew_on_remnawave(
     expiry_only: bool = False,
     *,
     api=None,
+    strategy: str = "NO_RESET",
 ) -> bool:
     remnawave_nodes = [
         s for s in cluster if str(s.get("panel_type", "3x-ui")).lower() == "remnawave" and s.get("inbound_id")
@@ -81,6 +82,7 @@ async def renew_on_remnawave(
         "expire_at": expire_iso,
         "active_user_inbounds": active_inbounds,
         "traffic_limit_bytes": traffic_limit_bytes,
+        "traffic_limit_strategy": strategy,
         "hwid_device_limit": hwid_device_limit,
         "external_squad_uuid": external_squad_uuid,
     }
@@ -117,7 +119,7 @@ async def renew_on_remnawave(
         nonlocal traffic_was_reset, renewal_confirmed
         updated_local = await api.update_user(**update_kwargs)
         renewal_confirmed = bool(updated_local)
-        if renewal_confirmed and not expiry_only and hwid_device_limit:
+        if renewal_confirmed and not expiry_only and hwid_device_limit is not None:
             await check_hwid_limit(api, api_url, client_id, email, hwid_device_limit, old_limit=old_device_limit)
         if updated_local and reset_traffic and not expiry_only:
             try:
@@ -270,6 +272,8 @@ async def renew_key_in_cluster(
     addons_only: bool = False,
 ):
     """Продлевает ключ или меняет опции действующей подписки."""
+    from services.tariffs.traffic_reset import month_start_ms, traffic_strategy
+
     try:
         if expiry_only and addons_only:
             raise ValidationError("Нельзя одновременно изменять срок и опции подписки")
@@ -290,6 +294,12 @@ async def renew_key_in_cluster(
         servers_map = await get_servers(session, include_enabled=True)
         old_tariff = await get_tariff_by_id(session, kd["tariff_id"]) if kd.get("tariff_id") else None
         tariff = await get_tariff_by_id(session, plan) if plan is not None else old_tariff
+        strategy = traffic_strategy(tariff)
+        if strategy == "MONTH" and traffic_strategy(old_tariff) == "MONTH":
+            from services.keys import normalize_expiry_ms
+
+            if normalize_expiry_ms(kd.get("expiry_time")) >= month_start_ms(datetime.now(UTC)):
+                reset_traffic = False
         if expiry_only:
             scope = await resolve_key_server_scope(session, kd, servers_map=servers_map)
         elif addons_only:
@@ -377,6 +387,7 @@ async def renew_key_in_cluster(
                 target_servers=cluster_scope,
                 old_servers=old_servers,
                 old_device_limit=old_device_limit,
+                strategy=strategy,
             )
 
             billing_user_id = await resolve_key_operation_owner(
@@ -430,6 +441,7 @@ async def renew_key_in_cluster(
             billing_user_id=billing_user_id,
             subscription_url=subscription_url,
             preserve_placement=scope.preserve_placement,
+            strategy=strategy,
             expiry_only=expiry_only,
         )
 

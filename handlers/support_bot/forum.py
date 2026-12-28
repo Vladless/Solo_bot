@@ -44,6 +44,17 @@ async def _ticket_for(message: Message):
     return ticket
 
 
+@router.message(Command("ban", "unban"))
+async def on_moderation(message: Message, command: CommandObject) -> None:
+    """Управляет блокировкой клиента в боте поддержки."""
+    from handlers.support_bot.blocks import moderate_client
+
+    ticket = await _ticket_for(message)
+    await moderate_client(
+        message, ticket.id if ticket else None, blocked=command.command == "ban", argument=(command.args or "").strip()
+    )
+
+
 @router.message(F.forum_topic_closed)
 async def on_topic_closed(message: Message) -> None:
     if message.from_user is not None and message.from_user.id == message.bot.id:
@@ -136,6 +147,14 @@ async def on_command(message: Message, command: CommandObject) -> None:
     await message.reply(f"Статус: {status}")
 
 
+@router.callback_query(F.data.startswith("sb:"), InSupportForumCallback())
+async def on_block_button(callback: CallbackQuery) -> None:
+    """Обрабатывает кнопку блокировки только в группе поддержки."""
+    from .blocks import moderate_button
+
+    await moderate_button(callback)
+
+
 @router.callback_query(F.data.startswith("sf:"))
 async def on_agent_button(callback: CallbackQuery) -> None:
     fid = forum_chat_id()
@@ -144,7 +163,8 @@ async def on_agent_button(callback: CallbackQuery) -> None:
         return
     _, action, ticket_id = callback.data.split(":", 2)
     fresh = None
-    admin_ref = None
+    from services.tickets.forum import header_controls
+
     async with async_session_maker() as session:
         ticket = await svc.get_ticket(session, ticket_id)
         if ticket is None:
@@ -169,13 +189,10 @@ async def on_agent_button(callback: CallbackQuery) -> None:
             await callback.answer()
             return
         fresh = await svc.get_ticket(session, ticket_id)
-        try:
-            client = await session.get(Identity, fresh.identity_id) if fresh is not None else None
-            if client is not None:
-                admin_ref = await svc.resolve_billing_user_ref(session, client)
-        except Exception:
-            admin_ref = None
         await session.commit()
+        if fresh is not None:
+            client = await session.get(Identity, fresh.identity_id)
+            markup = await header_controls(session, fresh, client, callback.bot.id)
     if fresh is None:
         await callback.answer()
         return
@@ -184,7 +201,7 @@ async def on_agent_button(callback: CallbackQuery) -> None:
     elif action == "open":
         await svc.set_topic_state(fresh, closed=False)
     try:
-        await callback.message.edit_reply_markup(reply_markup=svc.agent_controls_kb(fresh, admin_ref))
+        await callback.message.edit_reply_markup(reply_markup=markup)
     except Exception:
         pass
     labels = {
@@ -207,12 +224,14 @@ async def on_delete_confirmation(callback: CallbackQuery) -> None:
     await confirm_delete(callback, forum=True)
 
 
-@router.edited_message(InSupportForum(), F.message_thread_id, F.text | F.caption | F.photo | F.document | F.animation)
+@router.edited_message(
+    InSupportForum(), F.message_thread_id, F.text | F.caption | F.photo | F.document | F.animation | F.video
+)
 async def on_agent_edit(message: Message) -> None:
     await apply_telegram_edit(message, forum=True)
 
 
-@router.message(F.message_thread_id, F.text | F.caption | F.photo | F.document | F.animation)
+@router.message(F.message_thread_id, F.text | F.caption | F.photo | F.document | F.animation | F.video)
 async def on_agent_reply(message: Message) -> None:
     if (message.text or "").startswith("/"):
         return
@@ -241,6 +260,9 @@ async def on_agent_reply(message: Message) -> None:
         )
         if msg is None:
             return
+        from services.tickets.formatting import native_markup
+
+        msg.telegram_html = native_markup(message)
         await register_source(session, msg, source)
         fresh = await svc.get_ticket(session, ticket.id)
         if fresh is not None:

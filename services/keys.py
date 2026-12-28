@@ -219,7 +219,14 @@ async def calculate_renewal_pricing(
             sel_dev_int = int(existing) if existing is not None else None
 
         if selected_traffic_limit is not None:
-            if traffic_options and int(selected_traffic_limit) not in traffic_options:
+            if tariff.get("traffic_addon_options_gb") is not None:
+                from services.tariffs import ConfigOptionRejected, ensure_allowed_config
+
+                try:
+                    ensure_allowed_config(tariff, selected_traffic_gb=selected_traffic_limit)
+                except ConfigOptionRejected as exc:
+                    raise ValidationError(str(exc)) from exc
+            elif traffic_options and int(selected_traffic_limit) not in traffic_options:
                 raise ValidationError(f"Недопустимый объём трафика. Доступно (ГБ): {sorted(traffic_options)}")
             sel_trf_int = int(selected_traffic_limit)
         else:
@@ -285,6 +292,7 @@ async def calculate_renewal_pricing(
         session=session,
         billing_user_id=billing_user_id,
         base_price_rub=total_price_rub,
+        tariff_id=int(tariff_id),
         coupon_code=coupon_code,
         cleanup_invalid_hold=cleanup_invalid_hold,
     )
@@ -302,8 +310,10 @@ async def calculate_renewal_pricing(
     )
     total_gb = int(traffic_bytes / GB) if traffic_bytes else 0
 
-    balance = float(await get_balance(session, billing_user_id))
-    required = int(max(0, ceil(float(final_price_rub) - balance)))
+    balance = await get_checkout_balance(session, billing_user_id)
+    if balance is None:
+        raise NotFoundError("Пользователь не найден")
+    required = max(0, ceil(final_price_rub - balance))
 
     return RenewalPricing(
         base_price_rub=total_price_rub,
@@ -342,6 +352,7 @@ async def compute_remaining_credit(
     current_device_limit: int | None = None,
     current_traffic_limit: int | None = None,
     current_tariff: dict | None = None,
+    cashback_basis: list | None = None,
 ) -> float:
     """Стоимость остатка текущей конфигурации в рублях."""
     if current_tariff_id is None and current_tariff is None:
@@ -349,12 +360,17 @@ async def compute_remaining_credit(
     remaining_ms = max(0, int(current_expiry_ms) - int(now_ms))
     if remaining_ms <= 0:
         return 0.0
+    from services.payments.cashback_basis import unused_payment
+
+    paid, legacy_ms = unused_payment(cashback_basis, remaining_ms)
+    if not legacy_ms:
+        return round(float(paid), 2)
     old_tariff = current_tariff or await get_tariff_by_id(session, int(current_tariff_id))
     if not old_tariff:
-        return 0.0
+        return round(float(paid), 2)
     old_duration = int(old_tariff.get("duration_days") or 0)
     if old_duration <= 0:
-        return 0.0
+        return round(float(paid), 2)
     from services.tariffs import calculate_config_price
 
     old_price = float(
@@ -384,8 +400,7 @@ async def compute_remaining_credit(
         current_traffic_limit,
         include_disabled=True,
     )
-    remaining_days = remaining_ms / _DAY_MS
-    return round(remaining_days * (old_price / old_duration), 2)
+    return round(float(paid) + legacy_ms / _DAY_MS * (old_price / old_duration), 2)
 
 
 async def _is_trial_tariff(session: AsyncSession, tariff_id: int | None) -> bool:
@@ -422,6 +437,8 @@ async def _is_same_config(
     from services.tariffs.renewal_groups import is_same_renewal_family
 
     if not new_tariff:
+        return False
+    if bool((old_tariff or {}).get("monthly_traffic_reset")) != bool(new_tariff.get("monthly_traffic_reset")):
         return False
     if old_tariff is not None and not is_same_renewal_family(old_tariff, new_tariff):
         return False
@@ -638,6 +655,7 @@ async def compute_renewal_quote(
                 current_device_limit=current_device_limit,
                 current_traffic_limit=current_traffic_limit,
                 current_tariff=old_tariff,
+                cashback_basis=getattr(pricing, "cashback_basis", None),
             )
         )
     )
@@ -774,6 +792,7 @@ async def execute_renewal(
     renewal_duration_days: int | None = None,
     coupon_paid_quote: bool = False,
     cashback_withheld_rub: int = 0,
+    gift_paid_rub: int = 0,
 ) -> RenewalResult:
     """Продлевает ключ на кластере и обновляет базу."""
     owner_ref = billing_user_id if isinstance(billing_user_id, TelegramId) else UserId(billing_user_id)
@@ -874,6 +893,24 @@ async def execute_renewal(
         traffic_gb_eff = int(carried_traffic) if carried_traffic is not None else 0
         total_gb = traffic_gb_eff
 
+    previous_basis = getattr(current_key, "cashback_basis", None)
+    replace_period = is_switch or not carry_addons or new_expiry_time < current_expiry_ms
+    carried_credit = 0
+    if replace_period:
+        remaining_credit = await compute_remaining_credit(
+            session,
+            now_ms=int(datetime.now(UTC).timestamp() * 1000),
+            current_expiry_ms=current_expiry_ms,
+            current_tariff_id=current_key.tariff_id,
+            current_selected_device=current_key.selected_device_limit,
+            current_selected_traffic=current_key.selected_traffic_limit,
+            current_device_limit=current_key.current_device_limit,
+            current_traffic_limit=current_key.current_traffic_limit,
+            current_tariff=current_tariff,
+            cashback_basis=previous_basis,
+        )
+        carried_credit = round(remaining_credit)
+
     current_subgroup = current_tariff.get("subgroup_title") if current_tariff else None
     target_subgroup = tariff.get("subgroup_title")
 
@@ -888,7 +925,9 @@ async def execute_renewal(
         if coupon_id is not None:
             from services.coupons import reserve_percent_coupon
 
-            await reserve_percent_coupon(session, coupon_id, billing_user_id, paid_quote=coupon_paid_quote)
+            await reserve_percent_coupon(
+                session, coupon_id, billing_user_id, tariff_id=int(tariff_id), paid_quote=coupon_paid_quote
+            )
 
         renewed_ok = await renew_key_in_cluster(
             cluster_id=cluster_id,
@@ -997,8 +1036,9 @@ async def execute_renewal(
             effective_client_id,
             previous_expiry_ms=current_expiry_ms,
             new_expiry_ms=new_expiry_time,
-            previous_basis=getattr(current_key, "cashback_basis", None),
-            switched=is_switch or not carry_addons or new_expiry_time < current_expiry_ms,
+            previous_basis=previous_basis,
+            switched=replace_period,
+            carried_credit_rub=carried_credit + gift_paid_rub,
             cashback_withheld_rub=cashback_withheld_rub,
         )
         new_balance = float(await get_balance(session, billing_user_id))
@@ -1087,6 +1127,7 @@ async def create_vpn_key_headless(
     selected_traffic_gb: int | None = None,
     selected_price_rub: int | None = None,
     skip_balance_charge: bool = False,
+    gift_paid_rub: int = 0,
     is_trial: bool = False,
     trial_order: dict | None = None,
     forced_cluster: str | None = None,
@@ -1227,10 +1268,10 @@ async def create_vpn_key_headless(
                 receipt.balance_rub = balance
                 receipt.new_expiry_time = expiry_timestamp
                 session.add(receipt)
-        elif skip_balance_charge:
-            logger.info(f"[Key Creation] Пропуск списания (skip_balance_charge) user={tg_id}")
         else:
-            logger.info(f"[Key Creation] Списание не требуется (price=0) user={tg_id}")
+            await record_paid_purchase(
+                session, tg_id, 0, "tariff_purchase", client_id, carried_credit_rub=gift_paid_rub
+            )
 
     return CreatedVpnKey(
         client_id=client_id,

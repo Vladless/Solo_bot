@@ -7,6 +7,7 @@ class TariffCreateState(StatesGroup):
     duration = State()
     price = State()
     traffic = State()
+    traffic_reset = State()
     confirm_more = State()
     device_limit = State()
     vless = State()

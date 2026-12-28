@@ -91,6 +91,10 @@ def ensure_allowed_config(
         devices, traffic = filter_config_options(tariff)
         base_device_limit, base_traffic_gb = resolve_config_base_limits(tariff)
 
+    if not exact_options and tariff.get("traffic_addon_options_gb") is not None and not traffic:
+        if selected_traffic_gb is not None and int(selected_traffic_gb) != int(base_traffic_gb or 0):
+            raise ConfigOptionRejected("Недоступный вариант: трафик")
+
     def check(value: int | None, allowed: list[int], base: int | None, what: str) -> int | None:
         if value is None:
             return None

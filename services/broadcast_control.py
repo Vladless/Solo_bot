@@ -14,6 +14,7 @@ class BroadcastRun:
     run_id: str
     owner_tg_id: int
     kind: str
+    worker_token: str | None = None
     stop_event: threading.Event = field(default_factory=threading.Event)
 
 
@@ -53,9 +54,13 @@ async def consume_broadcast_draft(state, expected_state: str, required_keys: tup
     return data if isinstance(data, dict) and all(key in data for key in required_keys) else None
 
 
-def start_broadcast_run(owner_tg_id: int, kind: str, *, run_id: str | None = None) -> BroadcastRun:
+def start_broadcast_run(
+    owner_tg_id: int, kind: str, *, run_id: str | None = None, worker_token: str | None = None
+) -> BroadcastRun:
     """Регистрирует запущенную рассылку для остановки из другого потока."""
-    run = BroadcastRun(run_id=run_id or secrets.token_hex(8), owner_tg_id=int(owner_tg_id), kind=kind)
+    run = BroadcastRun(
+        run_id=run_id or secrets.token_hex(8), owner_tg_id=int(owner_tg_id), kind=kind, worker_token=worker_token
+    )
     with _RUNS_LOCK:
         if run.run_id in _RUNS:
             raise ValueError("Рассылка уже выполняется")

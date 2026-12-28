@@ -5,12 +5,18 @@ from pydantic import BaseModel
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from api.admin_permissions import require_full_admin
 from api.depends import get_session, verify_admin_token
 from api.v1.schemas.settings import SettingResponse, SettingUpsert
 from core.settings.buttons_config import BUTTONS_CONFIG, update_buttons_config
 from core.settings.modes_config import MODES_CONFIG, update_modes_config
 from core.settings.money_config import MONEY_CONFIG, update_money_config
-from core.settings.notifications_config import NOTIFICATIONS_CONFIG, update_notifications_config
+from core.settings.notifications_config import (
+    ADMIN_ROUTE_LIMITS,
+    NOTIFICATIONS_CONFIG,
+    NotificationRouteError,
+    update_notifications_config,
+)
 from core.settings.payments_config import PAYMENTS_CONFIG, update_payments_config
 from core.settings.providers_order_config import PROVIDERS_ORDER, update_providers_order
 from core.settings.tariffs_config import TARIFFS_CONFIG, update_tariffs_config
@@ -75,11 +81,15 @@ async def update_config_scope(
         return {"buttons": dict(BUTTONS_CONFIG)}
 
     if normalized == "notifications":
+        if any(key in data and data[key] != NOTIFICATIONS_CONFIG.get(key, 0) for key in ADMIN_ROUTE_LIMITS):
+            await require_full_admin(session, admin)
         boolean_keys = {*NOTIFICATION_TITLES, *ADMIN_NOTIFICATION_TITLES}
         if any(key in boolean_keys and not isinstance(value, bool) for key, value in data.items()):
             raise HTTPException(status_code=400, detail=SETTING_INVALID_VALUE)
         try:
             await update_notifications_config(session, data)
+        except NotificationRouteError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=TRAFFIC_SETTINGS_INVALID) from exc
         return {"notifications": dict(NOTIFICATIONS_CONFIG)}

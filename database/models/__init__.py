@@ -2,7 +2,7 @@ from ._base import Base, DictLikeMixin
 from .admin import Admin, Setting
 from .audit import AuditEvent
 from .bonuses import DailyBonusClaim
-from .coupons import Coupon, CouponHold, CouponUsage
+from .coupons import ArchivedCouponUsage, Coupon, CouponHold, CouponUsage
 from .gifts import Gift, GiftUsage
 from .identity import Identity
 from .identity_notif_prefs import IdentityNotifPref
@@ -46,6 +46,7 @@ from .users import (
 from .web import (
     WebBlock,
     WebCustomElementBuild,
+    WebDesignBackup,
     WebDomain,
     WebErrorReport,
     WebFlow,
@@ -112,6 +113,7 @@ __all__ = [
     "PurchaseReceipt",
     "RenewalReceipt",
     "DailyBonusClaim",
+    "ArchivedCouponUsage",
     "Coupon",
     "CouponUsage",
     "CouponHold",
@@ -130,6 +132,7 @@ __all__ = [
     "AuditEvent",
     "Admin",
     "Setting",
+    "WebDesignBackup",
     "WebDomain",
     "WebPage",
     "WebTheme",

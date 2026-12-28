@@ -9,7 +9,7 @@ from aiogram.utils.keyboard import InlineKeyboardBuilder
 from database import get_balance, get_tariff_by_id
 from database.access.resolution import TelegramId
 from handlers.payments.cashback_display import with_cashback
-from handlers.payments.fast_payment_flow import try_fast_payment_flow
+from handlers.payments.fast_payment_flow import payment_choice_enabled, try_fast_payment_flow
 from handlers.utils import edit_or_send_message, safe_answer_callback
 from logger import logger
 from services.payments.currency_rates import format_for_user
@@ -56,13 +56,15 @@ async def _offer_coupon_before_charge(
     selected_device_limit,
     selected_traffic_gb,
     balance,
+    has_held_discount: bool = False,
 ) -> bool:
     """Предлагает оформить покупку или применить купон перед списанием."""
     from core.bootstrap import BUTTONS_CONFIG
     from database.temporary_data import create_temporary_data
     from settings.buttons import CONFIG_PAY_BUTTON_TEXT, COUPON
 
-    if not BUTTONS_CONFIG.get("COUPON_BUTTON_ENABLE", True):
+    show_input = BUTTONS_CONFIG.get("COUPON_BUTTON_ENABLE", True)
+    if not show_input and not has_held_discount:
         return False
 
     tg_id = TelegramId(callback_query.from_user.id)
@@ -80,7 +82,13 @@ async def _offer_coupon_before_charge(
     payload, _required, coupon_note = await apply_checkout_coupon(session, tg_id, "waiting_for_payment", payload, 0)
     if payload.get("selected_price_rub") is not None:
         price_rub = int(payload["selected_price_rub"])
-    await state.update_data(temp_key="waiting_for_payment", temp_payload=payload, required_amount=0)
+    await state.update_data(
+        temp_key="waiting_for_payment",
+        temp_payload=payload,
+        required_amount=0,
+        balance_token=None,
+        external_amount=None,
+    )
 
     language_code = getattr(callback_query.from_user, "language_code", None)
     price_text = await format_for_user(session, tg_id, float(price_rub), language_code)
@@ -90,14 +98,15 @@ async def _offer_coupon_before_charge(
     builder.row(
         InlineKeyboardButton(text=CONFIG_PAY_BUTTON_TEXT.format(amount=price_text), callback_data="buy_confirm_balance")
     )
-    builder.row(InlineKeyboardButton(text=COUPON, callback_data="fastflow_coupon"))
+    if show_input:
+        builder.row(InlineKeyboardButton(text=COUPON, callback_data="fastflow_coupon"))
     builder.row(InlineKeyboardButton(text=BACK, callback_data="back_to_tariff_group_list"))
     await edit_or_send_message(
         target_message=callback_query.message,
         text=with_cashback(
             f"К оплате: {price_text}\nНа балансе: {balance_text}\n\n"
             + (f"{coupon_note}\n\n" if coupon_note else "")
-            + "Если есть купон — примените его перед оплатой.",
+            + ("Если есть купон — примените его перед оплатой." if show_input and not coupon_note else ""),
             "tariff_purchase",
             price_rub,
         ),
@@ -132,16 +141,20 @@ async def proceed_purchase_with_values(
         f"selected_traffic_gb={selected_traffic_gb}"
     )
 
+    from core.bootstrap import BUTTONS_CONFIG
+    from services.coupons import resolve_percent_coupon
+
     balance = await get_balance(session, tg_id)
+    payable = price_rub
+    if not USE_NEW_PAYMENT_FLOW or not BUTTONS_CONFIG.get("COUPON_BUTTON_ENABLE", True):
+        payable, _, _, _ = await resolve_percent_coupon(session, tg_id, price_rub, None, tariff_id=int(tariff["id"]))
 
-    if balance < price_rub:
-        required_amount = ceil(price_rub - balance)
+    if balance < payable or payment_choice_enabled(payable):
+        required_amount = max(0, ceil(payable - balance))
 
-        logger.info(
-            f"[TARIFF_CFG] insufficient_balance: tg_id={tg_id} balance={balance} required_amount={required_amount}"
-        )
+        logger.info(f"[TARIFF_CFG] checkout: tg_id={tg_id} balance={balance} required_amount={required_amount}")
 
-        if USE_NEW_PAYMENT_FLOW:
+        if USE_NEW_PAYMENT_FLOW or required_amount == 0:
             handled = await try_fast_payment_flow(
                 callback_query,
                 session,
@@ -190,6 +203,7 @@ async def proceed_purchase_with_values(
         selected_device_limit=selected_device_limit,
         selected_traffic_gb=selected_traffic_gb,
         balance=balance,
+        has_held_discount=payable < price_rub,
     ):
         return
 

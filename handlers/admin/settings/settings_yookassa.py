@@ -15,7 +15,12 @@ from ..panel.headers import menu_text, quote
 from ..panel.keyboard import AdminPanelCallback
 from .keyboard import build_settings_cashbox_kb
 from .settings_config import PAYMENT_CASHBOX_TITLES, YOOKASSA_TITLES
-from .settings_descriptions import YOOKASSA_PAGE_SETTINGS_HINT, YOOKASSA_PAGE_SETTING_HINTS
+from .settings_descriptions import (
+    YOOKASSA_METHODS_HINT,
+    YOOKASSA_PAGE_SETTINGS_HINT,
+    YOOKASSA_PAGE_SETTING_HINTS,
+    YOOKASSA_SETTINGS_HINT,
+)
 
 
 SETTING_UPDATED = "Настройка обновлена."
@@ -24,17 +29,6 @@ YOOKASSA_PAGE_SETTINGS_TITLE = "Своя страница оплаты ЮКас�
 YOOKASSA_PAGE_SETTING_PROMPT = "Текущее значение: <b>{value}</b>.\n{hint}\n\nПришлите новое значение."
 YOOKASSA_PAGE_SETTING_KEYS = tuple(key for key in YOOKASSA_TITLES if key.startswith("PAGE_"))
 YOOKASSA_MARKUP_PERCENT_PROMPT = "Введите процент наценки от 0 до 100. Можно использовать десятичную дробь."
-YOOKASSA_METHODS_HINT = (
-    "Карты и СБП ЮКассы включаются независимо. "
-    "Чтобы предложить оба способа оплаты, включите «ЮКасса · карты» и «ЮКасса · СБП». "
-    "Наценка и параметры автоплатежей находятся в разделе «Кассы → ЮКасса»."
-)
-YOOKASSA_SETTINGS_HINT = (
-    "Наценка добавляется к сумме оплаты, а на баланс зачисляется исходная сумма. "
-    "Клиент видит полную стоимость перед оплатой. Для автоплатежей требуется согласие на полную сумму."
-)
-
-
 router = Router(name="admin_settings_yookassa")
 router.callback_query.filter(IsAdminFilter())
 router.message.filter(IsAdminFilter())

@@ -128,41 +128,94 @@ def _create_database_backup_via_docker(filename: Path, container: str) -> None:
         raise subprocess.CalledProcessError(result.returncode, result.args, stderr=result.stderr)
 
 
+class _S3CleanupError(RuntimeError):
+    """Файл загружен, но очистка хранилища не завершена."""
+
+
+async def _notify_s3(bot_instance: Bot | None, status: str, path: str | None, error: Exception | None) -> None:
+    """Сообщает администраторам результат без реквизитов хранилища."""
+    try:
+        from core.settings.notifications_config import NOTIFICATIONS_CONFIG
+
+        if not NOTIFICATIONS_CONFIG.get("ADMIN_BACKUP_S3_ENABLED", False):
+            return
+        if bot_instance is None:
+            from bot import bot as bot_instance
+
+        lines = [status]
+        if path:
+            lines.append("Тип копии · " + ("Дамп базы данных" if path.endswith(".sql") else "Архив"))
+            try:
+                lines.append(f"Размер · {os.path.getsize(path) / 1024**2:.2f} МБ")
+            except OSError:
+                pass
+        if error is not None:
+            lines.append("Подробности ошибки в журнале бота.")
+        targets = (ADMIN_ID,) if isinstance(ADMIN_ID, int) else ADMIN_ID
+        for admin_id in dict.fromkeys(targets):
+            try:
+                await bot_instance.send_message(chat_id=admin_id, text="\n".join(lines), parse_mode=None)
+            except Exception as exc:
+                logger.warning(
+                    "[Backup S3] Уведомление не доставлено администратору {}: {}", admin_id, type(exc).__name__
+                )
+    except Exception as exc:
+        logger.warning("[Backup S3] Не удалось отправить уведомление: {}", type(exc).__name__)
+
+
 async def backup_database(bot_instance: Bot | None = None) -> Exception | None:
     """Создаёт резервную копию и отправляет в S3 или Telegram."""
     from core.executor import run_io
 
-    if BACKUP_CREATE_ARCHIVE:
-        if not any([BACKUP_INCLUDE_DB, BACKUP_INCLUDE_CONFIG, BACKUP_INCLUDE_TEXTS, BACKUP_INCLUDE_IMG]):
-            backup_file_path, exception = await run_io(_create_database_backup)
-        else:
-            backup_file_path, exception = await run_io(_create_backup_archive)
-    else:
-        backup_file_path, exception = await run_io(_create_database_backup)
-
-    if exception:
+    use_s3 = _s3_configured()
+    archive = BACKUP_CREATE_ARCHIVE and any([
+        BACKUP_INCLUDE_DB,
+        BACKUP_INCLUDE_CONFIG,
+        BACKUP_INCLUDE_TEXTS,
+        BACKUP_INCLUDE_IMG,
+    ])
+    try:
+        backup_file_path, exception = await run_io(_create_backup_archive if archive else _create_database_backup)
+    except Exception as exc:
+        backup_file_path, exception = None, exc
+    if exception or not backup_file_path:
+        exception = exception or RuntimeError("Не создан файл резервной копии")
         logger.error("[Backup] Ошибка при создании: {}", exception)
+        if use_s3:
+            await _notify_s3(bot_instance, "❌ Бэкап не создан. Выгрузка в S3 не началась.", None, exception)
         return exception
 
     logger.info("[Backup] Файл создан: {}", backup_file_path)
-    try:
-        if _s3_configured():
+    if use_s3:
+        try:
             s3_err = await run_io(_upload_to_s3, backup_file_path)
-            if s3_err:
-                logger.error("[Backup] Ошибка S3: {}", s3_err)
-                return s3_err
-        else:
+        except Exception as exc:
+            s3_err = exc
+        if s3_err:
+            logger.error("[Backup] Ошибка S3: {}", s3_err)
+            if isinstance(s3_err, _S3CleanupError):
+                status = "⚠️ Бэкап загружен в S3, но не удалось удалить старые копии."
+            else:
+                status = "❌ Не удалось загрузить бэкап в S3."
+            await _notify_s3(bot_instance, status, backup_file_path, s3_err)
+            return s3_err
+
+    try:
+        if not use_s3:
             await _send_backup_telegram(backup_file_path, bot_instance=bot_instance)
-
         exception = await run_io(_cleanup_old_backups)
-        if exception:
-            logger.error("[Backup] Ошибка при очистке старых: {}", exception)
-            return exception
-
-        return None
-    except Exception as e:
-        logger.error("[Backup] Ошибка при отправке: {}", e)
-        return e
+    except Exception as exc:
+        exception = exc
+    if exception:
+        logger.error("[Backup] Ошибка отправки или очистки: {}", exception)
+    if use_s3:
+        status = (
+            "⚠️ Бэкап загружен в S3, но не удалось очистить локальные копии."
+            if exception
+            else "✅ Бэкап успешно загружен в S3."
+        )
+        await _notify_s3(bot_instance, status, backup_file_path, exception)
+    return exception
 
 
 def _create_database_backup() -> tuple[str | None, Exception | None]:
@@ -367,12 +420,14 @@ def _upload_to_s3(backup_file_path: str) -> Exception | None:
 
         s3.upload_file(backup_file_path, BACKUP_S3_BUCKET, object_key)
         logger.info("[Backup S3] Загружен: {}", object_key)
-
-        _cleanup_s3_backups(s3, prefix)
-        return None
     except Exception as e:
         logger.error("[Backup S3] Ошибка: {}", e)
         return e
+    try:
+        _cleanup_s3_backups(s3, prefix)
+    except Exception as exc:
+        return _S3CleanupError(str(exc))
+    return None
 
 
 def _cleanup_s3_backups(s3, prefix: str) -> None:
@@ -393,7 +448,9 @@ def _cleanup_s3_backups(s3, prefix: str) -> None:
     to_delete = all_objects[:-BACKUP_S3_KEEP]
     for i in range(0, len(to_delete), 1000):
         batch = [{"Key": obj["Key"]} for obj in to_delete[i : i + 1000]]
-        s3.delete_objects(Bucket=BACKUP_S3_BUCKET, Delete={"Objects": batch, "Quiet": True})
+        response = s3.delete_objects(Bucket=BACKUP_S3_BUCKET, Delete={"Objects": batch, "Quiet": True})
+        if response.get("Errors"):
+            raise RuntimeError(f"Не удалено объектов S3: {len(response['Errors'])}")
 
     logger.info("[Backup S3] Удалено старых бекапов: {}", len(to_delete))
 

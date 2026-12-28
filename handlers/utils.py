@@ -80,7 +80,7 @@ async def generate_random_email(
     """Создаёт уникальное имя подписки с префиксом канала."""
     if length <= 0:
         raise ValueError("Длина номера подписки должна быть положительной")
-    prefix = {ORIGIN_BOT: "bot", ORIGIN_WEBAPP: "wapp"}.get(client_origin(), "site")
+    prefix = {ORIGIN_BOT: "b", ORIGIN_WEBAPP: "w"}.get(client_origin(), "s")
     for _ in range(max_attempts):
         candidate = prefix + "-" + "".join(secrets.choice(string.digits) for _ in range(length))
         if not session:

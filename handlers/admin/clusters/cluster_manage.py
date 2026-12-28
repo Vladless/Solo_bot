@@ -16,6 +16,7 @@ from filters.admin import IsAdminFilter
 from logger import logger
 from middlewares.session import operation_session, release_session_early
 from panels import remnawave as remnawave_panel
+from services.hwid_limits import saved_device_limit
 from services.operations import renew_key_in_cluster
 from settings.config import REMNAWAVE_LOGIN, REMNAWAVE_PASSWORD
 
@@ -208,22 +209,25 @@ async def handle_days_input(message: Message, state: FSMContext, session: AsyncS
                                 raise RuntimeError("Продление подтверждено не на всех панелях Remnawave")
                     else:
                         traffic_limit = 0
-                        device_limit = 0
+                        tariff = None
                         key_subgroup = None
                         if key.tariff_id:
                             tariff_result = await owned.execute(
-                                select(Tariff.traffic_limit, Tariff.device_limit, Tariff.subgroup_title).where(
+                                select(
+                                    Tariff.traffic_limit,
+                                    Tariff.device_limit,
+                                    Tariff.subgroup_title,
+                                    Tariff.configurable,
+                                ).where(
                                     Tariff.id == key.tariff_id,
                                     Tariff.is_active.is_(True),
                                 )
                             )
-                            tariff = tariff_result.first()
+                            tariff = tariff_result.mappings().first()
                             if tariff:
-                                traffic_limit = int(tariff[0]) if tariff[0] is not None else 0
-                                device_limit = int(tariff[1]) if tariff[1] is not None else 0
-                                key_subgroup = tariff[2]
-                        if key.current_device_limit is not None:
-                            device_limit = key.current_device_limit
+                                traffic_limit = int(tariff["traffic_limit"] or 0)
+                                key_subgroup = tariff["subgroup_title"]
+                        device_limit = saved_device_limit(key, tariff)
                         if key.current_traffic_limit is not None:
                             traffic_limit = key.current_traffic_limit
                         confirmed = await renew_key_in_cluster(

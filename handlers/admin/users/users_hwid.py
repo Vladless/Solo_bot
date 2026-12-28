@@ -10,6 +10,7 @@ from services.renewal_access import key_panel_placement
 from services.subscription_links import key_panel_subscription_url
 from services.users_utils import resolve_admin_key
 from settings.texts import MY_DEVICES_UNAVAILABLE_TEXT
+from utils.device_dates import format_device_date
 
 from ..panel.headers import card, menu_text, quote, section
 from .keyboard import AdminUserEditorCallback, build_editor_kb, build_hwid_menu_kb
@@ -26,10 +27,8 @@ def _format_device_block(idx: int, device: dict) -> str:
     platform = html.escape(str(device.get("platform") or "—"))
     os_version = html.escape(str(device.get("osVersion") or "—"))
     user_agent = html.escape(str(device.get("userAgent") or "—"))
-    created_raw = str(device.get("createdAt") or "")[:19].replace("T", " ")
-    updated_raw = str(device.get("updatedAt") or "")[:19].replace("T", " ")
-    created = html.escape(created_raw or "—")
-    updated = html.escape(updated_raw or "—")
+    created = format_device_date(device.get("createdAt"), show_zone=True)
+    updated = format_device_date(device.get("updatedAt"), show_zone=True)
     return section(
         f"📟 {idx}. {model}",
         f"Система: <code>{platform}</code> <code>{os_version}</code>",
@@ -101,13 +100,8 @@ async def _render_admin_devices(
         status_emoji = "🟢" if is_online else "⚪️"
         status_text = "Онлайн" if is_online else "Офлайн"
 
-        online_at = user_info.get("onlineAt")
-        if online_at:
-            online_at_str = online_at[:19].replace("T", " ")
-
-        first_connected_at = user_info.get("firstConnectedAt")
-        if first_connected_at:
-            first_connected_str = first_connected_at[:19].replace("T", " ")
+        online_at_str = format_device_date(user_info.get("onlineAt"), show_zone=True)
+        first_connected_str = format_device_date(user_info.get("firstConnectedAt"), show_zone=True)
 
         last_node_uuid_val = user_info.get("lastConnectedNodeUuid")
         if last_node_uuid_val:
@@ -116,8 +110,8 @@ async def _render_admin_devices(
     total = len(devices)
     header = section(
         f"{status_emoji} {status_text}",
-        f"Онлайн: {html.escape(online_at_str)}",
-        f"Первый вход: {html.escape(first_connected_str)}",
+        f"Онлайн: {online_at_str}",
+        f"Первый вход: {first_connected_str}",
         f"Нода: {html.escape(last_node_uuid)}",
         f"Устройств: {total}",
     )

@@ -8,7 +8,7 @@ from urllib.parse import urlsplit
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from pytz import timezone as tz_moscow
-from sqlalchemy import func, select
+from sqlalchemy import func, select, tuple_
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from api.depends import (
@@ -46,16 +46,14 @@ from api.v2.schemas.web_public import (
 )
 from core.bootstrap import MODES_CONFIG, NOTIFICATIONS_CONFIG, PAYMENTS_CONFIG
 from core.redis_cache import cache_get, cache_key, cache_set
-from database import (
-    get_balance,
-    identities as idb,
-)
+from database import identities as idb
 from database.access.resolution import UserId
-from database.models import Identity, Key, Server, Tariff
+from database.models import Identity, Key, Server, Tariff, TariffSubgroupSetting
 from database.tariffs import get_tariff_by_id
 from database.users import get_checkout_balance
 from database.web_operations import operation_digest
 from logger import logger
+from services.addons import get_pack_flags
 from services.clusters import select_cluster
 from services.coupons import resolve_percent_coupon_soft
 from services.errors import InsufficientFundsError, ServiceError
@@ -101,6 +99,13 @@ def _tariff_to_public(t: Tariff | dict) -> TariffPublic:
     traffic_options_gb = filtered_traffic if isinstance(tr_opts, list) and filtered_traffic else None
     addon_device_options = _full_config_options(dev_opts)
     addon_traffic_options = _full_config_options(tr_opts)
+    packs = getattr(t, "traffic_addon_options_gb", None)
+    active_packs = None
+    if packs is not None:
+        _, traffic_enabled, mode = get_pack_flags()
+        if mode:
+            active_packs = (_full_config_options(packs) or []) if traffic_enabled and t.configurable else []
+            addon_traffic_options = active_packs
     return TariffPublic(
         id=t.id,
         name=t.name or "",
@@ -108,6 +113,7 @@ def _tariff_to_public(t: Tariff | dict) -> TariffPublic:
         duration_days=t.duration_days or 0,
         price_rub=t.price_rub or 0,
         traffic_limit=t.traffic_limit,
+        monthly_traffic_reset=bool(getattr(t, "monthly_traffic_reset", False)),
         device_limit=t.device_limit,
         subgroup_title=t.subgroup_title,
         sort_order=t.sort_order,
@@ -117,8 +123,27 @@ def _tariff_to_public(t: Tariff | dict) -> TariffPublic:
         traffic_options_gb=traffic_options_gb,
         addon_device_options=addon_device_options,
         addon_traffic_options=addon_traffic_options,
+        traffic_addon_options_gb=active_packs,
         cooldown_days=int(getattr(t, "cooldown_days", 0) or 0),
     )
+
+
+async def _public_tariffs(session: AsyncSession, rows) -> list[TariffPublic]:
+    """Дополняет доступные тарифы описаниями подгрупп одним запросом."""
+    tariffs = [_tariff_to_public(row) for row in rows]
+    pairs = {(item.group_code, item.subgroup_title) for item in tariffs if item.subgroup_title}
+    if not pairs:
+        return tariffs
+    subgroup = TariffSubgroupSetting
+    result = await session.execute(
+        select(subgroup.group_code, subgroup.subgroup_title, subgroup.description).where(
+            tuple_(subgroup.group_code, subgroup.subgroup_title).in_(pairs)
+        )
+    )
+    descriptions = {(group, title): (description or "").strip() or None for group, title, description in result}
+    for item in tariffs:
+        item.subgroup_description = descriptions.get((item.group_code, item.subgroup_title))
+    return tariffs
 
 
 public_router = APIRouter()
@@ -139,6 +164,7 @@ def _public_tariffs_cache_key(
         normalized_ids or "-",
         normalized_vless or "-",
         "notrial" if site_trial_disabled else "-",
+        get_pack_flags()[2] or "config",
     )
 
 
@@ -203,7 +229,7 @@ async def get_tariffs_public(
         q = q.where((Tariff.group_code.is_(None)) | (Tariff.group_code != "trial"))
     result = await session.execute(q)
     rows = result.scalars().all()
-    payload = [_tariff_to_public(t).model_dump() for t in rows]
+    payload = [item.model_dump() for item in await _public_tariffs(session, rows)]
     await cache_set(cache_token, payload, 30)
     return payload
 
@@ -242,7 +268,7 @@ async def get_purchase_options(
         selection = await resolve_purchase_tariffs(session, user_ref)
     except ServiceError:
         return []
-    return [_tariff_to_public(tariff) for tariff in selection.tariffs]
+    return await _public_tariffs(session, selection.tariffs)
 
 
 @user_tariff_router.post("/purchase", response_model=TariffPurchaseResponse, name="purchase_tariff_with_balance")
@@ -355,6 +381,7 @@ async def purchase_tariff_with_balance(
         session=session,
         billing_user_id=tg_id,
         base_price_rub=int(price),
+        tariff_id=int(body.tariff_id),
         coupon_code=body.coupon_code,
         cleanup_invalid_hold=not preview,
     )
@@ -381,7 +408,8 @@ async def purchase_tariff_with_balance(
         "owner": int(tg_id),
         "purchase": checkout_data,
         "tariff": {
-            field: tariff.get(field) for field in ("group_code", "subgroup_title", "device_limit", "traffic_limit")
+            field: tariff.get(field)
+            for field in ("group_code", "subgroup_title", "device_limit", "traffic_limit", "monthly_traffic_reset")
         },
     })
     if not preview and body.quote_token is not None and body.quote_token != quote_token:
@@ -510,7 +538,7 @@ async def purchase_tariff_with_balance(
             if balance is None or balance < final_price:
                 raise HTTPException(402, detail="Недостаточно средств на балансе")
         try:
-            await reserve_percent_coupon(session, int(coupon_id), UserId(tg_id))
+            await reserve_percent_coupon(session, int(coupon_id), UserId(tg_id), tariff_id=int(body.tariff_id))
         except ServiceError:
             raise _changed_purchase_quote() from None
     moscow_tz = tz_moscow("Europe/Moscow")
@@ -659,7 +687,9 @@ async def activate_trial(
         duration += extra_days
 
     if owner is None:
-        balance = float(await get_balance(session, tg_id)) if price else 0
+        balance = await get_checkout_balance(session, UserId(tg_id)) if price else 0
+        if balance is None:
+            raise HTTPException(404, detail="Пользователь не найден")
     required_amount = max(0, ceil(price - balance)) if price else 0
     quote = None
     if preview or operation_id or (body and (body.quote_token or body.provider_id)):

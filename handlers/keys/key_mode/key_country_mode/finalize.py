@@ -23,6 +23,8 @@ async def finalize_key_creation(
     gift=None,
     reserved_gift: bool = False,
 ):
+    from services.tariffs.traffic_reset import traffic_strategy
+
     from_user = callback_query.from_user
 
     if not await check_user_exists(session, tg_id):
@@ -207,7 +209,7 @@ async def finalize_key_creation(
             expire_at = datetime.utcfromtimestamp(expiry_timestamp / 1000).isoformat() + "Z"
             user_data: dict[str, Any] = {
                 "username": email,
-                "trafficLimitStrategy": "NO_RESET",
+                "trafficLimitStrategy": traffic_strategy(tariff),
                 "expireAt": expire_at,
                 "activeInternalSquads": [server_info.inbound_id],
                 "uuid": client_id,
@@ -234,6 +236,7 @@ async def finalize_key_creation(
                     lookup_username=email,
                     expire_at=expire_at,
                     active_user_inbounds=user_data["activeInternalSquads"],
+                    traffic_limit_strategy=traffic_strategy(tariff),
                     traffic_limit_bytes=traffic_limit_bytes,
                     hwid_device_limit=device_limit,
                 )
@@ -375,8 +378,14 @@ async def finalize_key_creation(
                     await mark_gift_redeemed_if_complete(session, gift, uid, from_user.id)
                 else:
                     await complete_gift_activation(session, gift, uid, from_user.id)
-            if price_to_charge and not skip_balance_charge:
-                await record_paid_purchase(session, billing_user_id, int(price_to_charge), "tariff_purchase", client_id)
+            await record_paid_purchase(
+                session,
+                billing_user_id,
+                0 if skip_balance_charge else int(price_to_charge or 0),
+                "tariff_purchase",
+                client_id,
+                carried_credit_rub=int(getattr(gift, "selected_price_rub", None) or 0) if skip_balance_charge else 0,
+            )
             if is_trial:
                 trial_status = await get_trial(session, billing_user_id)
                 if trial_status in [0, -1]:

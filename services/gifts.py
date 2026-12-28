@@ -363,6 +363,7 @@ async def redeem_gift(
         selected_traffic_gb=int(selected_traffic_gb) if selected_traffic_gb is not None else None,
         selected_price_rub=int(selected_price_rub) if selected_price_rub is not None else None,
         skip_balance_charge=True,
+        gift_paid_rub=int(selected_price_rub or 0),
     )
 
     await complete_gift_activation(session, gift_info, wu.id, wu.tg_id)

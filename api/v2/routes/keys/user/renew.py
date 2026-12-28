@@ -1,4 +1,5 @@
 from datetime import UTC, datetime, timedelta, timezone
+from math import ceil
 from typing import Annotated
 
 from fastapi import Depends, HTTPException, Query, Request, Response
@@ -234,7 +235,7 @@ async def user_key_renew(
         )
     net_cost = quote.net_cost_rub
     cashback_withheld = getattr(quote, "cashback_withheld_rub", 0)
-    required_amount = max(0, int(round(net_cost - pricing.balance)))
+    required_amount = max(0, ceil(net_cost - pricing.balance))
     payment_required = required_amount > 0
 
     quote_token = operation_digest({

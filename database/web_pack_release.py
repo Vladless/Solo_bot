@@ -75,11 +75,21 @@ def _overrides(values: dict | None, *, renew: bool) -> dict | None:
     return result
 
 
-async def capture_release(session: AsyncSession, pack_id: str) -> dict:
+async def capture_release(session: AsyncSession, pack_id: str | None) -> dict:
     """Читает дизайн и все схемы настроек набора из одного снимка PostgreSQL."""
     variant = WebPageVariant
     flow = WebFlow
     option = WebPackOption
+    if pack_id is None:
+        options_query = select(option.pack_id, option.schema_version, option.overrides).order_by(
+            option.pack_id, option.schema_version
+        )
+    else:
+        options_query = (
+            select(option.schema_version, option.overrides)
+            .where(option.pack_id == pack_id)
+            .order_by(option.schema_version)
+        )
     query = select(
         _records(select(WebPage).order_by(WebPage.slug)),
         _records(select(WebTheme)),
@@ -98,11 +108,7 @@ async def capture_release(session: AsyncSession, pack_id: str) -> dict:
         ),
         _records(select(WebPageVariantBlock).order_by(WebPageVariantBlock.order, WebPageVariantBlock.id)),
         _records(select(flow.id, flow.name, flow.nodes, flow.edges, flow.entry_node_id).order_by(flow.id)),
-        _records(
-            select(option.schema_version, option.overrides)
-            .where(option.pack_id == pack_id)
-            .order_by(option.schema_version)
-        ),
+        _records(options_query),
     )
     page_rows, themes, blocks, variants, children, flows, options = (await session.execute(query)).one()
     pages = {
@@ -127,12 +133,13 @@ def _removed_flows(current: dict, target: dict) -> set[str]:
     return {f["id"] for f in current["flows"]} - {f["id"] for f in target["flows"]}
 
 
-async def check_release_restore(session: AsyncSession, pack_id: str, current: dict, target: dict) -> None:
+async def check_release_restore(session: AsyncSession, pack_id: str | None, current: dict, target: dict) -> None:
     """Защищает сохранённые шаги пользователей от каскадного удаления."""
     if not (
         isinstance(target, dict)
         and target.get("format") == 1
-        and target.get("pack_id") == pack_id
+        and "pack_id" in target
+        and target["pack_id"] == pack_id
         and isinstance(target.get("pages"), dict)
         and isinstance(target.get("flows"), list)
         and isinstance(target.get("options"), list)
@@ -192,7 +199,7 @@ async def _restore_pages(session: AsyncSession, current: dict, target: dict) -> 
         await session.execute(WebPageVariantBlock.__table__.insert(), children)
 
 
-async def restore_release(session: AsyncSession, pack_id: str, current: dict, target: dict) -> None:
+async def restore_release(session: AsyncSession, pack_id: str | None, current: dict, target: dict) -> None:
     """Восстанавливает проверенный снимок под блокировкой без фиксации транзакции."""
     await check_release_restore(session, pack_id, current, target)
     await _restore_pages(session, current["pages"], target["pages"])
@@ -206,9 +213,15 @@ async def restore_release(session: AsyncSession, pack_id: str, current: dict, ta
         elif not _same(flows[fid], flow):
             await session.execute(update(WebFlow).where(WebFlow.id == fid).values(**flow, version=WebFlow.version + 1))
     if not _same(current["options"], target["options"]):
-        await session.execute(delete(WebPackOption).where(WebPackOption.pack_id == pack_id))
+        if pack_id is None:
+            await session.execute(delete(WebPackOption))
+        else:
+            await session.execute(delete(WebPackOption).where(WebPackOption.pack_id == pack_id))
         if target["options"]:
             await session.execute(
                 WebPackOption.__table__.insert(),
-                [dict(row, pack_id=pack_id, revision=str(uuid.uuid4())) for row in target["options"]],
+                [
+                    dict(row, pack_id=pack_id if pack_id is not None else row["pack_id"], revision=str(uuid.uuid4()))
+                    for row in target["options"]
+                ],
             )

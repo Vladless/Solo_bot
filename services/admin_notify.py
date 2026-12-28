@@ -1,4 +1,5 @@
 from datetime import datetime
+from html import escape
 
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 from pytz import timezone
@@ -18,11 +19,12 @@ from core.client_origin import (
     client_origin,
 )
 from core.executor import spawn
-from database.access.resolution import TelegramId, public_tg_id, resolve_user_optional
+from database.access.resolution import TelegramId, UserId, public_tg_id, resolve_user_optional
 from database.models import Identity, Referral, User
 from handlers.admin.panel.headers import copy_fields, menu_text, section
 from handlers.admin.users.keyboard import AdminUserEditorCallback
 from logger import logger
+from services.admin_payment_purpose import payment_purpose
 from utils.referral_codes import decode_referral_code
 
 
@@ -155,7 +157,7 @@ def build_client_keyboard(user_id: int, client_ref: int | None) -> InlineKeyboar
         [
             InlineKeyboardButton(
                 text="Открыть в боте",
-                callback_data=AdminUserEditorCallback(action="users_editor", user_id=user_id).pack(),
+                callback_data=AdminUserEditorCallback(action="users_editor", user_id=UserId(user_id)).pack(),
             )
         ]
     ]
@@ -202,10 +204,10 @@ def _money(amount: float) -> str:
 
 def _contact(card: dict[str, object], *, site_enabled: bool) -> str:
     """Форматирует ссылку на контакт клиента."""
-    username = str(card.get("username") or "").strip().lstrip("@")
+    username = escape(str(card.get("username") or "").strip().lstrip("@"))
     if username:
         return f'<a href="https://t.me/{username}">@{username}</a>'
-    email = str(card.get("email") or "").strip()
+    email = escape(str(card.get("email") or "").strip())
     if site_enabled and email:
         return f'<a href="mailto:{email}">{email}</a>'
     tg_id = card.get("tg_id")
@@ -218,23 +220,52 @@ def _client_lines(card: dict[str, object], *, site_enabled: bool) -> list[str]:
     tg_id = card.get("tg_id")
     lines.append(f"telegram: {tg_id if tg_id else '—'}")
     if site_enabled:
-        lines.append(f"почта: {str(card.get('email') or '').strip() or '—'}")
+        lines.append(f"почта: {escape(str(card.get('email') or '').strip()) or '—'}")
     return lines
 
 
-async def _send_to_admins(text: str, markup: InlineKeyboardMarkup) -> None:
+async def _group_keyboard(bot, user_id: int, markup: InlineKeyboardMarkup) -> InlineKeyboardMarkup | None:
+    """Открывает карточку в личном чате, чтобы данные не выводились в группу."""
+    rows = [row for row in markup.inline_keyboard if all(button.url for button in row)]
     try:
-        from settings.config import ADMIN_ID
+        username = (await bot.me()).username
+        if username:
+            url = f"https://t.me/{username}?start=suser_u{user_id}"
+            rows.insert(0, [InlineKeyboardButton(text="Открыть в боте", url=url)])
     except Exception:
-        return
-    if not ADMIN_ID:
-        return
+        logger.warning("[AdminNotify] Не удалось получить имя бота")
+    return InlineKeyboardMarkup(inline_keyboard=rows) if rows else None
+
+
+async def _send_to_admins(text: str, markup: InlineKeyboardMarkup, *, topic_key: str, user_id: int) -> None:
+    """Отправляет событие в выбранную тему с резервной доставкой лично."""
+    from core.bootstrap import NOTIFICATIONS_CONFIG
+    from core.settings.notifications_config import validate_admin_route
+    from settings.config import ADMIN_ID
+
     try:
         from bot import bot
     except Exception:
         logger.debug("[AdminNotify] bot недоступен")
         return
-    for admin_id in ADMIN_ID:
+    config = dict(NOTIFICATIONS_CONFIG or {})
+    if config.get("ADMIN_GROUP_ID"):
+        try:
+            validate_admin_route(config)
+            group = config["ADMIN_GROUP_ID"]
+            topic = config.get(topic_key) or None
+            await bot.send_message(
+                group,
+                text,
+                message_thread_id=topic,
+                reply_markup=await _group_keyboard(bot, user_id, markup),
+                disable_web_page_preview=True,
+            )
+            if not config.get("ADMIN_GROUP_COPY_ENABLED"):
+                return
+        except Exception as exc:
+            logger.warning("[AdminNotify] Ошибка доставки в группу ({}), отправляем лично", type(exc).__name__)
+    for admin_id in (ADMIN_ID,) if isinstance(ADMIN_ID, int) else ADMIN_ID or []:
         try:
             await bot.send_message(admin_id, text, reply_markup=markup, disable_web_page_preview=True)
         except Exception as exc:
@@ -247,9 +278,9 @@ def _origin_lines(card: dict[str, object], *, origin: object, attribution: dict[
     who = str((attribution or {}).get("who") or "")
     lines = [f"привлечение: {INVITE_LABELS.get(kind, INVITE_DIRECT)}"]
     if who:
-        lines.append(f"пригласил: {who}")
+        lines.append(f"пригласил: {escape(who)}")
     lines.append(f"канал: {origin_label(origin)}")
-    lines.append(f"метка: {str(card.get('source_code') or '').strip() or '—'}")
+    lines.append(f"метка: {escape(str(card.get('source_code') or '').strip()) or '—'}")
     return lines
 
 
@@ -279,12 +310,14 @@ def build_payment_text(
     site_enabled: bool,
     payment_id: str | None = None,
     internal_id: int | None = None,
+    purpose: str = "Не указано",
 ) -> str:
     """Формирует уведомление об оплате."""
     return menu_text(
         "Успешная оплата",
         _contact(card, site_enabled=site_enabled),
-        section("💳 Платёж", f"сумма: {_money(amount)}", f"касса: {payment_system or '—'}"),
+        section("💳 Платёж", f"сумма: {_money(amount)}", f"касса: {escape(payment_system or '—')}"),
+        section("📦 Назначение", escape(purpose)),
         section(
             "🧭 Откуда",
             f"канал: {origin_label(origin)}",
@@ -309,7 +342,7 @@ async def notify_new_client(session: AsyncSession, user_id: int) -> None:
         site_enabled=site_enabled,
         attribution=await resolve_attribution(session, card),
     )
-    spawn(_send_to_admins(text, markup))
+    spawn(_send_to_admins(text, markup, topic_key="ADMIN_NEW_USER_TOPIC_ID", user_id=user_id))
 
 
 async def notify_payment(
@@ -321,6 +354,7 @@ async def notify_payment(
     origin: object = None,
     payment_id: str | None = None,
     internal_id: int | None = None,
+    metadata: dict | None = None,
 ) -> None:
     """Уведомление админам об успешной оплате с каналом, откуда платили."""
     if not _notifications_enabled("ADMIN_PAYMENT_ENABLED"):
@@ -328,8 +362,14 @@ async def notify_payment(
     card = await load_client_card(session, user_id)
     site_enabled, _ = _site()
     markup = build_client_keyboard(int(card["id"]), card.get("tg_id"))
+    try:
+        purpose = await payment_purpose(session, user_id, payment_system, metadata)
+    except Exception as exc:
+        logger.warning("[AdminNotify] Не удалось определить назначение ({})", type(exc).__name__)
+        purpose = "Не указано"
     text = build_payment_text(
         card,
+        purpose=purpose,
         amount=amount,
         payment_system=payment_system,
         origin=origin or client_origin(),
@@ -337,4 +377,4 @@ async def notify_payment(
         payment_id=payment_id,
         internal_id=internal_id,
     )
-    spawn(_send_to_admins(text, markup))
+    spawn(_send_to_admins(text, markup, topic_key="ADMIN_PAYMENT_TOPIC_ID", user_id=user_id))

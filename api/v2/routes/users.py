@@ -9,7 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from api.admin_permissions import admin_action_capabilities, require_admin_action
 from api.depends import get_session, verify_identity_admin
 from api.v2.base_crud import generate_crud_router
-from api.v2.routes import user_actions, user_relations
+from api.v2.routes import user_actions, user_relations, user_transfer
 from api.v2.schemas import UserBase, UserResponse, UserUpdate
 from api.v2.schemas.user_management import UserBalanceRequest, UserProfileRequest
 from core.redis_cache import cache_key
@@ -34,6 +34,7 @@ from filters.permissions import (
 )
 from logger import logger
 from services.operations import delete_key_from_cluster
+from services.profile_transfer import can_transfer_profile
 from services.user_audit import record_admin_user_event
 
 
@@ -187,6 +188,7 @@ async def user_card(
 
     linked = await session.get(Identity, u.identity_id) if u.identity_id else None
     capabilities = await admin_action_capabilities(session, identity, CLIENT_ACTION_PERMISSIONS)
+    capabilities["transfer_profile"] = isinstance(identity, Identity) and await can_transfer_profile(session, identity)
     campaign = None
     if capabilities["view_campaign"] and u.source_code:
         source = await session.scalar(select(TrackingSource).where(TrackingSource.code == u.source_code))
@@ -415,6 +417,7 @@ async def delete_user(
 
 
 router.include_router(user_actions.router)
+router.include_router(user_transfer.router)
 router.include_router(user_relations.router)
 
 

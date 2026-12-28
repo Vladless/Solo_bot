@@ -33,7 +33,8 @@ from services.payments.currency_rates import format_for_user
 from services.payments.limits import payment_limit_error
 from services.payments.owner_refs import payment_owner_token
 from services.payments.payment_links import register_payment_creator
-from settings.buttons import BACK, PARITYPAY_SBP, PAY_2
+from settings import texts
+from settings.buttons import BACK, PARITYPAY_CRYPTO, PARITYPAY_FORM, PARITYPAY_SBP, PAY_2
 from settings.config import (
     PARITYPAY_API_SECRET_KEY,
     PARITYPAY_API_URL,
@@ -64,6 +65,18 @@ PARITYPAY_METHODS = {
         "service": "sbp",
         "button": PARITYPAY_SBP,
         "desc": PARITYPAY_SBP_DESCRIPTION,
+    },
+    "crypto": {
+        "provider_key": "PARITYPAY_CRYPTO",
+        "service": "crypto",
+        "button": PARITYPAY_CRYPTO,
+        "desc": getattr(texts, "PARITYPAY_CRYPTO_DESCRIPTION", PARITYPAY_CRYPTO),
+    },
+    "form": {
+        "provider_key": "PARITYPAY_FORM",
+        "service": None,
+        "button": PARITYPAY_FORM,
+        "desc": getattr(texts, "PARITYPAY_FORM_DESCRIPTION", PARITYPAY_FORM),
     },
 }
 
@@ -221,7 +234,7 @@ async def handle_custom_amount_input(message: types.Message, state: FSMContext, 
         )
         return
 
-    if await reject_payment_amount(message, "PARITYPAY_SBP", user_amount):
+    if await reject_payment_amount(message, method["provider_key"], user_amount):
         return
     await state.update_data(amount=user_amount)
     payment_url = await generate_paritypay_payment_link(user_amount, TelegramId(message.from_user.id), method, session)
@@ -250,6 +263,16 @@ async def process_amount_selection_sbp(callback_query: types.CallbackQuery, stat
     await _process_amount_selection(callback_query, state, session, "sbp")
 
 
+@router.callback_query(F.data.startswith("paritypay_crypto_amount|"), flags={"balance_topup": True})
+async def process_amount_selection_crypto(callback_query: types.CallbackQuery, state: FSMContext, session: AsyncSession):
+    await _process_amount_selection(callback_query, state, session, "crypto")
+
+
+@router.callback_query(F.data.startswith("paritypay_form_amount|"), flags={"balance_topup": True})
+async def process_amount_selection_form(callback_query: types.CallbackQuery, state: FSMContext, session: AsyncSession):
+    await _process_amount_selection(callback_query, state, session, "form")
+
+
 async def _process_amount_selection(
     callback_query: types.CallbackQuery,
     state: FSMContext,
@@ -274,7 +297,7 @@ async def _process_amount_selection(
         )
         return
 
-    if await reject_payment_amount(callback_query.message, "PARITYPAY_SBP", amount):
+    if await reject_payment_amount(callback_query.message, method["provider_key"], amount):
         return
 
     await state.update_data(amount=amount)
@@ -383,7 +406,7 @@ def _create_link_factory(method_name: str):
         if not method or not PAYMENTS_CONFIG.get(method["provider_key"], False):
             raise ValueError("Способ оплаты ParityPay недоступен")
         amount_int = int(amount)
-        if error := payment_limit_error("PARITYPAY_SBP", amount):
+        if error := payment_limit_error(method["provider_key"], amount):
             raise ValueError(error)
         order_id = _new_paritypay_order_id(tg_id)
         url = await generate_paritypay_payment_link(
@@ -404,3 +427,5 @@ def _create_link_factory(method_name: str):
 
 
 register_payment_creator("PARITYPAY_SBP", _create_link_factory("sbp"))
+register_payment_creator("PARITYPAY_CRYPTO", _create_link_factory("crypto"))
+register_payment_creator("PARITYPAY_FORM", _create_link_factory("form"))

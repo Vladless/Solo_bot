@@ -33,6 +33,16 @@ async def handle_pay_paritypay_sbp(callback_query: types.CallbackQuery, state: F
     await process_callback_pay_paritypay(callback_query, state, session, method_name="sbp")
 
 
+@router.callback_query(F.data == "pay_paritypay_crypto", flags={"balance_topup": "checkout"})
+async def handle_pay_paritypay_crypto(callback_query: types.CallbackQuery, state: FSMContext, session: AsyncSession):
+    await process_callback_pay_paritypay(callback_query, state, session, method_name="crypto")
+
+
+@router.callback_query(F.data == "pay_paritypay_form", flags={"balance_topup": "checkout"})
+async def handle_pay_paritypay_form(callback_query: types.CallbackQuery, state: FSMContext, session: AsyncSession):
+    await process_callback_pay_paritypay(callback_query, state, session, method_name="form")
+
+
 async def _handle_custom_amount_input_paritypay(
     event,
     session: AsyncSession,
@@ -62,7 +72,7 @@ async def _handle_custom_amount_input_paritypay(
         )
         return
 
-    if await reject_payment_amount(message, "PARITYPAY_SBP", amount):
+    if await reject_payment_amount(message, method["provider_key"], amount):
         return
 
     try:
@@ -104,3 +114,21 @@ async def handle_custom_amount_input_paritypay_sbp(
     main_menu_text: str = MAIN_MENU,
 ):
     await _handle_custom_amount_input_paritypay(event, session, "sbp", pay_button_text, main_menu_text)
+
+
+async def handle_custom_amount_input_paritypay_crypto(
+    event,
+    session: AsyncSession,
+    pay_button_text: str = PAY_2,
+    main_menu_text: str = MAIN_MENU,
+):
+    await _handle_custom_amount_input_paritypay(event, session, "crypto", pay_button_text, main_menu_text)
+
+
+async def handle_custom_amount_input_paritypay_form(
+    event,
+    session: AsyncSession,
+    pay_button_text: str = PAY_2,
+    main_menu_text: str = MAIN_MENU,
+):
+    await _handle_custom_amount_input_paritypay(event, session, "form", pay_button_text, main_menu_text)

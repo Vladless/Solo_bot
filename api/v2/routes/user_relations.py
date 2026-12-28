@@ -9,6 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from api.admin_permissions import require_admin_action
 from api.depends import get_session, verify_identity_admin
 from database.access.resolution import UserId, get_user_by_id, public_tg_id
+from database.coupons import list_coupon_activations
 from database.gifts import delete_gift_for_user
 from database.models import Gift, GiftUsage, Key, Referral, SubscriptionEvent, Tariff, User
 from database.subscription_events import get_user_subscription_history
@@ -126,6 +127,33 @@ async def actions(
     await require_admin_action(session, identity, PERM_USERS)
     user = await _owner(session, user_ref)
     return await user_action_history(session, user, channel=channel, category=category, page=page, limit=limit)
+
+
+@router.get("/{user_ref}/coupon-history")
+async def coupon_history(
+    identity: Annotated[Any, Depends(verify_identity_admin)],
+    session: Annotated[AsyncSession, Depends(get_session)],
+    user_ref: int = Path(...),
+    page: int = Query(0, ge=0),
+    limit: int = Query(20, ge=1, le=100),
+):
+    """Показывает активации промокодов клиента."""
+    await require_admin_action(session, identity, PERM_USERS)
+    user = await _owner(session, user_ref)
+    rows, total = await list_coupon_activations(session, UserId(user.id), page=page, limit=limit)
+    items = [
+        {
+            "id": row.id,
+            "code": row.code,
+            "archive_id": row.archive_id,
+            "amount": row.amount,
+            "days": row.days,
+            "percent": row.percent,
+            "used_at": _iso_utc(row.used_at),
+        }
+        for row in rows
+    ]
+    return _page(items, total, page, limit)
 
 
 @router.get("/{user_ref}/subscription-history")

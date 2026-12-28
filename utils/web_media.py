@@ -37,6 +37,16 @@ class _BoundedUpload(io.BytesIO):
 
 async def host_telegram_animation(bot, file_id: str | None) -> str | None:
     """Сохраняет GIF или MP4-анимацию без преобразования кадров."""
+    return await _host_motion(bot, file_id, video=False)
+
+
+async def host_telegram_video(bot, file_id: str | None) -> str | None:
+    """Сохраняет видео MP4 с исходной звуковой дорожкой."""
+    return await _host_motion(bot, file_id, video=True)
+
+
+async def _host_motion(bot, file_id: str | None, *, video: bool) -> str | None:
+    """Проверяет сигнатуру и ограничивает размер скачиваемого файла."""
     if not file_id:
         return None
     try:
@@ -50,10 +60,10 @@ async def host_telegram_animation(bot, file_id: str | None) -> str | None:
             with _BoundedUpload() as buffer:
                 await bot.download_file(file_path, destination=buffer, timeout=30)
                 data = buffer.getvalue()
-        if len(data) >= 13 and data[:6] in (b"GIF87a", b"GIF89a"):
+        if not video and len(data) >= 13 and data[:6] in (b"GIF87a", b"GIF89a"):
             suffix = ".gif"
         elif len(data) >= 12 and data[4:8] == b"ftyp":
-            suffix = "_animation.mp4"
+            suffix = "_video.mp4" if video else "_animation.mp4"
         else:
             return None
         WEB_UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
@@ -61,7 +71,7 @@ async def host_telegram_animation(bot, file_id: str | None) -> str | None:
         await run_io((WEB_UPLOAD_DIR / name).write_bytes, data)
         return f"/api/web/uploads/{name}"
     except Exception as error:
-        logger.warning("[Site:Files] Не удалось сохранить анимацию поддержки: {}", type(error).__name__)
+        logger.warning("[Site:Files] Не удалось сохранить видео или анимацию поддержки: {}", type(error).__name__)
         return None
 
 

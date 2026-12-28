@@ -19,7 +19,8 @@ from core.redis_cache import cache_key
 from database.access.identity_cache import invalidate_identity_cache
 from database.access.resolution import TelegramId, resolve_user_optional
 from database.cache_purge import defer_purge
-from database.tariffs import delete_tariff, invalidate_tariff_cache
+from database.coupons import delete_coupon
+from database.tariffs import delete_tariff, invalidate_tariff_cache, set_monthly_traffic_reset
 
 
 def generate_crud_router(
@@ -180,6 +181,8 @@ def generate_crud_router(
             validated = schema_update.model_validate(payload)
             values = validated.model_dump(exclude_unset=True)
             await stamp_user_source(session, obj, values)
+            if model.__name__ == "Tariff" and "monthly_traffic_reset" in values:
+                await set_monthly_traffic_reset(session, obj, values.pop("monthly_traffic_reset"))
             for k, v in values.items():
                 setattr(obj, k, v)
             await session.flush()
@@ -220,6 +223,9 @@ def generate_crud_router(
                 defer_purge(session, cache_key("utm_exists", obj.code))
             if model.__name__ == "Tariff":
                 await delete_tariff(session, obj.id)
+            elif model.__name__ == "Coupon":
+                if not await delete_coupon(session, obj.code, coupon_id=obj.id):
+                    raise HTTPException(status_code=404, detail="Coupon not found")
             else:
                 await session.delete(obj)
             await session.commit()

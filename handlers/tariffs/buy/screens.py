@@ -185,6 +185,7 @@ async def render_user_config_screen(
     language_code = getattr(callback_query.from_user, "language_code", None)
     price_text = await format_for_user(session, tg_id, float(final_price), language_code)
 
+    unit = "ГБ в месяц" if tariff.get("monthly_traffic_reset") else "ГБ"
     base_parts = []
     if base_device is not None:
         if int(base_device) <= 0:
@@ -198,7 +199,7 @@ async def render_user_config_screen(
         if int(base_traffic_gb) <= 0:
             base_traffic_label = UNLIMITED_TRAFFIC_LABEL
         else:
-            base_traffic_label = f"{int(base_traffic_gb)} ГБ"
+            base_traffic_label = f"{int(base_traffic_gb)} {unit}"
         base_parts.append(base_traffic_label)
 
     if not base_parts:
@@ -226,7 +227,7 @@ async def render_user_config_screen(
             if selected_traffic_gb <= 0:
                 traffic_label = UNLIMITED_TRAFFIC_LABEL
             else:
-                traffic_label = f"{int(selected_traffic_gb)} ГБ"
+                traffic_label = f"{int(selected_traffic_gb)} {unit}"
         choice_parts.append(traffic_label)
 
     if not choice_parts:

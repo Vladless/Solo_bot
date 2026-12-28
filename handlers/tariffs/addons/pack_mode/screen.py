@@ -69,7 +69,7 @@ async def render_addons_screen(callback: CallbackQuery, state: FSMContext, sessi
     tariff_name = tariff.get("name") or "подписка"
 
     raw_device_options = cfg.get("device_options") or tariff.get("device_options") or []
-    raw_traffic_options = cfg.get("traffic_options_gb") or tariff.get("traffic_options_gb") or []
+    raw_traffic_options = cfg.get("traffic_options_gb") or []
 
     try:
         device_options = sorted(
@@ -218,6 +218,10 @@ async def render_addons_screen(callback: CallbackQuery, state: FSMContext, sessi
 
     builder = InlineKeyboardBuilder()
 
+    def traffic_pack_label(value: int) -> str:
+        """Показывает прибавку к текущему лимиту."""
+        return ("+" if value > 0 else "") + traffic_option_label(value)
+
     def _addon_stepper_row(options, selected, cb_prefix, label_fn):
         try:
             options = sorted(options, key=lambda v: (int(v) == 0, int(v)))
@@ -246,9 +250,7 @@ async def render_addons_screen(callback: CallbackQuery, state: FSMContext, sessi
             )
         if has_traffic_option:
             builder.row(
-                *_addon_stepper_row(
-                    traffic_int_options, selected_traffic_gb, "key_addons_traffic", traffic_option_label
-                )
+                *_addon_stepper_row(traffic_int_options, selected_traffic_gb, "key_addons_traffic", traffic_pack_label)
             )
     else:
         device_buttons = []
@@ -267,7 +269,7 @@ async def render_addons_screen(callback: CallbackQuery, state: FSMContext, sessi
                 mark = " ✅" if selected_traffic_gb is not None and int(selected_traffic_gb) == int(value) else ""
                 traffic_buttons.append(
                     InlineKeyboardButton(
-                        text=traffic_option_label(value) + mark,
+                        text=traffic_pack_label(value) + mark,
                         callback_data=f"key_addons_traffic|{email}|{value}",
                     )
                 )

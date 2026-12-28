@@ -51,6 +51,7 @@ def build_key_created_text(
     tariff_name: str = "",
     traffic_limit: int = 0,
     device_limit: int = 0,
+    monthly_traffic_reset: bool = False,
 ) -> str:
     """Собирает экран созданной подписки по шаблону из файла текстов."""
     from handlers.utils import render_text
@@ -59,7 +60,9 @@ def build_key_created_text(
         KEY_CREATED_TEXT,
         link="" if len(connection_link) > CRYPTO_LINK_LENGTH else connection_link,
         tariff_name=plain_tariff_name(tariff_name),
-        traffic=f"{traffic_limit} ГБ" if traffic_limit else UNLIMITED_ROW_VALUE,
+        traffic=f"{traffic_limit} ГБ{' в месяц' if monthly_traffic_reset else ''}"
+        if traffic_limit
+        else UNLIMITED_ROW_VALUE,
         devices=device_limit if device_limit else UNLIMITED_ROW_VALUE,
         instructions=INSTRUCTIONS_TRIAL,
     )
@@ -253,11 +256,11 @@ async def get_key_tariff_addons_state(
     session: AsyncSession,
     key_record: dict[str, Any],
     db_key: Key | None,
-) -> tuple[str, str, int, int, bool, bool, bool, bool]:
+) -> tuple[str, str, int, int, bool, bool, bool, bool, bool]:
     """Возвращает параметры тарифа и допы для ключа."""
     tariff_id = key_record.get("tariff_id")
     if not tariff_id:
-        return "", "", 0, 0, False, False, False, False
+        return "", "", 0, 0, False, False, False, False, False
 
     selected_device_limit_override: int | None = None
     selected_traffic_gb_override: int | None = None
@@ -310,6 +313,8 @@ async def get_key_tariff_addons_state(
         addons_traffic_enabled = bool(traffic_options)
 
         mode = TARIFFS_CONFIG.get("KEY_ADDONS_PACK_MODE") or ""
+        if mode in ("traffic", "all") and tariff.get("traffic_addon_options_gb") is not None:
+            addons_traffic_enabled = bool(tariff["traffic_addon_options_gb"])
         if not mode:
             pass
         elif mode == "traffic":
@@ -335,6 +340,7 @@ async def get_key_tariff_addons_state(
         is_tariff_configurable,
         addons_devices_enabled,
         addons_traffic_enabled,
+        bool((tariff or {}).get("monthly_traffic_reset")),
     )
 
 
@@ -387,5 +393,6 @@ async def build_key_created_message(
         final_link or "Ссылка не найдена",
         tariff_name=tariff_name,
         traffic_limit=traffic_to_show,
+        monthly_traffic_reset=bool((tariff or {}).get("monthly_traffic_reset")),
         device_limit=devices_to_show,
     )

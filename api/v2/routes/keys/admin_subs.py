@@ -26,6 +26,7 @@ from filters.permissions import (
 )
 from logger import logger
 from panels.remnawave_runtime import invalidate_key_devices_cache
+from services.hwid_limits import saved_device_limit
 from services.renewal_access import key_panel_placement
 from services.subscription_links import key_panel_subscription_url
 from settings.texts import MY_DEVICES_UNAVAILABLE_TEXT
@@ -140,9 +141,7 @@ async def subscription_detail(
         "created_at": int(key.created_at or 0),
         "is_frozen": bool(key.is_frozen),
         "active": (not key.is_frozen) and int(key.expiry_time or 0) > now_ms,
-        "device_limit": key.current_device_limit
-        if key.current_device_limit is not None
-        else (int(tariff.get("device_limit")) if tariff and tariff.get("device_limit") else None),
+        "device_limit": saved_device_limit(key, tariff),
         "traffic_limit": key.current_traffic_limit
         if key.current_traffic_limit is not None
         else (int(tariff.get("traffic_limit")) if tariff and tariff.get("traffic_limit") else None),
@@ -200,12 +199,7 @@ def _limits_for(key: Key, tariff) -> tuple[Any, Any]:
         if key.current_traffic_limit is not None
         else (int(tariff.get("traffic_limit") or 0) if tariff else 0)
     )
-    hwid = (
-        key.current_device_limit
-        if key.current_device_limit is not None
-        else (int(tariff.get("device_limit") or 0) if tariff else 0)
-    )
-    return total_gb, hwid
+    return total_gb, saved_device_limit(key, tariff)
 
 
 @subs_router.post("/{client_id}/expiry")

@@ -20,7 +20,7 @@ from database.keys import resolve_key_operation_owner
 from database.models import Server
 from handlers.notifications.webapp_only import webapp_only_markup
 from handlers.payments.cashback_display import with_cashback
-from handlers.payments.fast_payment_flow import try_fast_payment_flow
+from handlers.payments.fast_payment_flow import payment_choice_enabled, try_fast_payment_flow
 from handlers.utils import edit_or_send_message, get_russian_month
 from hooks.hook_buttons import insert_hook_buttons
 from hooks.processors import (
@@ -81,10 +81,10 @@ async def _finalize_renewal(
     balance = round(await get_balance(session, tg_id), 2)
     cost = round(float(cost), 2)
 
-    if balance < cost:
-        required_amount = ceil(cost - balance)
+    if balance < cost or payment_choice_enabled(cost):
+        required_amount = max(0, ceil(cost - balance))
 
-        if USE_NEW_PAYMENT_FLOW:
+        if USE_NEW_PAYMENT_FLOW or required_amount == 0:
             temp_payload = {
                 "tariff_id": int(tariff_id),
                 "client_id": client_id,
@@ -190,6 +190,7 @@ async def complete_key_renewal(
     coupon_id: int | None = None,
     coupon_paid_quote: bool = False,
     cashback_withheld_rub: int = 0,
+    gift_paid_rub: int = 0,
 ):
     """Продлевает подписку через сервис и отправляет Telegram-уведомление."""
     from services.errors import ServiceError
@@ -253,6 +254,7 @@ async def complete_key_renewal(
                 coupon_id=coupon_id,
                 coupon_paid_quote=coupon_paid_quote,
                 cashback_withheld_rub=cashback_withheld_rub,
+                gift_paid_rub=gift_paid_rub,
             )
             new_expiry_time = renewal_result.new_expiry_time
             renewal_applied = True

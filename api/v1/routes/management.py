@@ -1,7 +1,7 @@
 import re
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query
-from sqlalchemy import distinct, exists, func, select, update
+from sqlalchemy import distinct, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from api.depends import get_session, verify_admin_token, verify_admin_token_short
@@ -19,7 +19,7 @@ from api.shared.broadcast_admin import (
 from core.bootstrap import MANAGEMENT_CONFIG
 from core.executor import spawn
 from core.settings.management_config import update_management_config
-from database.models import Key, Server, User
+from database.models import Key, Server
 from database.scheduled_broadcasts import (
     create_scheduled_broadcast,
     mark_scheduled_broadcast_cancelled,
@@ -102,17 +102,9 @@ async def restore_trials(
     admin=Depends(verify_admin_token),
     session: AsyncSession = Depends(get_session),
 ):
-    stmt = (
-        update(User)
-        .where(
-            User.trial == 1,
-            ~exists(select(Key.user_id).where(Key.user_id == User.id)),
-        )
-        .values(trial=0)
-    )
-    result = await session.execute(stmt)
+    from services.trial_restore import restore_trials_without_keys
 
-    return {"restored": result.rowcount or 0}
+    return {"restored": await restore_trials_without_keys(session)}
 
 
 @router.post("/backup")
@@ -151,7 +143,7 @@ async def launch_broadcast(
             send_to=payload.send_to,
             text=payload.text,
             photo=payload.photo,
-            cluster_name=payload.cluster_name,
+            cluster_name=payload.audience_value,
             workers=payload.workers,
             messages_per_second=payload.messages_per_second,
             channel=payload.channel,
@@ -172,7 +164,7 @@ async def create_broadcast_schedule(
             send_to=payload.send_to,
             text=payload.text,
             photo=payload.photo,
-            cluster_name=payload.cluster_name,
+            cluster_name=payload.audience_value,
             workers=payload.workers,
             messages_per_second=payload.messages_per_second,
             channel=payload.channel,
@@ -247,13 +239,24 @@ async def send_broadcast_schedule_now(
     try:
         result = await execute_scheduled_broadcast(item, bot=get_broadcast_bot())
     except Exception as exc:
-        await mark_scheduled_broadcast_failed(session, broadcast_id, str(exc))
+        await mark_scheduled_broadcast_failed(
+            session, broadcast_id, str(exc), worker_token=getattr(item, "worker_token", None)
+        )
         await session.commit()
         raise HTTPException(status_code=500, detail=str(exc)) from exc
     if result.get("stopped"):
-        item = await mark_scheduled_broadcast_cancelled(session, broadcast_id, result)
+        item = await mark_scheduled_broadcast_cancelled(
+            session, broadcast_id, result, worker_token=getattr(item, "worker_token", None)
+        )
     elif result.get("success"):
-        item = await mark_scheduled_broadcast_sent(session, broadcast_id, result)
+        item = await mark_scheduled_broadcast_sent(
+            session, broadcast_id, result, worker_token=getattr(item, "worker_token", None)
+        )
     else:
-        item = await mark_scheduled_broadcast_failed(session, broadcast_id, result.get("message", "Broadcast failed"))
+        item = await mark_scheduled_broadcast_failed(
+            session,
+            broadcast_id,
+            result.get("message", "Broadcast failed"),
+            worker_token=getattr(item, "worker_token", None),
+        )
     return {"success": bool(result.get("success")), "item": scheduled_broadcast_to_dict(item), "result": result}
