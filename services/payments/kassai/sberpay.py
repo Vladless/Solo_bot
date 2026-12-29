@@ -21,7 +21,7 @@ async def resolve_sberpay_method() -> int | None:
         if str(row.get("currency")).upper() != "RUB":
             continue
         name = re.sub(r"[\s()_-]", "", str(row.get("name")).casefold())
-        if not re.fullmatch(r"(?:sberpay|сберп[эе]й)(?:rub)?(?:api)?", name):
+        if not re.fullmatch(r"(?:sber|сбер)(?:pay|п[эе]й)(?:rub)?(?:api)?", name):
             continue
         value = str(row.get("id"))
         if re.fullmatch(r"[1-9][0-9]{0,9}", value):
