@@ -122,7 +122,7 @@ def _format_metadata(metadata: dict | None) -> str | None:
         value = metadata[key]
         if value is None or value == "":
             continue
-        items.append(f"{key}={value}")
+        items.append(f"{html.escape(str(key))}=<code>{html.escape(str(value))}</code>")
         if len(items) >= 3:
             break
     if not items:
@@ -224,7 +224,7 @@ def _format_event_line(
 
     metadata_line = _format_metadata(event.metadata_)
     if metadata_line:
-        metadata_line = f"\n{_FLOW_INDENT}{html.escape(metadata_line)}"
+        metadata_line = f"\n{_FLOW_INDENT}{metadata_line}"
     else:
         metadata_line = ""
 
@@ -251,7 +251,7 @@ def _render_events_as_flow(events: list) -> list[str]:
         mark = "✅" if event.result == "success" else "❌"
         title = f"{mark} {number}. {strip_tags(_format_event_status(event))}"
         body = _format_event_line(event, show_request_id=False, inside_block=True, skip_time=True)
-        rows = [strip_tags(row).strip() for row in body.split("\n")]
+        rows = [row.strip() for row in body.split("\n")]
         blocks.append(section(title, *[row for row in rows if row]))
     return blocks
 

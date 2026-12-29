@@ -15,6 +15,8 @@ from sqlalchemy import (
 )
 from sqlalchemy.dialects.postgresql import JSONB
 
+from database.timestamps import utc_now_naive
+
 from ._base import Base, DictLikeMixin
 
 
@@ -50,7 +52,25 @@ class ScheduledBroadcast(DictLikeMixin, Base):
     stats_json = Column(JSONB, nullable=True)
     error_text = Column(Text, nullable=True)
     started_at = Column(DateTime(timezone=True), nullable=True)
+    worker_token = Column(String(36))
+    lease_until = Column(DateTime(timezone=True))
+    status_chat = Column(BigInteger)
+    status_message = Column(BigInteger)
     sent_at = Column(DateTime(timezone=True), nullable=True)
     cancelled_at = Column(DateTime(timezone=True), nullable=True)
-    created_at = Column(DateTime, default=datetime.utcnow)
-    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+    created_at = Column(DateTime, default=utc_now_naive)
+    updated_at = Column(DateTime, default=utc_now_naive, onupdate=utc_now_naive)
+
+
+class BroadcastDelivery(DictLikeMixin, Base):
+    """Состояние доставки по каждому каналу для зафиксированной аудитории."""
+
+    __tablename__ = "broadcast_deliveries"
+
+    broadcast_id = Column(String(36), ForeignKey("scheduled_broadcasts.id", ondelete="CASCADE"), primary_key=True)
+    user_id = Column(BigInteger, primary_key=True)
+    tg_id = Column(BigInteger)
+    email_hash = Column(String(64))
+    bot = Column(String(12))
+    site = Column(String(12))
+    email = Column(String(12))

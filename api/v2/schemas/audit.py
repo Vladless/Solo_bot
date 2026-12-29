@@ -26,3 +26,24 @@ class AuditEventListResponse(BaseModel):
     items: list[AuditEventResponse]
     limit: int
     offset: int
+
+
+class CampaignAuditItem(BaseModel):
+    id: int
+    user_id: int
+    client_name: str
+    source_code: str
+    source_name: str | None
+    kind: str
+    label: str
+    destination: str | None
+    channel: str
+    result: str
+    created_at: datetime
+
+
+class CampaignAuditPage(BaseModel):
+    items: list[CampaignAuditItem]
+    has_next: bool
+    has_previous: bool
+    can_open_profile: bool

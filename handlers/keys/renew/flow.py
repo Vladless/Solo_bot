@@ -19,7 +19,8 @@ from database.access.resolution import TelegramId, UserId, notify_telegram_chat_
 from database.keys import resolve_key_operation_owner
 from database.models import Server
 from handlers.notifications.webapp_only import webapp_only_markup
-from handlers.payments.fast_payment_flow import try_fast_payment_flow
+from handlers.payments.cashback_display import with_cashback
+from handlers.payments.fast_payment_flow import payment_choice_enabled, try_fast_payment_flow
 from handlers.utils import edit_or_send_message, get_russian_month
 from hooks.hook_buttons import insert_hook_buttons
 from hooks.processors import (
@@ -71,25 +72,33 @@ async def _finalize_renewal(
     selected_device: int | None,
     selected_traffic: int | None,
     expected_key_snapshot: dict | None = None,
+    coupon_id: int | None = None,
+    applied_coupon_code: str | None = None,
+    cashback_withheld_rub: int = 0,
+    cashback_operation: str = "tariff_switch",
 ) -> None:
     """Пересчитывает баланс и завершает смену тарифа."""
     balance = round(await get_balance(session, tg_id), 2)
     cost = round(float(cost), 2)
 
-    if balance < cost:
-        required_amount = ceil(cost - balance)
+    if balance < cost or payment_choice_enabled(cost):
+        required_amount = max(0, ceil(cost - balance))
 
-        if USE_NEW_PAYMENT_FLOW:
+        if USE_NEW_PAYMENT_FLOW or required_amount == 0:
             temp_payload = {
                 "tariff_id": int(tariff_id),
                 "client_id": client_id,
                 "cost": cost,
+                "cashback_withheld_rub": cashback_withheld_rub,
+                "cashback_operation": cashback_operation,
                 "required_amount": required_amount,
                 "new_expiry_time": int(new_expiry_time),
                 "selected_duration_days": int(duration_days),
                 "total_gb": int(total_gb or 0),
                 "email": email,
                 "selected_price_rub": int(full_price),
+                "coupon_id": coupon_id,
+                "applied_coupon_code": applied_coupon_code,
             }
             if selected_device is not None:
                 temp_payload["selected_device_limit"] = selected_device
@@ -116,7 +125,12 @@ async def _finalize_renewal(
         builder.row(InlineKeyboardButton(text=MAIN_MENU, callback_data="profile"))
         await edit_or_send_message(
             target_message=callback_query.message,
-            text=INSUFFICIENT_FUNDS_RENEWAL_MSG.format(required_amount=required_amount_text),
+            text=with_cashback(
+                INSUFFICIENT_FUNDS_RENEWAL_MSG.format(required_amount=required_amount_text),
+                cashback_operation,
+                cost,
+                topup_rub=required_amount,
+            ),
             reply_markup=builder.as_markup(),
         )
         return
@@ -135,8 +149,11 @@ async def _finalize_renewal(
         selected_traffic_limit=selected_traffic,
         selected_price_rub=int(full_price),
         credited_to_balance_rub=max(0, int(round(-cost))),
+        cashback_withheld_rub=cashback_withheld_rub,
         state=state,
         expected_key_snapshot=expected_key_snapshot,
+        renewal_duration_days=duration_days,
+        coupon_id=coupon_id,
     )
 
 
@@ -169,6 +186,11 @@ async def complete_key_renewal(
     state: FSMContext | None = None,
     expected_key_snapshot: dict | None = None,
     carry_addons: bool = True,
+    renewal_duration_days: int | None = None,
+    coupon_id: int | None = None,
+    coupon_paid_quote: bool = False,
+    cashback_withheld_rub: int = 0,
+    gift_paid_rub: int = 0,
 ):
     """Продлевает подписку через сервис и отправляет Telegram-уведомление."""
     from services.errors import ServiceError
@@ -201,23 +223,24 @@ async def complete_key_renewal(
         except Exception as e:
             logger.warning(f"[Renew] Не удалось показать экран ожидания: {e}")
 
-        key_info = await get_key_details(session, email)
-        if not key_info:
-            logger.error(f"[Error] Ключ с client_id={client_id} не найден в БД.")
-            return False
+        key_info = expected_key_snapshot
+        if not key_info or not key_info.get("server_id") or key_info != renewal_key_snapshot(key_info):
+            key_info = await get_key_details(session, email)
+            if not key_info:
+                logger.error(f"[Error] Ключ с client_id={client_id} не найден в БД.")
+                return False
 
-        server_or_cluster = key_info["server_id"]
         quoted_key_snapshot = (
             expected_key_snapshot if expected_key_snapshot is not None else renewal_key_snapshot(key_info)
         )
 
         try:
-            await execute_renewal(
+            renewal_result = await execute_renewal(
                 session=session,
                 billing_user_id=billing_user_id,
                 client_id=client_id,
                 key_email=email,
-                key_server_id=server_or_cluster,
+                key_server_id=key_info["server_id"],
                 tariff_id=tariff_id,
                 new_expiry_time=new_expiry_time,
                 total_gb=total_gb,
@@ -227,7 +250,13 @@ async def complete_key_renewal(
                 selected_price_rub=selected_price_rub,
                 expected_key_snapshot=quoted_key_snapshot,
                 carry_addons=carry_addons,
+                renewal_duration_days=renewal_duration_days,
+                coupon_id=coupon_id,
+                coupon_paid_quote=coupon_paid_quote,
+                cashback_withheld_rub=cashback_withheld_rub,
+                gift_paid_rub=gift_paid_rub,
             )
+            new_expiry_time = renewal_result.new_expiry_time
             renewal_applied = True
         except ServiceError as e:
             logger.error(f"[Error] Сервис продления: {e.message}")

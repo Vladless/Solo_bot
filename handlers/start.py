@@ -10,9 +10,10 @@ from aiogram.types import CallbackQuery, InlineKeyboardButton, Message, WebAppIn
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from audit import record_audit_event
 from bot import bot
 from core.bootstrap import BUTTONS_CONFIG, MODES_CONFIG
-from core.client_origin import INVITE_REFERRAL, INVITE_UTM, set_client_invite
+from core.client_origin import INVITE_REFERRAL, INVITE_UTM, set_client_campaign, set_client_invite, set_signup_invites
 from database import (
     add_user,
     check_user_exists,
@@ -26,7 +27,8 @@ from database.access.resolution import (
     resolve_admin_user_ref,
     resolve_user_optional,
 )
-from database.tracking_sources import attribute_source_if_known, is_known_tracking_source
+from database.tracking_sources import record_campaign_start
+from database.users import set_source_if_empty
 from handlers.captcha import generate_captcha
 from handlers.coupons import activate_coupon
 from handlers.instructions.instructions import send_instructions
@@ -185,41 +187,78 @@ async def process_start_logic(
             )
             return
 
-    _MAX_START_PAYLOAD_LEN = 256
-    _MAX_START_PARTS = 20
-    if text and len(text) > _MAX_START_PAYLOAD_LEN:
-        text = text[:_MAX_START_PAYLOAD_LEN]
+    max_start_payload_len = 256
+    max_start_parts = 20
+    if text and len(text) > max_start_payload_len:
+        text = text[:max_start_payload_len]
     parts = _split_start_payload(text)
-    if len(parts) > _MAX_START_PARTS:
-        parts = parts[:_MAX_START_PARTS]
+    if len(parts) > max_start_parts:
+        parts = parts[:max_start_parts]
+
+    campaign = next((part.strip() for part in parts if part.strip().startswith("utm_")), None)
+    set_client_invite(None, None)
+    set_client_campaign(None)
+    set_signup_invites(
+        (kind, part.strip()[len(kind) :].lstrip("_"))
+        for part in parts
+        for kind in ("gift", "referral", "partner")
+        if part.strip().startswith(kind)
+    )
+    if campaign:
+        if await record_campaign_start(session, campaign):
+            user_data = {**user_data, "source_code": campaign}
+            set_client_invite(INVITE_UTM, campaign)
+            set_client_campaign(campaign)
+        else:
+            await message.answer("❌ UTM ссылка не найдена.")
+            campaign = None
 
     gift_detected = False
+    coupon_links = []
     if parts:
         for part in parts:
             part = part.strip()
             if not part:
                 continue
             await run_hooks("start_link", message=message, state=state, session=session, user_data=user_data, part=part)
-            if "coupons" in part:
-                await handle_coupon_link(part, message, state, session, admin, user_data)
+            if part.startswith("utm_"):
+                continue
+            if part.startswith("coupons"):
+                coupon_links.append(part)
                 continue
             if "gift" in part:
+                await state.clear()
                 gift_detected = await handle_gift(part, message, state, session, user_data)
                 break
             if "referral" in part:
-                await handle_referral_link_safe(part, message, state, session, user_data)
+                if not await handle_referral_link_safe(part, message, state, session, user_data):
+                    return
                 continue
-            if "utm" in part:
-                await handle_utm_link(part, message, state, session, user_data)
 
     text = "-".join(parts) if parts else (text or "")
 
-    await state.clear()
+    if not gift_detected:
+        await state.clear()
+    inserted = None
+    if not gift_detected and not await check_user_exists(session, user_data["tg_id"]):
+        inserted = await add_user(session=session, **user_data)
+    for part in coupon_links:
+        await handle_coupon_link(part, message, state, session, admin, user_data)
+    if campaign and inserted is None:
+        user = await resolve_user_optional(session, TelegramId(user_data["tg_id"]))
+        if user is not None and user.source_code is None:
+            await set_source_if_empty(session, user.id, campaign)
+    if campaign:
+        await record_audit_event(
+            session,
+            event_type="utm_link_opened",
+            channel="telegram",
+            actor_tg_id=user_data["tg_id"],
+            path_or_handler="/start",
+            metadata={"campaign": campaign},
+        )
     if gift_detected:
         return
-
-    if not await check_user_exists(session, user_data["tg_id"]):
-        await add_user(session=session, **user_data)
 
     from handlers.legal import legal_gate_passed
 
@@ -247,6 +286,11 @@ async def process_start_logic(
         return
     if tl.startswith("tab_"):
         if await handle_cabinet_tab_link(message, tl[4:]):
+            return
+
+    if MODES_CONFIG.get("WEBAPP_ONLY_MODE", False):
+        if await show_webapp_only_start(message, os.path.join("img", "pic.jpg")):
+            await release_session_early(session)
             return
 
     trial_key = await get_or_load_user_snapshot(session, user_snapshot, user_data["tg_id"])
@@ -295,7 +339,7 @@ async def handle_cabinet_tab_link(message, tab):
 
 
 async def handle_coupon_link(part, message, state, session, admin, user_data):
-    code = part.split("coupons")[1].strip("_")
+    code = part.partition("coupons")[2].removeprefix("_")
     await activate_coupon(message, state, session, code, admin=admin, user_data=user_data)
 
 
@@ -349,13 +393,13 @@ def _split_start_payload(text: str | None) -> list[str]:
     return parts
 
 
-async def handle_referral_link_safe(part, message, state, session, user_data):
+async def handle_referral_link_safe(part, message, state, session, user_data) -> bool:
     try:
         referrer_ref = decode_referral_code(part.removeprefix("referral").lstrip("_"))
         referrer = await resolve_user_optional(session, referrer_ref) if referrer_ref is not None else None
         if referrer is None:
             await message.answer("❌ Код приглашения недействителен.")
-            return
+            return True
         invite_ref = encode_referral_code(referrer.id) if isinstance(referrer_ref, UserId) else referrer.tg_id
         set_client_invite(INVITE_REFERRAL, invite_ref)
         if referrer.tg_id is not None:
@@ -368,10 +412,13 @@ async def handle_referral_link_safe(part, message, state, session, user_data):
                 user_data=user_data,
             )
             if results and "HANDLED" in results:
-                return
+                return True
         await handle_referral_link(referrer_ref, message, state, session, user_data)
+        return True
     except Exception as e:
         logger.warning("[Referral] Ошибка обработки реферальной ссылки '{}': {}", part, e)
+        await session.rollback()
+        return False
 
 
 async def prompt_subscription(callback: CallbackQuery):
@@ -380,14 +427,6 @@ async def prompt_subscription(callback: CallbackQuery):
     kb.row(InlineKeyboardButton(text=SUB_CHANELL, url=CHANNEL_URL))
     kb.row(InlineKeyboardButton(text=SUB_CHANELL_DONE, callback_data="check_subscription"))
     await edit_or_send_message(callback.message, SUBSCRIPTION_REQUIRED_MSG, reply_markup=kb.as_markup())
-
-
-async def handle_utm_link(utm_code: str, message: Message, state: FSMContext, session: AsyncSession, user_data: dict):
-    if not await is_known_tracking_source(session, utm_code):
-        await message.answer("❌ UTM ссылка не найдена.")
-        return
-    set_client_invite(INVITE_UTM, utm_code)
-    await attribute_source_if_known(session, user_data["tg_id"], utm_code)
 
 
 async def show_webapp_only_start(message: Message, image_path: str) -> bool:

@@ -65,6 +65,11 @@ async def update_remnawave_config(session: AsyncSession, new_values: dict[str, A
     await publish_runtime_config(REMNAWAVE_SETTING_KEY, merged)
 
 
+def is_auto_maintenance_enabled() -> bool:
+    """Проверяет настройку автоматического техрежима бота."""
+    return REMNAWAVE_CONFIG.get("AUTO_MAINTENANCE_ENABLED") is True
+
+
 def is_node_health_enabled() -> bool:
     return bool(REMNAWAVE_CONFIG.get("NODE_HEALTH_ENABLED", False))
 

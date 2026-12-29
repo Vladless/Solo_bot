@@ -5,7 +5,16 @@ import re
 import shlex
 
 from .psiphon import public_psiphon_config
-from .remote import APT, ROOT, RemoteServer, claim_paths, transport_ports
+from .remote import (
+    APT,
+    ROOT,
+    RemoteServer,
+    _ufw_rules,
+    check_cascade_ufw,
+    claim_paths,
+    transport_bindings,
+    transport_ports,
+)
 from .types import InstallError, InstallSpec
 
 
@@ -90,6 +99,8 @@ def psiphon_config(secrets: dict) -> tuple[dict, list[str]]:
 
 def validate_addons(spec: InstallSpec, secrets: dict) -> None:
     """Проверяет дополнения до удалённых изменений."""
+    if spec.role == "haproxy_entry" and (set(spec.addons) - {"bbr", "fail2ban", "ufw"} or spec.shaping or spec.exit_ip):
+        raise InstallError("addons", "Вход HAProxy поддерживает только BBR, fail2ban и UFW", retryable=False)
     if "psiphon" in spec.addons:
         psiphon_config(secrets)
     if spec.shaping:
@@ -153,6 +164,8 @@ async def _warp(remote: RemoteServer, spec: InstallSpec, artifacts: dict, checkp
     existing = await remote.run("command -v warp-cli >/dev/null && echo YES || true", step="warp")
     if "YES" in existing and not artifacts.get("warp_owned") and not spec.replace_existing:
         raise InstallError("warp", "WARP уже установлен. Подтвердите изменение его режима", retryable=False)
+    if "warp_preexisting" not in artifacts and not artifacts.get("warp_owned"):
+        artifacts["warp_preexisting"] = "YES" in existing
     artifacts["warp_owned"] = True
     if checkpoint:
         await checkpoint(artifacts)
@@ -219,7 +232,8 @@ async def _psiphon(remote: RemoteServer, spec: InstallSpec, artifacts: dict, che
         timeout=600,
     )
     await remote.run(
-        f"docker run --rm -v {source}:/src -v {binary}:/out -w /src golang:1.26.0-bookworm "
+        "docker run --rm -e 'GOPROXY=https://proxy.golang.org|direct' "
+        f"-v {source}:/src -v {binary}:/out -w /src golang:1.26.0-bookworm "
         "bash -c 'go build -mod=readonly -trimpath -o /out/psiphon ./ConsoleClient' && "
         f"chmod 0700 {binary}/psiphon",
         step="psiphon",
@@ -368,14 +382,17 @@ async def _antitorrent(remote: RemoteServer, spec: InstallSpec, artifacts: dict,
 def _antitorrent_rules(spec: InstallSpec) -> str:
     """Исключает управляющие соединения из очереди фильтра."""
     protected = ", ".join(map(str, sorted({spec.ssh_port, spec.node_port, *transport_ports(spec)})))
+    udp_ports = [port for port, protocol in transport_bindings(spec) if protocol == "udp"]
+    udp_inbound = "udp dport != { " + ", ".join(map(str, udp_ports)) + " }" if udp_ports else "meta l4proto udp"
+    udp_outbound = "udp sport != { " + ", ".join(map(str, udp_ports)) + " }" if udp_ports else "meta l4proto udp"
     return (
         "table inet solobot_antitorrent {\n"
         "chain inbound { type filter hook input priority -10; policy accept;\n"
         f"iifname != lo tcp dport != {{ {protected} }} queue num 2093 bypass\n"
-        "iifname != lo meta l4proto udp queue num 2093 bypass\n}\n"
+        f"iifname != lo {udp_inbound} queue num 2093 bypass\n}}\n"
         "chain outbound { type filter hook output priority -10; policy accept;\n"
         f"oifname != lo tcp sport != {{ {protected} }} queue num 2093 bypass\n"
-        "oifname != lo meta l4proto udp queue num 2093 bypass\n}\n}\n"
+        f"oifname != lo {udp_outbound} queue num 2093 bypass\n}}\n}}\n"
     )
 
 
@@ -412,6 +429,7 @@ async def _nft_service(remote: RemoteServer, name: str, rules: str) -> None:
 
 async def _ufw(remote: RemoteServer, spec: InstallSpec, artifacts: dict, checkpoint) -> None:
     """Включает UFW, сохраняя SSH и порты установщика."""
+    await check_cascade_ufw(remote, spec, enabling=True)
     if "ufw_was_active" not in artifacts:
         previous = await remote.run("if command -v ufw >/dev/null; then LC_ALL=C ufw status; fi", step="ufw")
         artifacts["ufw_was_active"] = "Status: active" in previous
@@ -420,23 +438,8 @@ async def _ufw(remote: RemoteServer, spec: InstallSpec, artifacts: dict, checkpo
         if checkpoint:
             await checkpoint(artifacts)
     await _packages(remote, "ufw")
-    if spec.trusted_ssh_sources:
-        for source in spec.trusted_ssh_sources:
-            await remote.run(
-                f"ufw allow from {shlex.quote(source)} to any port {spec.ssh_port} proto tcp comment solobot-remnawave",
-                step="ufw",
-            )
-    else:
-        await remote.run(f"ufw allow {spec.ssh_port}/tcp comment solobot-remnawave", step="ufw")
-    if not spec.panel_sources:
-        await remote.run(f"ufw allow {spec.node_port}/tcp comment solobot-remnawave", step="ufw")
-    for source in spec.panel_sources:
-        await remote.run(
-            f"ufw allow from {shlex.quote(source)} to any port {spec.node_port} proto tcp comment solobot-remnawave",
-            step="ufw",
-        )
-    for port in transport_ports(spec):
-        await remote.run(f"ufw allow {port}/tcp comment solobot-remnawave", step="ufw")
+    for rule in sorted(_ufw_rules(spec)):
+        await remote.run("ufw " + shlex.join(rule) + " comment solobot-remnawave", step="ufw")
     listeners = await remote.run("ss -tlnpH", step="ufw")
     for line in listeners.splitlines():
         if not any(
@@ -447,7 +450,10 @@ async def _ufw(remote: RemoteServer, spec: InstallSpec, artifacts: dict, checkpo
         if len(fields) < 4 or fields[3].startswith(("127.", "[::1]:")):
             continue
         port = fields[3].rsplit(":", 1)[-1]
-        if port.isdecimal() and 1 <= int(port) <= 65535 and int(port) not in {spec.ssh_port, spec.node_port}:
+        protected = {spec.ssh_port, spec.node_port}
+        if spec.role == "haproxy_exit":
+            protected.add(spec.client_port)
+        if port.isdecimal() and 1 <= int(port) <= 65535 and int(port) not in protected:
             await remote.run(f"ufw allow {int(port)}/tcp comment solobot-remnawave", step="ufw")
     await remote.run("ufw --force enable && LC_ALL=C ufw status | grep -q 'Status: active'", step="ufw")
 
@@ -488,6 +494,8 @@ def _shaper_rules(spec: InstallSpec, config: dict) -> str:
     """Создаёт отдельные ограничения скорости для IPv4 и IPv6."""
     ceiling = config["ceiling_mbps"] * 125000
     penalty = config["penalty_mbps"] * 125000
+    ports = spec.client_ports()
+    port_set = str(ports[0]) if len(ports) == 1 else "{ " + ", ".join(map(str, ports)) + " }"
     chunks = [
         "table inet solobot_shaper {",
         "set penalty4 { type ipv4_addr; flags timeout; }",
@@ -500,7 +508,7 @@ def _shaper_rules(spec: InstallSpec, config: dict) -> str:
         chunks.append(f"chain {direction} {{ type filter hook {hook} priority -5; policy accept;")
         for family, number in [("ip", 4), ("ip6", 6)]:
             key = f"{family} {address}"
-            match = f"tcp {port} {spec.client_port}"
+            match = f"tcp {port} {port_set}"
             chunks.append(
                 f"{match} {key} @penalty{number} meter p{number}{direction} "
                 f"{{ {key} timeout 1m limit rate over {penalty} bytes/second burst 1048576 bytes }} drop"
@@ -523,7 +531,7 @@ import time
 
 root=pathlib.Path("/opt/solobot-remnawave/addons")
 config=json.loads((root/"shaping.json").read_text())
-port=int(config["client_port"])
+ports={str(port) for port in config["client_ports"]}
 previous={}
 saturated={}
 volume={}
@@ -531,7 +539,7 @@ penalties={}
 last=time.monotonic()
 while True:
  now=time.monotonic(); elapsed=max(now-last,1); last=now
- result=subprocess.run(["conntrack","-L","-p","tcp","--dport",str(port),"-o","extended"],capture_output=True,text=True)
+ result=subprocess.run(["conntrack","-L","-p","tcp","-o","extended"],capture_output=True,text=True)
  current={}
  rates=collections.defaultdict(int)
  if result.returncode not in (0,1):
@@ -540,6 +548,7 @@ while True:
   match=re.search(r"src=(\S+) dst=(\S+) sport=(\d+) dport=(\d+).*?bytes=(\d+).*?bytes=(\d+)",line)
   if not match: continue
   address,dest,sport,dport,upload,download=match.groups()
+  if dport not in ports: continue
   try: ipaddress.ip_address(address)
   except ValueError: continue
   key=(address,dest,sport,dport)
@@ -576,8 +585,8 @@ async def _shaping(remote: RemoteServer, spec: InstallSpec, artifacts: dict, val
     if not config["enabled"]:
         await _disable_shaping(remote, artifacts)
         return
-    if spec.transport.startswith("cdn_") or spec.role == "exit":
-        raise InstallError("shaping", "Для CDN и выхода каскада шейпинг недоступен", retryable=False)
+    if spec.transport.startswith("cdn_") or spec.transport == "hysteria2" or spec.role == "exit":
+        raise InstallError("shaping", "Для Hysteria2, CDN и выхода каскада шейпинг недоступен", retryable=False)
     await _packages(remote, "nftables conntrack python3")
     if "conntrack_accounting_previous" not in artifacts:
         artifacts["conntrack_accounting_previous"] = (
@@ -585,7 +594,7 @@ async def _shaping(remote: RemoteServer, spec: InstallSpec, artifacts: dict, val
         ).strip()
     await remote.write("/etc/sysctl.d/90-solobot-conntrack.conf", "net.netfilter.nf_conntrack_acct=1\n", mode=0o644)
     await remote.run("sysctl -p /etc/sysctl.d/90-solobot-conntrack.conf", step="shaping")
-    await remote.write(ROOT + "/addons/shaping.json", json.dumps({**config, "client_port": spec.client_port}))
+    await remote.write(ROOT + "/addons/shaping.json", json.dumps({**config, "client_ports": spec.client_ports()}))
     await remote.write(ROOT + "/addons/traffic-shaper.py", _SHAPER_DAEMON)
     await _nft_service(remote, "shaper", _shaper_rules(spec, config))
     await remote.write(
@@ -654,6 +663,11 @@ async def manage_addons(
     remote: RemoteServer, spec: InstallSpec, artifacts: dict, action: str, params: dict, log, checkpoint=None
 ) -> None:
     """Изменяет только дополнения собственной установки."""
+    if spec.role == "haproxy_entry" and (
+        action in {"shaping", "shaper"}
+        or (action in {"addon", "addon_uninstall"} and params.get("name") not in {"bbr", "fail2ban", "ufw"})
+    ):
+        raise InstallError("addons", "Вход HAProxy поддерживает только BBR, fail2ban и UFW", retryable=False)
     await claim_paths(remote, spec)
     if action in {"shaping", "shaper"}:
         value = params.get("config", params)

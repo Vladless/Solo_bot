@@ -208,7 +208,12 @@ async def restore_user_trial(
     user = await _user(session, user_ref)
     if user.trial in (0, -1):
         return {"ok": True, "trial": int(user.trial)}
-    await update_trial(session, UserId(user.id), 0)
+    from services.trial_restore import queue_trial_restored
+
+    restored = await update_trial(session, UserId(user.id), 0)
+    if not restored:
+        return {"ok": True, "trial": 0}
+    await queue_trial_restored(session, [UserId(user.id)])
     await record_admin_user_event(
         session,
         identity=identity,

@@ -1,9 +1,5 @@
 import html
 
-from datetime import datetime, timezone
-
-import pytz
-
 from handlers.admin.panel.headers import strip_tags
 from handlers.utils import (
     fill_text,
@@ -19,9 +15,7 @@ from settings.texts import (
     SINGLE_SUB_TEXT,
     UNLIMITED_ROW_VALUE,
 )
-
-
-moscow_tz = pytz.timezone("Europe/Moscow")
+from utils.device_dates import format_device_date
 
 
 def build_key_view_text(
@@ -35,6 +29,7 @@ def build_key_view_text(
     device_limit: int = 0,
     is_remnawave: bool = False,
     remna_used_gb: float | None = None,
+    monthly_traffic_reset: bool = False,
 ) -> str:
     """Собирает экран подписки по шаблону из файла текстов."""
     traffic = traffic_limit or 0
@@ -50,7 +45,7 @@ def build_key_view_text(
         expiry="" if is_expired else expiry,
         expired_at=expiry if is_expired else "",
         tariff_name=plain_tariff_name(tariff_name),
-        traffic=f"{traffic} ГБ" if traffic > 0 else UNLIMITED_ROW_VALUE,
+        traffic=f"{traffic} ГБ{' в месяц' if monthly_traffic_reset else ''}" if traffic > 0 else UNLIMITED_ROW_VALUE,
         used=f"{remna_used_gb} ГБ" if is_remnawave and traffic > 0 and remna_used_gb is not None else "",
         devices=devices if devices > 0 else UNLIMITED_ROW_VALUE,
         connected=hwid_count if hwid_count is not None else "",
@@ -71,10 +66,13 @@ def build_single_subscription_text(
     hwid_count: int | None = None,
     expiry_date: str = "",
     is_expired: bool = False,
+    monthly_traffic_reset: bool = False,
 ) -> str:
     """Собирает кабинет с единственной подпиской по шаблону из файла текстов."""
     if traffic_limit and traffic_limit > 0:
         traffic = f"{used_traffic_gb} / {traffic_limit} ГБ" if used_traffic_gb is not None else f"{traffic_limit} ГБ"
+        if monthly_traffic_reset:
+            traffic += " в месяц"
     else:
         traffic = UNLIMITED_ROW_VALUE
 
@@ -100,17 +98,6 @@ def build_single_subscription_text(
     )
 
 
-def _format_device_date(raw) -> str:
-    value = str(raw or "")[:19].replace("T", " ")
-    if not value:
-        return "—"
-    try:
-        parsed = datetime.fromisoformat(value).replace(tzinfo=timezone.utc)
-    except ValueError:
-        return html.escape(value)
-    return parsed.astimezone(moscow_tz).strftime("%d.%m.%Y %H:%M")
-
-
 def _format_device_hwid(raw) -> str:
     hwid = str(raw or "")
     if not hwid:
@@ -119,14 +106,17 @@ def _format_device_hwid(raw) -> str:
 
 
 def _format_device_block(idx: int, device: dict) -> str:
+    """Собирает карточку привязанного устройства для клиента."""
     platform = html.escape(str(device.get("platform") or ""))
     os_version = html.escape(str(device.get("osVersion") or ""))
+    agent = " ".join(str(device.get("userAgent") or device.get("user_agent") or "").split())
     return fill_text(
         MY_DEVICES_CARD_TEXT,
         index=idx,
         model=html.escape(str(device.get("deviceModel") or "—")),
         system=" · ".join(part for part in (platform, os_version) if part),
-        created=_format_device_date(device.get("createdAt")),
-        updated=_format_device_date(device.get("updatedAt")),
+        user_agent=html.escape(agent if len(agent) <= 128 else agent[:127] + "…"),
+        created=format_device_date(device.get("createdAt")),
+        updated=format_device_date(device.get("updatedAt")),
         hwid=_format_device_hwid(device.get("hwid")),
     )

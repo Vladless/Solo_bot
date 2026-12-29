@@ -5,21 +5,27 @@ from pydantic import BaseModel
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from api.admin_permissions import require_full_admin
 from api.depends import get_session, verify_admin_token
 from api.v1.schemas.settings import SettingResponse, SettingUpsert
 from core.settings.buttons_config import BUTTONS_CONFIG, update_buttons_config
 from core.settings.modes_config import MODES_CONFIG, update_modes_config
 from core.settings.money_config import MONEY_CONFIG, update_money_config
-from core.settings.notifications_config import NOTIFICATIONS_CONFIG, update_notifications_config
+from core.settings.notifications_config import (
+    ADMIN_ROUTE_LIMITS,
+    NOTIFICATIONS_CONFIG,
+    NotificationRouteError,
+    update_notifications_config,
+)
 from core.settings.payments_config import PAYMENTS_CONFIG, update_payments_config
 from core.settings.providers_order_config import PROVIDERS_ORDER, update_providers_order
 from core.settings.tariffs_config import TARIFFS_CONFIG, update_tariffs_config
+from core.settings.web_config import refresh_web_config, update_web_config
 from core.settings.yookassa_config import YOOKASSA_CONFIG, update_yookassa_config
 from database.models import Setting
 from database.settings import set_setting
 from database.settings_cache import settings_cache
 from handlers.admin.settings.settings_config import ADMIN_NOTIFICATION_TITLES, NOTIFICATION_TITLES
-from settings.texts import YOOKASSA_MARKUP_INVALID
 
 
 SETTING_INVALID_VALUE = "Некорректное значение настройки."
@@ -34,9 +40,10 @@ class ConfigUpdatePayload(BaseModel):
 
 
 @router.get("/", response_model=list[SettingResponse])
-async def get_all_settings(admin=Depends(verify_admin_token)):
-    """Список всех настроек (из кэша, без запроса к БД)."""
-    return settings_cache.get_all()
+async def get_all_settings(admin=Depends(verify_admin_token), session: AsyncSession = Depends(get_session)):
+    """Возвращает настройки со свежей конфигурацией сайта."""
+    web_config = await refresh_web_config(session)
+    return [{**item, "value": web_config} if item["key"] == "WEB_CONFIG" else item for item in settings_cache.get_all()]
 
 
 @router.get("/configs")
@@ -74,11 +81,15 @@ async def update_config_scope(
         return {"buttons": dict(BUTTONS_CONFIG)}
 
     if normalized == "notifications":
+        if any(key in data and data[key] != NOTIFICATIONS_CONFIG.get(key, 0) for key in ADMIN_ROUTE_LIMITS):
+            await require_full_admin(session, admin)
         boolean_keys = {*NOTIFICATION_TITLES, *ADMIN_NOTIFICATION_TITLES}
         if any(key in boolean_keys and not isinstance(value, bool) for key, value in data.items()):
             raise HTTPException(status_code=400, detail=SETTING_INVALID_VALUE)
         try:
             await update_notifications_config(session, data)
+        except NotificationRouteError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=TRAFFIC_SETTINGS_INVALID) from exc
         return {"notifications": dict(NOTIFICATIONS_CONFIG)}
@@ -93,16 +104,19 @@ async def update_config_scope(
         return {"modes": dict(MODES_CONFIG)}
 
     if normalized == "yookassa":
-        if "MARKUP_ENABLED" in data and not isinstance(data["MARKUP_ENABLED"], bool):
+        if any(key in data and not isinstance(data[key], bool) for key in ("MARKUP_ENABLED", "PAGE_ENABLED")):
             raise HTTPException(status_code=400, detail=SETTING_INVALID_VALUE)
         try:
             await update_yookassa_config(session, data)
         except ValueError as exc:
-            raise HTTPException(status_code=400, detail=YOOKASSA_MARKUP_INVALID) from exc
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         return {"yookassa": dict(YOOKASSA_CONFIG)}
 
     if normalized == "money":
-        await update_money_config(session, data)
+        try:
+            await update_money_config(session, data)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         return {"money": dict(MONEY_CONFIG)}
 
     if normalized == "providers_order":
@@ -131,12 +145,11 @@ async def update_config_scope(
 
 
 @router.get("/{key}", response_model=SettingResponse)
-async def get_setting_by_key(key: str, admin=Depends(verify_admin_token)):
-    """Настройка по ключу (из кэша, без запроса к БД)."""
-    obj = settings_cache.get(key)
-    if not obj:
-        raise HTTPException(status_code=404, detail="Setting not found")
-    return obj
+async def get_setting_by_key(key: str, admin=Depends(verify_admin_token), session: AsyncSession = Depends(get_session)):
+    """Возвращает настройку и свежую конфигурацию сайта."""
+    from api.shared.settings import read_setting
+
+    return await read_setting(key, session, settings_cache, refresh_web_config)
 
 
 @router.post("/{key}", response_model=SettingResponse)
@@ -146,6 +159,29 @@ async def upsert_setting(
     admin=Depends(verify_admin_token),
     session: AsyncSession = Depends(get_session),
 ):
+    if key in {"MONEY_CONFIG", "YOOKASSA_CONFIG"}:
+        if not isinstance(payload.value, dict):
+            raise HTTPException(status_code=400, detail=SETTING_INVALID_VALUE)
+        try:
+            if key == "MONEY_CONFIG":
+                return await update_money_config(session, payload.value, replace=True, description=payload.description)
+            await update_yookassa_config(session, payload.value)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        result = await session.execute(select(Setting).where(Setting.key == key))
+        obj = result.scalar_one()
+        if payload.description is not None:
+            obj.description = payload.description
+        return obj
+    if key == "WEB_CONFIG":
+        if not isinstance(payload.value, dict):
+            raise HTTPException(status_code=400, detail=SETTING_INVALID_VALUE)
+        await update_web_config(session, payload.value)
+        result = await session.execute(select(Setting).where(Setting.key == key))
+        obj = result.scalar_one()
+        if payload.description is not None:
+            obj.description = payload.description
+        return obj
     obj = await set_setting(
         session=session,
         key=key,

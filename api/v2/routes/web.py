@@ -5,29 +5,43 @@ import uuid
 
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import Annotated
 
-from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, UploadFile
-from pydantic import BaseModel
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, UploadFile
+from pydantic import BaseModel, Field
 from sqlalchemy import and_, delete, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from api.depends import _identity_from_cookie, get_session, verify_identity_designer, verify_identity_token
-from api.v2.routes._data_uri_migration import migrate_json_data_uris
+from api.depends import (
+    _identity_from_cookie,
+    get_session,
+    verify_identity_admin,
+    verify_identity_designer,
+    verify_identity_token,
+)
+from api.module_routers import available_extension_refs
+from api.shared.pack_assets import router as pack_assets_router
+from api.v2.routes._data_uri_migration import migrate_json_data_uris, track_restore_uploads
+from api.v2.routes.flows import restore_flows
 from api.v2.schemas import WebBlockResponse, WebPageResponse, WebPageUpdate, WebTheme
+from api.v2.schemas.flows import FlowCreate
+from api.v2.schemas.marketing import SETTING_KEY, MarketingSettings
 from api.v2.schemas.web import (
     WebPageSaveResponse,
     WebPageThemeResponse,
     WebPageThemeUpdate,
     WebPageVariantCreate,
+    WebPageVariantCreated,
     WebPageVariantSummary,
     WebPageVariantUpdate,
     WebPageVariantsResponse,
     WebUploadResponse,
 )
-from core.client_origin import WEB_ORIGINS
+from core.client_origin import WEB_ORIGINS, normalize_campaign
 from core.constants import PAYMENT_SYSTEMS_EXCLUDED
 from core.executor import run_io
 from database.models import (
+    AuditEvent,
     Key,
     User,
     WebBlock,
@@ -43,6 +57,7 @@ from database.models import (
 )
 from database.site_revision import bump_site_revision
 from database.web_layout import KNOWN_PAGE_SLUGS, find_block_locations
+from database.web_pack_settings import assign_block_ids, copied_variant_overrides, retained_variant_overrides
 from logger import logger
 
 
@@ -149,44 +164,27 @@ def _scrub_svg_element(elem) -> None:
             _scrub_svg_element(child)
 
 
-def _sanitize_svg_xml(data: bytes) -> bytes:
-    import xml.etree.ElementTree as ET
-
-    from defusedxml.ElementTree import fromstring
-
-    ET.register_namespace("", _SVG_NS)
-    ET.register_namespace("xlink", _XLINK_NS)
-    root = fromstring(data)
-    if _svg_local(root.tag) != "svg":
-        raise ValueError("not an svg root")
-    _scrub_svg_element(root)
-    return ET.tostring(root, encoding="utf-8")
-
-
-def _sanitize_svg_regex(data: bytes) -> bytes:
-    text = data.decode("utf-8", errors="replace")
-    text = re.sub(r"<script[^>]*>.*?</script>", "", text, flags=re.DOTALL | re.IGNORECASE)
-    text = re.sub(r"<style[^>]*>.*?</style>", "", text, flags=re.DOTALL | re.IGNORECASE)
-    text = re.sub(r"\bon\w+\s*=\s*[\"'][^\"']*[\"']", "", text, flags=re.IGNORECASE)
-    text = re.sub(r"\bon\w+\s*=\s*\S+", "", text, flags=re.IGNORECASE)
-    text = re.sub(r"(?:href|xlink:href)\s*=\s*[\"']\s*javascript:[^\"']*[\"']", "", text, flags=re.IGNORECASE)
-    text = re.sub(r"(?:href|xlink:href)\s*=\s*[\"']\s*data:\s*text/html[^\"']*[\"']", "", text, flags=re.IGNORECASE)
-    text = re.sub(r"(?:href|xlink:href)\s*=\s*[\"']\s*vbscript:[^\"']*[\"']", "", text, flags=re.IGNORECASE)
-    text = re.sub(r"<foreignObject[^>]*>.*?</foreignObject>", "", text, flags=re.DOTALL | re.IGNORECASE)
-    text = re.sub(r"<iframe[^>]*>.*?</iframe>", "", text, flags=re.DOTALL | re.IGNORECASE)
-    text = re.sub(r"<embed[^>]*>", "", text, flags=re.IGNORECASE)
-    text = re.sub(r"<object[^>]*>.*?</object>", "", text, flags=re.DOTALL | re.IGNORECASE)
-    return text.encode("utf-8")
-
-
 def _sanitize_svg(data: bytes) -> bytes:
+    """Очищает SVG и отклоняет файл, если безопасный разбор не удался."""
+    from xml.etree.ElementTree import register_namespace
+
+    from defusedxml.ElementTree import ParseError, fromstring, tostring
+    from defusedxml.common import DefusedXmlException
+
+    register_namespace("", _SVG_NS)
+    register_namespace("xlink", _XLINK_NS)
     try:
-        return _sanitize_svg_xml(data)
-    except Exception:
-        return _sanitize_svg_regex(data)
+        root = fromstring(data)
+        if _svg_local(root.tag) != "svg":
+            raise ValueError("Ожидался корневой элемент SVG")
+        _scrub_svg_element(root)
+        return tostring(root, encoding="utf-8")
+    except (DefusedXmlException, ParseError, ValueError, LookupError, RecursionError) as exc:
+        raise HTTPException(400, "Некорректный SVG-файл") from exc
 
 
 router = APIRouter(tags=["Web"])
+router.include_router(pack_assets_router)
 
 
 _ADMIN_ACTION_PHRASES = {
@@ -208,6 +206,10 @@ _ADMIN_ACTION_PHRASES = {
     "design.import_pack_zip": "импортировал набор архивом",
     "design.pack_settings": "изменил настройки набора",
     "design.rollback": "откатил оформление",
+    "design.backup": "создал резервную копию сайта",
+    "design.restore": "восстановил сайт из резервной копии",
+    "pack.update": "обновил набор и сохранил точку возврата",
+    "pack.restore": "восстановил код, настройки и оформление набора",
     "design.showcase": "переключил режим витрины",
     "blocks.import_pack": "импортировал блоки набора",
     "notify.rules.update": "изменил правила уведомлений",
@@ -330,8 +332,8 @@ async def _audit_web_admin(
             entity_id=entity_id,
             metadata=metadata,
         )
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.debug("[Site] Не удалось записать действие в журнал ({})", type(exc).__name__)
 
 
 class BlockLocationItem(BaseModel):
@@ -339,6 +341,10 @@ class BlockLocationItem(BaseModel):
     slug: str
     tab_group: str | None = None
     tab_id: str | None = None
+    screen_group: str | None = None
+    screen_id: str | None = None
+    pack_screen: str | None = None
+    presentation: str | None = None
 
 
 class BlockLocationsResponse(BaseModel):
@@ -388,44 +394,82 @@ def _variant_summary(row: WebPageVariant) -> WebPageVariantSummary:
     )
 
 
-@router.get("/api/web/pages", response_model=WebPagesListResponse)
+@router.get(
+    "/api/web/pages",
+    response_model=WebPagesListResponse,
+    description=(
+        "Список slug всех страниц сайта (для экспорта/импорта). "
+        "Включает известные страницы, даже если запись ещё не создана."
+    ),
+)
 async def list_web_pages(
     session: AsyncSession = Depends(get_session),
 ):
-    """Список slug всех страниц сайта (для экспорта/импорта). Включает известные страницы, даже если запись ещё не создана."""
+    """Возвращает slug страниц для обмена, включая известные страницы без записи в базе."""
     result = await session.execute(select(WebPage.slug).order_by(WebPage.slug))
     from_db = {row[0] for row in result.fetchall()}
     slugs = sorted(from_db | set(KNOWN_PAGE_SLUGS))
     return WebPagesListResponse(slugs=slugs)
 
 
-@router.get("/api/web/block-locations", response_model=BlockLocationsResponse)
+@router.get("/api/web/block-locations", response_model=BlockLocationsResponse, response_model_exclude_unset=True)
 async def get_block_locations(
-    types: str = Query(..., max_length=512),
+    request: Request,
+    types: str | None = Query(None, max_length=8192),
     session: AsyncSession = Depends(get_session),
+    intent: str | None = None,
+    ab: str | None = None,
+    screens: bool = False,
 ):
-    """Возвращает страницы и вкладки кабинета, на которых размещены указанные типы блоков."""
-    wanted = [item.strip() for item in types.split(",") if item.strip()][:20]
-    if not wanted:
-        return BlockLocationsResponse(locations=[])
-
+    """Находит опубликованный адрес по назначению или типам блоков."""
     from core.redis_cache import cache_get, cache_key, cache_set
     from database.site_revision import get_site_revision
+    from database.web_layout import find_navigation_locations, is_navigation_intent
 
-    rev = await get_site_revision(session)
-    ckey = cache_key("web_block_locations", ",".join(sorted(wanted)), rev)
-    cached = await cache_get(ckey)
-    if isinstance(cached, dict):
-        return BlockLocationsResponse.model_validate(cached)
+    if (types is None) == (intent is None):
+        raise HTTPException(422, "Передайте либо назначение, либо типы блоков")
+    bucket = (ab or "").strip().lower()
+    if bucket and not re.fullmatch("[a-z]", bucket):
+        raise HTTPException(422, "Некорректный вариант страницы")
+    ckey = None
+    if intent is not None:
+        if not is_navigation_intent(intent):
+            raise HTTPException(422, "Некорректное назначение")
+        if screens:
+            operations = await available_extension_refs(request.app)
+            locations = await find_navigation_locations(session, intent, ab_bucket=bucket, screen_operations=operations)
+        else:
+            locations = await find_navigation_locations(session, intent, ab_bucket=bucket)
+        locations = locations[:1]
+    else:
+        wanted = list(dict.fromkeys(item.strip() for item in (types or "").split(",") if item.strip()))
+        if not wanted:
+            return BlockLocationsResponse(locations=[])
+        rev = await get_site_revision(session)
+        digest = hashlib.sha256(",".join(wanted).encode()).hexdigest()
+        ckey = cache_key("web_block_locations_v2", session.info.get("site_schema", "primary"), digest, bucket, rev)
+        cached = await cache_get(ckey)
+        if isinstance(cached, dict):
+            return BlockLocationsResponse.model_validate(cached)
+        locations = await find_block_locations(session, wanted, ab_bucket=bucket)
 
-    locations = await find_block_locations(session, wanted)
     response = BlockLocationsResponse(
         locations=[
-            BlockLocationItem(type=item.type, slug=item.slug, tab_group=item.tab_group, tab_id=item.tab_id)
+            BlockLocationItem(
+                type=item.type,
+                slug=item.slug,
+                tab_group=item.tab_group,
+                tab_id=item.tab_id,
+                screen_group=item.screen_group,
+                screen_id=item.screen_id,
+                **({"pack_screen": item.pack_screen} if item.pack_screen else {}),
+                **({"presentation": item.presentation} if item.presentation else {}),
+            )
             for item in locations
         ]
     )
-    await cache_set(ckey, response.model_dump(mode="json"), 300)
+    if ckey:
+        await cache_set(ckey, response.model_dump(mode="json", exclude_unset=True), 300)
     return response
 
 
@@ -491,7 +535,11 @@ async def delete_web_page(
         changed = False
         new_nodes = []
         for node in nodes:
-            if isinstance(node, dict) and (node.get("page_slug") == slug or node.get("pageSlug") == slug):
+            if (
+                isinstance(node, dict)
+                and node.get("type") != "pack"
+                and (node.get("page_slug") == slug or node.get("pageSlug") == slug)
+            ):
                 node = dict(node)
                 if node.get("page_slug") == slug:
                     node["page_slug"] = None
@@ -657,6 +705,47 @@ def _generate_variant_key(existing_keys: set[str], requested_key: str | None, re
         suffix += 1
 
 
+async def _standalone_tariffs(session: AsyncSession, page: WebPageResponse) -> WebPageResponse:
+    """Подставляет родные блоки старого дизайна Halo без изменения сохранённой страницы."""
+    if page.slug != "tariffs" or [b.type for b in page.blocks] != ["title", "defaultTariffsGrid", "defaultCtaBanner"]:
+        return page
+    title, grid, banner = page.blocks
+    if (
+        title.data.get("anchor") != "tariffs"
+        or grid.data.get("ctaFlowId") != "guest-purchase"
+        or banner.data.get("ctaFlowId") != "trial"
+    ):
+        return page
+    from services.web.packs import installed_pack_block_types
+
+    installed = await run_io(installed_pack_block_types)
+    native = {"haloTariffBuilder", "haloTrialCta"}
+    if not native.issubset(installed.get("halo", {}).get("types", [])):
+        return page
+    if any({grid.type, banner.type}.intersection(pack["types"]) for pack in installed.values()):
+        return page
+    landing = await session.scalars(
+        select(WebPageVariantBlock.type)
+        .join(WebPageVariant, WebPageVariant.id == WebPageVariantBlock.variant_id)
+        .where(
+            WebPageVariant.page_slug == "landing",
+            WebPageVariant.is_active.is_(True),
+            WebPageVariantBlock.type.in_(native),
+        )
+    )
+    if not native.issubset(landing):
+        return page
+    trial_data = dict(banner.data)
+    if trial_data.get("ctaLabel"):
+        trial_data.setdefault("submitLabel", trial_data["ctaLabel"])
+    blocks = [
+        title,
+        grid.model_copy(update={"type": "haloTariffBuilder"}),
+        banner.model_copy(update={"type": "haloTrialCta", "data": trial_data}),
+    ]
+    return page.model_copy(update={"blocks": blocks})
+
+
 @router.get("/api/web/pages/{slug}", response_model=WebPageResponse)
 async def get_web_page(
     slug: str,
@@ -670,14 +759,14 @@ async def get_web_page(
     from database.site_revision import get_site_revision
 
     rev = await get_site_revision(session)
-    ckey = cache_key("web_page", slug, variant or "", ab or "", rev)
+    ckey = cache_key("web_page", session.info.get("site_schema", "primary"), slug, variant or "", ab or "", rev)
     cached = await cache_get(ckey)
     if isinstance(cached, dict):
-        return WebPageResponse.model_validate(cached)
+        return await _standalone_tariffs(session, WebPageResponse.model_validate(cached))
     current, variants = await _resolve_variant(session, slug, variant, ab_bucket=ab)
     response = await _build_page_response(session, slug, current, variants)
     await cache_set(ckey, response.model_dump(mode="json"), 300)
-    return response
+    return await _standalone_tariffs(session, response)
 
 
 class WebNotifyRulesPayload(BaseModel):
@@ -702,7 +791,7 @@ async def get_web_notify_rules(
     identity=Depends(verify_identity_designer),
 ):
     """Свои уведомления сайта: правила, которые админ задал в облаке оформления."""
-    from services.web_notify_rules import load_rules
+    from services.web.notify_rules import load_rules
 
     return {"rules": await load_rules(session)}
 
@@ -714,7 +803,7 @@ async def update_web_notify_rules(
     identity=Depends(verify_identity_designer),
 ):
     """Сохраняет правила своих уведомлений."""
-    from services.web_notify_rules import save_rules
+    from services.web.notify_rules import save_rules
 
     rules = await save_rules(session, body.rules)
     await _audit_web_admin(
@@ -735,7 +824,7 @@ async def apply_web_notify_rules(
 ):
     """Прогоняет правила своих уведомлений для текущего клиента: вызывается страницей при открытии."""
     from database import identities as idb
-    from services.web_notify_rules import apply_rules_on_login
+    from services.web.notify_rules import apply_rules_on_login
 
     user_id = await idb.ensure_billing_user_for_identity(session, identity)
     keys_count = await session.scalar(select(func.count()).select_from(Key).where(Key.user_id == user_id))
@@ -751,20 +840,27 @@ async def apply_web_notify_rules(
     return {"fired": fired}
 
 
-@router.get("/api/web/pages/{slug}/theme", response_model=WebPageThemeResponse)
+@router.get(
+    "/api/web/pages/{slug}/theme",
+    response_model=WebPageThemeResponse,
+    description=(
+        "Возвращает только theme tokens страницы (без блоков/вариантов). "
+        "Используется для fallback-темы cabinet-страниц."
+    ),
+)
 async def get_web_page_theme(
     slug: str,
     variant: str | None = Query(default=None),
     session: AsyncSession = Depends(get_session),
 ):
-    """Возвращает только theme tokens страницы (без блоков/вариантов). Используется для fallback-темы cabinet-страниц."""
+    """Возвращает токены темы страницы для резервного оформления кабинета."""
     if not slug or len(slug) > 64 or not _SLUG_RE.match(slug):
         raise HTTPException(400, "Некорректный slug страницы")
     from core.redis_cache import cache_get, cache_key, cache_set
     from database.site_revision import get_site_revision
 
     rev = await get_site_revision(session)
-    ckey = cache_key("web_page", "theme", slug, variant or "", rev)
+    ckey = cache_key("web_page", session.info.get("site_schema", "primary"), "theme", slug, variant or "", rev)
     cached = await cache_get(ckey)
     if isinstance(cached, dict):
         return WebPageThemeResponse.model_validate(cached)
@@ -974,20 +1070,59 @@ async def set_pwa_icon(
     return {"url": url or None}
 
 
+async def _check_navigation(
+    request: Request, session: AsyncSession, slug: str, blocks: list[dict], theme_tokens: dict, bucket: int = 0
+) -> None:
+    """Предупреждает редактор о неоднозначных адресах перед публикацией."""
+    from database.web_layout import preview_navigation_conflicts
+
+    conflicts = await preview_navigation_conflicts(
+        session,
+        slug,
+        blocks,
+        theme_tokens=theme_tokens,
+        ab_bucket=chr(ord("a") + bucket),
+        screen_operations=await available_extension_refs(request.app),
+    )
+    if conflicts:
+        raise HTTPException(
+            409,
+            detail={
+                "code": "navigation_conflict",
+                "message": "Несколько адресов претендуют на одно назначение",
+                "conflicts": conflicts,
+            },
+        )
+
+
 @router.put("/api/web/pages/{slug}")
 async def update_web_page(
+    request: Request,
     slug: str,
     body: WebPageUpdate,
     variant: str | None = Query(default=None),
     minimal: bool = Query(default=False),
     session: AsyncSession = Depends(get_session),
     identity=Depends(verify_identity_designer),
+    check_navigation: bool = False,
 ):
-    current, _ = await _resolve_variant(session, slug, variant)
+    current, variants = await _resolve_variant(session, slug, variant)
+    if check_navigation and current.is_active:
+        theme = body.theme.tokens if body.theme is not None else current.theme_tokens
+        await _check_navigation(
+            request, session, slug, [block.model_dump() for block in body.blocks], theme, variants.index(current)
+        )
+    overrides = await session.scalar(
+        select(WebPageVariant.pack_overrides).where(WebPageVariant.id == current.id).with_for_update()
+    )
     previous_blocks_result = await session.execute(
         select(WebPageVariantBlock).where(WebPageVariantBlock.variant_id == current.id)
     )
-    previous_custom_element_configs = _custom_element_block_configs(previous_blocks_result.scalars().all())
+    previous_blocks = previous_blocks_result.scalars().all()
+    await assign_block_ids(session, previous_blocks, body.blocks)
+    if overrides:
+        current.pack_overrides = retained_variant_overrides(overrides, previous_blocks, body.blocks)
+    previous_custom_element_configs = _custom_element_block_configs(previous_blocks)
     next_custom_element_configs = _custom_element_block_configs(body.blocks)
     previous_custom_elements = {key: len(items) for key, items in previous_custom_element_configs.items()}
     next_custom_elements = {key: len(items) for key, items in next_custom_element_configs.items()}
@@ -1029,6 +1164,7 @@ async def update_web_page(
         total_replaced += replaced
         session.add(
             WebPageVariantBlock(
+                id=block.id,
                 variant_id=current.id,
                 order=block.order,
                 type=block.type,
@@ -1081,6 +1217,44 @@ async def update_web_page(
     return await _build_page_response(session, slug, refreshed_current, refreshed_variants)
 
 
+class RestoredPage(WebPageUpdate):
+    theme: WebTheme
+
+
+class WebRestoreRequest(BaseModel):
+    pages: dict[str, RestoredPage] = Field(min_length=1)
+    flows: list[FlowCreate] | None = None
+    current_slug: str | None = None
+
+
+@router.post(
+    "/api/web/pages/restore", response_model=WebPageResponse | None, dependencies=[Depends(track_restore_uploads)]
+)
+async def restore_web_pages(
+    request: Request,
+    body: WebRestoreRequest,
+    session: AsyncSession = Depends(get_session),
+    identity=Depends(verify_identity_designer),
+):
+    """Восстанавливает опубликованные варианты и сценарии в одной транзакции."""
+    if any(len(slug) > 64 or not _SLUG_RE.fullmatch(slug) for slug in body.pages):
+        raise HTTPException(422, "Недопустимый адрес страницы в резервной копии")
+    if body.flows is not None:
+        await restore_flows(session, body.flows)
+
+    existing = set(await session.scalars(select(WebPage.slug).where(WebPage.slug.in_(body.pages))))
+    current = None
+    for slug, page in sorted(body.pages.items()):
+        if slug not in existing:
+            await create_web_page(WebPageCreateBody(slug=slug), session, identity)
+        saved = await update_web_page(
+            request, slug, page, variant=None, minimal=slug != body.current_slug, session=session, identity=identity
+        )
+        if slug == body.current_slug:
+            current = saved
+    return current
+
+
 @router.get("/api/web/pages/{slug}/variants", response_model=WebPageVariantsResponse)
 async def get_web_page_variants(
     slug: str,
@@ -1095,7 +1269,7 @@ async def get_web_page_variants(
         from logger import logger
 
         logger.warning("[Site:Design] Не удалось разобрать варианты страницы «{}»: {}", slug, exc)
-        raise HTTPException(status_code=404, detail="Страница или вариант не найдены")
+        raise HTTPException(status_code=404, detail="Страница или вариант не найдены") from exc
     active = next((item for item in variants if item.is_active), current)
     return WebPageVariantsResponse(
         slug=slug,
@@ -1105,7 +1279,7 @@ async def get_web_page_variants(
     )
 
 
-@router.post("/api/web/pages/{slug}/variants", response_model=WebPageVariantsResponse)
+@router.post("/api/web/pages/{slug}/variants", response_model=WebPageVariantCreated, response_model_exclude_none=True)
 async def create_web_page_variant(
     slug: str,
     body: WebPageVariantCreate,
@@ -1119,20 +1293,26 @@ async def create_web_page_variant(
         raise HTTPException(400, "Вариант с таким ключом уже существует")
 
     variant_name = _normalize_variant_name(body.name, f"Вариант {len(variants) + 1}")
+    options = await session.scalar(
+        select(WebPageVariant.pack_overrides).where(WebPageVariant.id == source_variant.id).with_for_update(read=True)
+    )
+    source_blocks = await _get_variant_blocks(session, source_variant.id)
+    block_ids = {block.id: str(uuid.uuid4()) for block in source_blocks}
     new_variant = WebPageVariant(
         page_slug=slug,
         variant_key=variant_key,
         name=variant_name,
         is_active=False,
         theme_tokens=dict(source_variant.theme_tokens or {}),
+        pack_overrides=copied_variant_overrides(options, block_ids),
     )
     session.add(new_variant)
     await session.flush()
 
-    source_blocks = await _get_variant_blocks(session, source_variant.id)
     for block in source_blocks:
         session.add(
             WebPageVariantBlock(
+                id=block_ids[block.id],
                 variant_id=new_variant.id,
                 order=block.order,
                 type=block.type,
@@ -1146,23 +1326,29 @@ async def create_web_page_variant(
     )
 
     refreshed = await _list_variants(session, slug)
-    return WebPageVariantsResponse(
+    return WebPageVariantCreated(
         slug=slug,
         active_variant_key=next((item.variant_key for item in refreshed if item.is_active), DEFAULT_VARIANT_KEY),
         current_variant_key=new_variant.variant_key,
+        block_ids=block_ids if options and any(any(scopes) for scopes in options.values()) else None,
         variants=[_variant_summary(item) for item in refreshed],
     )
 
 
 @router.patch("/api/web/pages/{slug}/variants/{variant_key}", response_model=WebPageVariantsResponse)
 async def update_web_page_variant(
+    request: Request,
     slug: str,
     variant_key: str,
     body: WebPageVariantUpdate,
     session: AsyncSession = Depends(get_session),
     identity=Depends(verify_identity_designer),
+    check_navigation: bool = False,
 ):
     current, variants = await _resolve_variant(session, slug, variant_key)
+    if check_navigation and body.make_active is True:
+        blocks = await _get_variant_blocks(session, current.id)
+        await _check_navigation(request, session, slug, [block.model_dump() for block in blocks], current.theme_tokens)
     if body.name is not None:
         current.name = _normalize_variant_name(body.name, current.name or current.variant_key)
     if body.make_active is True:
@@ -1234,7 +1420,7 @@ async def delete_web_page_variant(
 
 @router.post("/api/web/upload", response_model=WebUploadResponse)
 async def upload_media(
-    file: UploadFile = File(...),
+    file: Annotated[UploadFile, File()],
     identity=Depends(verify_identity_designer),
 ):
     """Загружает изображение или видео для блоков сайта и возвращает локальный адрес."""
@@ -1254,16 +1440,13 @@ async def upload_media(
                 f"Тип файла ({file.content_type}) не соответствует расширению ({ext})",
             )
     UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
-    chunks: list[bytes] = []
-    size = 0
-    for chunk in file.file:
-        size += len(chunk)
-        if size > MAX_FILE_SIZE:
-            raise HTTPException(400, f"Размер файла не более {MAX_FILE_SIZE // (1024 * 1024)} МБ")
-        chunks.append(chunk)
+    file_data = await file.read(MAX_FILE_SIZE + 1)
+    if len(file_data) > MAX_FILE_SIZE:
+        raise HTTPException(413, f"Размер файла не более {MAX_FILE_SIZE // (1024 * 1024)} МБ")
+    if not file_data:
+        raise HTTPException(400, "Пустой файл")
     name = f"{uuid.uuid4().hex}{ext}"
     path = UPLOAD_DIR / name
-    file_data = b"".join(chunks)
     if ext == ".svg":
         file_data = _sanitize_svg(file_data)
     elif ext in _IMAGE_RESIZE_EXTENSIONS:
@@ -1313,8 +1496,8 @@ def _plugin_builder_token() -> str:
         token = str((WEB_CONFIG or {}).get("PLUGIN_BUILDER_TOKEN") or "").strip()
         if token:
             return token
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.debug("[Site] Не удалось получить настройки сборщика ({})", type(exc).__name__)
     try:
         from settings.config import PLUGIN_BUILDER_TOKEN
 
@@ -1527,8 +1710,8 @@ async def ingest_flow_events(
             raise HTTPException(status_code=429, detail="Too many events")
     except HTTPException:
         raise
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.debug("[Site] Не удалось проверить частоту событий аналитики ({})", type(exc).__name__)
     server_identity = await _identity_from_cookie(session, request)
     if server_identity is not None and getattr(server_identity, "is_admin", False):
         return {"ingested": 0}
@@ -1652,8 +1835,8 @@ async def ingest_page_views(
             raise HTTPException(status_code=429, detail="Too many events")
     except HTTPException:
         raise
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.debug("[Site] Не удалось проверить частоту запросов событий ({})", type(exc).__name__)
     server_identity = await _identity_from_cookie(session, request)
     if server_identity is not None and getattr(server_identity, "is_admin", False):
         return {"ingested": 0}
@@ -1670,9 +1853,12 @@ async def ingest_page_views(
             visitor_id=visitor_id,
             page_slug=page_slug,
             referrer=(str(raw.get("referrer"))[:255] if raw.get("referrer") else None),
+            tracking_code=normalize_campaign(raw.get("trackingCode")),
             utm_source=(str(raw.get("utmSource"))[:64] if raw.get("utmSource") else None),
             utm_medium=(str(raw.get("utmMedium"))[:64] if raw.get("utmMedium") else None),
             utm_campaign=(str(raw.get("utmCampaign"))[:64] if raw.get("utmCampaign") else None),
+            utm_content=(str(raw.get("utmContent"))[:64] if raw.get("utmContent") else None),
+            utm_term=(str(raw.get("utmTerm"))[:64] if raw.get("utmTerm") else None),
             device=(str(raw.get("device"))[:16] if raw.get("device") else None),
             locale=(str(raw.get("locale"))[:8] if raw.get("locale") else None),
             authenticated=server_authenticated,
@@ -1680,6 +1866,16 @@ async def ingest_page_views(
             ab_variant=(str(raw.get("abVariant"))[:16] if raw.get("abVariant") else None),
         )
         session.add(pv)
+        if server_identity is not None:
+            session.add(
+                AuditEvent(
+                    event_type="web_page_viewed",
+                    channel="api",
+                    actor_identity_id=server_identity.id,
+                    path_or_handler=page_slug,
+                    metadata_={"page_slug": page_slug, "origin": pv.source},
+                )
+            )
         created += 1
     return {"ingested": created}
 
@@ -2211,8 +2407,8 @@ def _error_signature(name: str, message: str, stack: str | None, url: str | None
             from urllib.parse import urlparse
 
             pathname = urlparse(url).path[:100]
-        except Exception:
-            pass
+        except ValueError:
+            pathname = ""
     key = f"{name}|{first_frame}|{pathname}|{message[:120]}"
     return hashlib.sha256(key.encode("utf-8")).hexdigest()[:32]
 
@@ -2234,7 +2430,7 @@ class ErrorReportIngest(BaseModel):
     message: str
     stack: str | None = None
     url: str | None = None
-    userAgent: str | None = None
+    user_agent: str | None = Field(default=None, alias="userAgent")
     tag: str | None = None
     context: dict | None = None
 
@@ -2256,8 +2452,8 @@ async def _alert_web_error(name: str, message: str, url: str | None, count: int,
                     fired = check_and_increment("web_err_new_alert:hour", _NEW_ERROR_ALERTS_PER_HOUR, 3600)
                 if fired > _NEW_ERROR_ALERTS_PER_HOUR:
                     return
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("[Site] Не удалось проверить частоту оповещений ({})", type(exc).__name__)
 
         head = "🆕 Новая ошибка сайта" if is_new else f"📈 Всплеск ошибки сайта (×{count})"
         parts = [head, f"{(name or 'Error')[:120]}: {(message or '')[:300]}"]
@@ -2293,8 +2489,8 @@ async def ingest_error_report(
             raise HTTPException(status_code=429, detail="Too many error reports")
     except HTTPException:
         raise
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.debug("[Site] Не удалось проверить частоту отчётов об ошибках ({})", type(exc).__name__)
 
     server_identity = await _identity_from_cookie(session, request)
     server_identity_id = getattr(server_identity, "id", None) if server_identity else None
@@ -2339,8 +2535,8 @@ async def ingest_error_report(
             raise HTTPException(status_code=429, detail="Too many distinct errors")
     except HTTPException:
         raise
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.debug("[Site] Не удалось проверить число уникальных ошибок ({})", type(exc).__name__)
 
     report = WebErrorReport(
         id=str(uuid.uuid4()),
@@ -2349,7 +2545,7 @@ async def ingest_error_report(
         error_message=body.message[:4000] if body.message else "",
         stack=body.stack[:16000] if body.stack else None,
         url=safe_url,
-        user_agent=body.userAgent[:500] if body.userAgent else None,
+        user_agent=body.user_agent[:500] if body.user_agent else None,
         tag=body.tag[:64] if body.tag else None,
         last_identity_id=server_identity_id[:36] if server_identity_id else None,
         last_context=safe_context,
@@ -2472,7 +2668,7 @@ async def install_default_design(
         await session.flush()
     except Exception as e:
         logger.exception("[Site:Design] Установка оформления по умолчанию сорвалась: %s", e)
-        raise HTTPException(status_code=500, detail=f"install_default_design: {type(e).__name__}: {e}")
+        raise HTTPException(status_code=500, detail=f"install_default_design: {type(e).__name__}: {e}") from e
     await bump_site_revision(session)
     await _audit_web_admin(session, _identity, "design.install_default", entity_type="site", entity_id="default")
     return {"ok": True, "seeded": seeded}
@@ -2516,8 +2712,53 @@ _PACK_BG_TASKS: set = set()
 _BUILTIN_DESIGN_PACK_IDS = ()
 
 
-@router.get("/api/web/packs/available")
-async def list_available_packs_route(fresh: bool = False, _identity=Depends(verify_identity_designer)):
+def _installed_design_pack(pack: str) -> bool:
+    """Сверяет прежнее имя с манифестом и файлами действующей установки."""
+    from services.web import packs as web_packs
+
+    try:
+        directory = web_packs.PACKS_DIR.resolve()
+        with web_packs._pack_lock(directory, shared=True):
+            root = directory / pack
+            path = root / web_packs.MANIFEST_NAME
+            if root.is_symlink() or path.is_symlink() or not path.is_file():
+                return False
+            manifest = web_packs.read_manifest(path)
+            if not manifest or manifest.get("id") != pack:
+                return False
+            entry = str(manifest.get("entry") or "").strip()
+            seed = str(manifest.get("seed") or "").strip()
+            if not entry and not seed:
+                return False
+            if not seed and (root / "seed.json").is_symlink():
+                return False
+            for name in (entry, seed):
+                if not name:
+                    continue
+                file = root / name.lstrip("/")
+                if file.resolve(strict=True) != file or not file.is_file():
+                    return False
+            return True
+    except (OSError, RuntimeError, ValueError):
+        return False
+
+
+async def _valid_design_pack_id(pack: str) -> bool:
+    """Для новых имён оставляет строгий формат, для старых требует установленный набор."""
+    from services.web.navigation import _OBJECT_KEYS
+    from services.web.packs import is_safe_pack_id
+
+    if pack in _OBJECT_KEYS or pack == "prototype":
+        return False
+    if _PACK_ID_RE.fullmatch(pack):
+        return True
+    if pack != pack.strip() or not is_safe_pack_id(pack) or pack.casefold() in _BUILTIN_PACK_IDS:
+        return False
+    return await run_io(_installed_design_pack, pack)
+
+
+@router.get("/api/web/packs/available", dependencies=[Depends(verify_identity_designer)])
+async def list_available_packs_route(session: Annotated[AsyncSession, Depends(get_session)], fresh: bool = False):
     """Возвращает доступные наборы и их версии."""
     import asyncio
 
@@ -2527,11 +2768,13 @@ async def list_available_packs_route(fresh: bool = False, _identity=Depends(veri
         get_entitled_packs,
         refresh_entitled_packs,
     )
-    from services.web_packs import (
+    from services.web.pack_releases import mark_previous_releases
+    from services.web.packs import (
         available_pack_version,
         installed_pack_version,
         is_newer_version,
         packs_dir,
+        previous_pack_version,
         read_manifest,
     )
 
@@ -2560,6 +2803,7 @@ async def list_available_packs_route(fresh: bool = False, _identity=Depends(veri
             "description": str(info.get("description") or ""),
             "installed": bool(local_version),
             "installedVersion": local_version,
+            "previousVersion": await run_io(previous_pack_version, pack_id) if local_version else "",
             "version": available_version,
             "updateAvailable": bool(
                 local_version and available_version and is_newer_version(available_version, local_version)
@@ -2579,6 +2823,7 @@ async def list_available_packs_route(fresh: bool = False, _identity=Depends(veri
         "description": str(default_info.get("description") or "Встроенный набор"),
         "installed": bool(default_local_version),
         "installedVersion": default_local_version,
+        "previousVersion": await run_io(previous_pack_version, "default") if default_local_version else "",
         "version": default_version,
         "updateAvailable": bool(
             default_local_version and default_version and is_newer_version(default_version, default_local_version)
@@ -2586,25 +2831,188 @@ async def list_available_packs_route(fresh: bool = False, _identity=Depends(veri
         "builtin": True,
     })
     packs.sort(key=lambda pack: str(pack.get("name") or pack["id"]).lower())
-    return {"packs": packs}
+    await mark_previous_releases(session, packs)
+    return {"packs": packs, "packCheckVersion": 1, "packReleaseVersion": 1}
 
 
-@router.post("/api/web/packs/install")
-async def install_pack_route(payload: dict, _identity=Depends(verify_identity_designer)):
-    """Устанавливает или обновляет доступный набор."""
+async def _check_pack_access(pack_id: str) -> None:
     from core.rpc import refresh_entitled_packs
-    from services.web_packs import download_and_install_pack
 
-    pack_id = str((payload or {}).get("pack_id") or "").strip()
     if not pack_id:
         raise HTTPException(status_code=400, detail="Не указан набор")
     if pack_id != "default" and pack_id not in await refresh_entitled_packs():
         raise HTTPException(status_code=403, detail="Доступ к набору не выдан")
 
-    result = await download_and_install_pack(pack_id)
+
+@router.post("/api/web/packs/check", dependencies=[Depends(verify_identity_designer)])
+async def check_pack_route(payload: dict, session: Annotated[AsyncSession, Depends(get_session)]):
+    """Проверяет доступную сборку и использование исчезающих блоков без установки."""
+    from database.web_default_seed import pack_block_usage
+    from services.web.packs import download_and_check_pack, is_safe_pack_id
+
+    pack_id = str(payload.get("pack_id") or "").strip()
+    if not is_safe_pack_id(pack_id):
+        raise HTTPException(status_code=400, detail="Некорректный идентификатор набора")
+    await _check_pack_access(pack_id)
+    if "release" in payload:
+        from services.web.pack_releases import check_release
+        from services.web.packs import PackRevisionConflictError
+
+        mode = payload["release"]
+        version = payload.get("version")
+        if mode not in ("update", "restore") or (mode == "restore" and (not isinstance(version, str) or not version)):
+            raise HTTPException(status_code=400, detail="Некорректный запрос проверки версии набора")
+        try:
+            report = await check_release(session, pack_id, restoring=mode == "restore", version=version or "")
+        except (PackRevisionConflictError, ValueError) as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+    else:
+        report = await download_and_check_pack(pack_id)
+    if report is None:
+        raise HTTPException(status_code=502, detail="Не удалось получить проверенный архив набора.")
+    report["packStateVersion"] = 1
+    if "release" not in payload and report["removedTypes"]:
+        usage = await pack_block_usage(session, report["removedTypes"])
+        report["usage"] = usage
+        if usage["blocks"]:
+            report["ok"] = False
+            report["issues"].append({
+                "code": "blocks_in_use",
+                "message": "Обновление убирает типы блоков, которые используются на страницах сайта.",
+            })
+    return report
+
+
+@router.post("/api/web/packs/install", dependencies=[Depends(verify_identity_designer)])
+async def install_pack_route(payload: dict):
+    """Устанавливает или обновляет доступный набор."""
+    from services.web.packs import PackRevisionConflictError, download_and_install_pack
+
+    pack_id = str(payload.get("pack_id") or "").strip()
+    await _check_pack_access(pack_id)
+    digest = payload.get("sha256")
+    if "sha256" in payload and (not isinstance(digest, str) or not re.fullmatch(r"[a-f0-9]{64}", digest)):
+        raise HTTPException(status_code=400, detail="Некорректная контрольная сумма набора")
+    try:
+        result = await download_and_install_pack(
+            pack_id, prepare=payload.get("prepare") is True, expected_sha256=digest
+        )
+    except PackRevisionConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     if not result.ok:
         raise HTTPException(status_code=400, detail=result.error or "Не удалось установить набор")
-    return {"ok": True, "pack_id": result.pack_id, "version": result.version}
+    response = {"ok": True, "pack_id": result.pack_id, "version": result.version}
+    if result.token:
+        response.update(token=result.token, manifest=result.manifest)
+    return response
+
+
+@router.post("/api/web/packs/rollback", dependencies=[Depends(verify_identity_designer)])
+async def prepare_pack_rollback_route(payload: dict):
+    """Готовит к проверке предыдущую локальную версию набора."""
+    from services.web.packs import discard_prepared_pack, prepare_previous_pack
+
+    pack_id = str(payload.get("pack_id") or "").strip()
+    await _check_pack_access(pack_id)
+    result = await run_io(prepare_previous_pack, pack_id)
+    if not result.ok:
+        raise HTTPException(status_code=409, detail=result.error or "Нет предыдущей версии набора")
+    if payload.get("version") and result.version != payload["version"]:
+        await run_io(discard_prepared_pack, pack_id, result.token)
+        raise HTTPException(status_code=409, detail="Версия для отката изменилась. Обновите список наборов.")
+    return {
+        "ok": True,
+        "pack_id": pack_id,
+        "version": result.version,
+        "token": result.token,
+        "manifest": result.manifest,
+    }
+
+
+@router.post("/api/web/packs/activate", dependencies=[Depends(verify_identity_designer)])
+async def activate_pack_route(payload: dict, session: Annotated[AsyncSession, Depends(get_session)]):
+    """Применяет проверенную вебом сборку, если она сохраняет используемые блоки."""
+    from database.web_default_seed import pack_block_usage
+    from services.web.packs import activate_prepared_pack, prepared_removed_types
+
+    pack_id = str(payload.get("pack_id") or "").strip()
+    token = str(payload.get("token") or "")
+    await _check_pack_access(pack_id)
+    if "release" in payload:
+        raise HTTPException(status_code=400, detail="Для совместного отката используйте activate-release")
+    removed = await run_io(prepared_removed_types, pack_id, token)
+    if removed:
+        usage = await pack_block_usage(session, removed)
+        if usage["blocks"]:
+            pages = ", ".join(usage["pages"])
+            raise HTTPException(
+                status_code=409,
+                detail=f"Обновление убирает типы блоков ({', '.join(removed)}), которые используются на страницах {pages}.",
+            )
+    result = await run_io(activate_prepared_pack, pack_id, token)
+    return _activation_response(result)
+
+
+def _activation_response(result) -> dict:
+    if not result.ok or not result.manifest:
+        raise HTTPException(status_code=409, detail=result.error or "Не удалось применить сборку")
+    return {
+        "ok": True,
+        "pack_id": result.pack_id,
+        "version": result.version,
+        "entry": result.manifest["entry"],
+        "installRevision": result.manifest["installRevision"],
+        "assetBase": result.manifest["assetBase"],
+    }
+
+
+@router.post("/api/web/packs/activate-release")
+async def activate_pack_release_route(
+    payload: dict,
+    session: Annotated[AsyncSession, Depends(get_session)],
+    identity: Annotated[object, Depends(verify_identity_designer)],
+):
+    """Фиксирует проверенную версию и точку возврата вместе с данными сайта."""
+    from services.web.pack_releases import apply_release
+    from services.web.packs import PackRevisionConflictError, is_safe_pack_id
+
+    pack_id = str(payload.get("pack_id") or "").strip()
+    token = payload.get("token")
+    release = payload.get("release")
+    mode = release.get("mode") if isinstance(release, dict) else None
+    fingerprint = release.get("fingerprint") if isinstance(release, dict) else None
+    if (
+        not is_safe_pack_id(pack_id)
+        or mode not in ("update", "restore")
+        or not isinstance(token, str)
+        or not re.fullmatch(r"[01][a-f0-9]{63}", token)
+        or not isinstance(fingerprint, str)
+        or not re.fullmatch(r"[a-f0-9]{64}", fingerprint)
+    ):
+        raise HTTPException(status_code=400, detail="Нужны подготовленная сборка и подтверждение проверки.")
+    await _check_pack_access(pack_id)
+
+    async def audit(metadata: dict) -> None:
+        await _audit_web_admin(
+            session, identity, f"pack.{mode}", entity_type="pack", entity_id=pack_id, metadata=metadata
+        )
+
+    try:
+        result = await apply_release(
+            session, pack_id, token, restoring=mode == "restore", fingerprint=fingerprint, audit=audit
+        )
+    except (PackRevisionConflictError, ValueError) as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    return {**_activation_response(result), "release": {"mode": mode, "fingerprint": fingerprint}}
+
+
+@router.post("/api/web/packs/discard", dependencies=[Depends(verify_identity_designer)])
+async def discard_pack_route(payload: dict):
+    """Снимает с проверки временную сборку."""
+    from services.web.packs import discard_prepared_pack
+
+    await run_io(discard_prepared_pack, str(payload.get("pack_id") or "").strip(), str(payload.get("token") or ""))
+    return {"ok": True}
 
 
 @router.post("/api/web/packs/uninstall")
@@ -2614,28 +3022,43 @@ async def uninstall_pack_route(
     _identity=Depends(verify_identity_designer),
 ):
     """Удаляет установленный набор с подтверждением, если его блоки используются."""
+    from database.models import WebPackRelease
     from database.web_default_seed import pack_block_usage
-    from services.web_packs import list_installed_packs, remove_pack
+    from services.web.packs import PackRevisionConflictError, installed_pack_revision, list_installed_packs, remove_pack
 
     pack_id = str((payload or {}).get("pack_id") or "").strip()
     force = bool((payload or {}).get("force"))
     if pack_id in _BUILTIN_PACK_IDS:
         raise HTTPException(status_code=400, detail="Встроенный набор удалить нельзя")
 
+    revision = installed_pack_revision(pack_id)
+    if force and payload.get("revision") is not None and payload["revision"] != revision:
+        raise HTTPException(status_code=409, detail="Набор изменился. Проверьте использование его блоков ещё раз.")
     manifest = next((m for m in list_installed_packs() if str(m.get("id") or "") == pack_id), None)
     usage = {"blocks": 0, "pages": []}
     if manifest is not None:
-        types = [str(item.get("type") or "") for item in (manifest.get("elements") or [])]
+        types = [str(item.get("type") or "") for item in (manifest.get("elements") or []) if isinstance(item, dict)]
         usage = await pack_block_usage(session, types)
     if usage["blocks"] > 0 and not force:
         return {
             "ok": False,
             "pack_id": pack_id,
             "needsConfirm": True,
+            "revision": revision,
             "usage": usage,
         }
 
-    if not remove_pack(pack_id):
+    from database.web_domains import assigned_hosts
+
+    if await assigned_hosts(session, pack_id):
+        raise HTTPException(409, "Набор назначен сайту. Сначала смените оформление в настройках сайтов")
+
+    await session.execute(delete(WebPackRelease).where(WebPackRelease.pack_id == pack_id))
+    try:
+        removed = await run_io(lambda: remove_pack(pack_id, expected_revision=revision))
+    except PackRevisionConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    if not removed:
         raise HTTPException(status_code=404, detail="Набор не установлен")
     return {"ok": True, "pack_id": pack_id, "usage": usage}
 
@@ -2647,7 +3070,7 @@ async def get_pack_settings(
     _identity=Depends(verify_identity_designer),
 ):
     """Значения собственных настроек набора: живут в теме лендинга, поэтому уезжают вместе с дизайном."""
-    if not _PACK_ID_RE.match(pack):
+    if not await _valid_design_pack_id(pack):
         raise HTTPException(status_code=400, detail="Некорректный id набора")
     current, _ = await _resolve_variant(session, "landing", None)
     tokens = dict(current.theme_tokens or {})
@@ -2658,6 +3081,52 @@ async def get_pack_settings(
 
 _PACK_SETTINGS_MAX_KEYS = 64
 _PACK_SETTINGS_MAX_VALUE_LEN = 2000
+_PACK_SETTINGS_MAX_LIST_ITEMS = 100
+_PACK_SETTINGS_MAX_LIST_BYTES = 128 * 1024
+
+
+def _pack_list_key(key: str) -> bool:
+    return (
+        isinstance(key, str)
+        and bool(re.fullmatch(r"[\w.-]{1,64}", key))
+        and all(part not in {"", "__proto__", "constructor", "prototype"} for part in key.split("."))
+    )
+
+
+def _pack_list_value(value: object, depth: int = 0, lists: int = 0) -> bool:
+    """Проверяет строки и два уровня списков, поддерживаемые редактором."""
+    if isinstance(value, list):
+        return (
+            depth < 4
+            and lists < 2
+            and len(value) <= _PACK_SETTINGS_MAX_LIST_ITEMS
+            and all(_pack_list_value(item, depth + 1, lists + 1) for item in value)
+        )
+    if isinstance(value, dict):
+        return (
+            depth < 4
+            and len(value) <= _PACK_SETTINGS_MAX_KEYS
+            and all(_pack_list_key(key) and _pack_list_value(item, depth + 1, lists) for key, item in value.items())
+        )
+    if isinstance(value, str):
+        return len(value) <= _PACK_SETTINGS_MAX_VALUE_LEN and "\x00" not in value
+    return value is None or isinstance(value, int | float | bool)
+
+
+def _check_pack_list_size(values: dict[str, object]) -> None:
+    """Ограничивает суммарный объём списков после слияния изменений."""
+    import json
+
+    lists = {key: value for key, value in values.items() if isinstance(value, list)}
+    encoder = json.JSONEncoder(ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+    size = 0
+    try:
+        for chunk in encoder.iterencode(lists):
+            size += len(chunk.encode("utf-8"))
+            if size > _PACK_SETTINGS_MAX_LIST_BYTES:
+                raise HTTPException(status_code=400, detail="Списки настроек набора превышают 128 КиБ")
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="Некорректное значение в списке настроек") from exc
 
 
 @router.post("/api/web/packs/{pack}/settings")
@@ -2667,17 +3136,33 @@ async def save_pack_settings(
     session: AsyncSession = Depends(get_session),
     _identity=Depends(verify_identity_designer),
 ):
-    """Пишет настройки набора в тему лендинга. Значения — только скаляры: набор объявляет поля сам."""
-    if not _PACK_ID_RE.match(pack):
+    """Сохраняет настройки набора в теме лендинга, включая списки при частичном обновлении."""
+    if not await _valid_design_pack_id(pack):
         raise HTTPException(status_code=400, detail="Некорректный id набора")
     raw = (payload or {}).get("values")
     if not isinstance(raw, dict):
         raise HTTPException(status_code=400, detail="Нужен объект values")
     if len(raw) > _PACK_SETTINGS_MAX_KEYS:
         raise HTTPException(status_code=400, detail=f"Не больше {_PACK_SETTINGS_MAX_KEYS} настроек у набора")
+    changed_keys = payload.get("changedKeys")
+    if changed_keys is not None and (
+        not isinstance(changed_keys, list)
+        or len(changed_keys) > _PACK_SETTINGS_MAX_KEYS
+        or any(not isinstance(key, str) or not key or len(key) > 64 for key in changed_keys)
+    ):
+        raise HTTPException(status_code=400, detail="Некорректный список изменённых настроек")
     values: dict[str, object] = {}
     for key, value in raw.items():
+        if changed_keys is not None and key not in changed_keys:
+            continue
+        if changed_keys is not None and isinstance(value, list):
+            if not _pack_list_key(key) or not _pack_list_value(value):
+                raise HTTPException(status_code=400, detail="Некорректный список в настройках набора")
+            values[key] = value
+            continue
         if not isinstance(value, str | int | float | bool) and value is not None:
+            if changed_keys is not None:
+                raise HTTPException(status_code=400, detail=f"Недопустимый тип значения настройки «{key}»")
             continue
         if isinstance(value, str) and len(value) > _PACK_SETTINGS_MAX_VALUE_LEN:
             raise HTTPException(
@@ -2686,15 +3171,71 @@ async def save_pack_settings(
             )
         values[str(key)[:64]] = value
     current, _ = await _resolve_variant(session, "landing", None)
+    await session.refresh(current, attribute_names=["theme_tokens"], with_for_update=True)
     tokens = dict(current.theme_tokens or {})
     bucket = dict(tokens.get("packSettings") or {}) if isinstance(tokens.get("packSettings"), dict) else {}
+    if changed_keys is not None:
+        merged = dict(bucket[pack]) if isinstance(bucket.get(pack), dict) else {}
+        for key in changed_keys:
+            if key in values:
+                merged[key] = values[key]
+            else:
+                merged.pop(key, None)
+        if len(merged) > _PACK_SETTINGS_MAX_KEYS:
+            raise HTTPException(status_code=400, detail=f"Не больше {_PACK_SETTINGS_MAX_KEYS} настроек у набора")
+        if any(isinstance(value, list) for value in values.values()):
+            _check_pack_list_size(merged)
+        values = merged
     bucket[pack] = values
     tokens["packSettings"] = bucket
     current.theme_tokens = tokens
     await session.flush()
     await bump_site_revision(session)
     await _audit_web_admin(session, _identity, "design.pack_settings", entity_type="pack", entity_id=pack)
-    return {"ok": True, "pack": pack, "values": values}
+    return {"ok": True, "pack": pack, "values": values, "variant_key": current.variant_key}
+
+
+@router.get("/api/web/design/backups")
+async def design_backups(session: AsyncSession = Depends(get_session), _identity=Depends(verify_identity_designer)):
+    """Возвращает историю сохранённых конфигураций текущего сайта."""
+    from database.web_design_backups import MANUAL_LIMIT, list_backups
+
+    return {"items": await list_backups(session), "limit": MANUAL_LIMIT}
+
+
+@router.post("/api/web/design/backups")
+async def create_design_backup(
+    session: AsyncSession = Depends(get_session), _identity=Depends(verify_identity_designer)
+):
+    """Создаёт ручную копию сайта."""
+    from database.web_design_backups import create_backup
+
+    try:
+        backup_id = await create_backup(session)
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    await _audit_web_admin(session, _identity, "design.backup", entity_type="design", entity_id=backup_id)
+    return {"id": backup_id}
+
+
+@router.post("/api/web/design/backups/{backup_id}/restore")
+async def restore_design_backup(
+    backup_id: uuid.UUID,
+    session: AsyncSession = Depends(get_session),
+    _identity=Depends(verify_identity_designer),
+):
+    """Восстанавливает сайт и сохраняет возможность отменить действие."""
+    from database.web_design_backups import restore_backup
+
+    try:
+        await restore_backup(session, str(backup_id))
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail="Копия не найдена или уже заменена.") from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    await bump_site_revision(session, defer_cache=True)
+    await _audit_web_admin(session, _identity, "design.restore", entity_type="design", entity_id=str(backup_id))
+    return {"ok": True}
 
 
 @router.get("/api/web/design/snapshot")
@@ -2737,9 +3278,9 @@ async def design_rollback(
 @router.get("/api/web/packs/installed")
 async def list_installed_packs_route():
     """Возвращает публичные манифесты установленных наборов."""
-    from services.web_packs import list_installed_packs
+    from services.web.packs import list_installed_packs
 
-    return {"packs": list_installed_packs()}
+    return {"packs": await run_io(lambda: list_installed_packs(include_revision=True))}
 
 
 @router.get("/api/web/packs")
@@ -2766,7 +3307,7 @@ async def get_pack_design_status(
     _identity=Depends(verify_identity_designer),
 ):
     """Сохранён ли дизайн набора (для состояния кнопки «Установить»)."""
-    if not _PACK_ID_RE.match(pack):
+    if not await _valid_design_pack_id(pack):
         raise HTTPException(status_code=400, detail="Некорректный id набора")
     if pack == "default":
         return {"pack": pack, "saved": True, "builtin": True}
@@ -2801,7 +3342,7 @@ async def create_custom_pack(
         await session.flush()
     except Exception as e:
         logger.exception("[Site:Packs] Создание своего набора сорвалось: %s", e)
-        raise HTTPException(status_code=500, detail=f"create_custom_pack: {type(e).__name__}: {e}")
+        raise HTTPException(status_code=500, detail=f"create_custom_pack: {type(e).__name__}: {e}") from e
     await _audit_web_admin(session, _identity, "design.create_pack", entity_type="pack", entity_id=pack_id)
     return {"ok": True, "id": pack_id, "name": name}
 
@@ -2813,7 +3354,7 @@ async def capture_pack_design(
     _identity=Depends(verify_identity_designer),
 ):
     """Снимает текущий сайт и сохраняет как дизайн существующего набора (встроенного дизайн-пака)."""
-    if not _PACK_ID_RE.match(pack) or pack in {"default", "core"}:
+    if pack in _BUILTIN_PACK_IDS or not await _valid_design_pack_id(pack):
         raise HTTPException(status_code=400, detail="Нельзя сохранять для этого набора")
     from database.web_default_seed import capture_and_store_pack_design
 
@@ -2822,7 +3363,7 @@ async def capture_pack_design(
         await session.flush()
     except Exception as e:
         logger.exception("[Site:Packs] Снимок оформления набора не сделан: %s", e)
-        raise HTTPException(status_code=500, detail=f"capture_pack_design: {type(e).__name__}: {e}")
+        raise HTTPException(status_code=500, detail=f"capture_pack_design: {type(e).__name__}: {e}") from e
     await _audit_web_admin(session, _identity, "design.capture_pack", entity_type="pack", entity_id=pack)
     pages_count = sum(1 for k, v in site.items() if not k.startswith("_") and isinstance(v, list))
     return {"ok": True, "pack": pack, "pages": pages_count}
@@ -2838,7 +3379,7 @@ async def import_blocks_pack(
     try:
         body = await request.json()
     except Exception:
-        raise HTTPException(status_code=400, detail="Некорректный файл набора (ожидается JSON)")
+        raise HTTPException(status_code=400, detail="Некорректный файл набора (ожидается JSON)") from None
     if isinstance(body, list):
         blueprints = body
     elif isinstance(body, dict):
@@ -2895,17 +3436,16 @@ async def _merge_blueprints_into_landing(session: AsyncSession, blueprints: list
     by_slug: dict = {}
     for b in existing:
         if isinstance(b, dict) and b.get("slug"):
-            by_slug[str(b["slug"])] = b
+            by_slug[str(b["slug"]).strip()] = b
     added = 0
     for b in valid:
         slug = str(b["slug"]).strip()
+        b = {**b, "slug": slug}
         previous = by_slug.get(slug)
         if previous is None:
             added += 1
         else:
-            replacement = dict(b)
-            replacement["id"] = str(previous.get("id") or "").strip() or slug
-            b = replacement
+            b["id"] = str(previous.get("id") or "").strip() or slug
         by_slug[slug] = b
     tokens["customElementBlueprints"] = list(by_slug.values())
     cleaned_tokens, _replaced = migrate_json_data_uris(tokens)
@@ -2949,7 +3489,7 @@ async def _merge_wiring_into_landing(session: AsyncSession, wiring: dict) -> tup
 
 def _reject_supplied_pack_blocks(design: dict) -> None:
     """Набор, поставляемый с сайтом, не передаётся: его блоки не уезжают ни в файл, ни в чужой дизайн."""
-    from services.web_packs import installed_pack_block_types
+    from services.web.packs import installed_pack_block_types
 
     used: set[str] = set()
     for slug, blocks in design.items():
@@ -2994,6 +3534,16 @@ def _reject_supplied_pack_blocks(design: dict) -> None:
         )
 
 
+def _pack_download_header(name: str) -> str:
+    """Сохраняет Unicode в имени архива при передаче заголовка через HTTP."""
+    from urllib.parse import quote
+
+    stem = "".join(c for c in name if c.isalnum() or c in "-_") or "pack"
+    if stem.isascii():
+        return f'attachment; filename="{stem}.solopack.zip"'
+    return f"""attachment; filename="pack.solopack.zip"; filename*=UTF-8''{quote(stem)}.solopack.zip"""
+
+
 @router.get("/api/web/packs/export-current.zip")
 async def export_current_as_pack_zip(
     name: str = Query(default="Набор"),
@@ -3009,10 +3559,9 @@ async def export_current_as_pack_zip(
 
     from database.web_default_seed import capture_current_site
 
-    design = await capture_current_site(session)
+    design = await capture_current_site(session, active=True)
     _reject_supplied_pack_blocks(design)
-    current, _ = await _resolve_variant(session, "landing", None)
-    tokens = dict(current.theme_tokens or {})
+    tokens = design.get("_page_themes", {}).get("landing", {})
     blueprints = tokens.get("customElementBlueprints")
     blueprints = blueprints if isinstance(blueprints, list) else []
     safe_name = str(name or "Набор")
@@ -3028,11 +3577,10 @@ async def export_current_as_pack_zip(
         if isinstance(stored_wiring, dict) and stored_wiring:
             zf.writestr("wiring.json", _json.dumps(stored_wiring, ensure_ascii=False, indent=2))
     buf.seek(0)
-    fallback = "".join(c for c in safe_name if c.isalnum() or c in "-_") or "pack"
     return Response(
         content=buf.getvalue(),
         media_type="application/zip",
-        headers={"Content-Disposition": f'attachment; filename="{fallback}.solopack.zip"'},
+        headers={"Content-Disposition": _pack_download_header(safe_name)},
     )
 
 
@@ -3092,64 +3640,60 @@ async def export_elements_as_pack_zip(
         if wiring["screens"] or wiring["chrome"]:
             zf.writestr("wiring.json", _json.dumps(wiring, ensure_ascii=False, indent=2))
     buf.seek(0)
-    fallback = "".join(c for c in safe_name if c.isalnum() or c in "-_") or "pack"
     return Response(
         content=buf.getvalue(),
         media_type="application/zip",
-        headers={"Content-Disposition": f'attachment; filename="{fallback}.solopack.zip"'},
+        headers={"Content-Disposition": _pack_download_header(safe_name)},
     )
+
+
+@router.post("/api/web/packs/inspect-zip", dependencies=[Depends(verify_identity_designer)])
+async def inspect_pack_zip(session: Annotated[AsyncSession, Depends(get_session)], file: Annotated[UploadFile, File()]):
+    """Проверяет формат архива и будущие замены без установки."""
+    from api.shared.pack_exchange import exchange_impact, inspect_upload
+
+    pack = await run_io(inspect_upload, file)
+    impact = None
+    if pack.report["ok"] and pack.report["kind"] == "constructor":
+        impact = await exchange_impact(session, pack)
+    return {**pack.report, "impact": impact}
 
 
 @router.post("/api/web/packs/import-zip")
 async def import_pack_zip(
-    file: UploadFile = File(...),
-    session: AsyncSession = Depends(get_session),
-    _identity=Depends(verify_identity_designer),
+    file: Annotated[UploadFile, File()],
+    session: Annotated[AsyncSession, Depends(get_session)],
+    _identity: Annotated[object, Depends(verify_identity_designer)],
+    fingerprint: Annotated[str | None, Form()] = None,
+    revision: Annotated[str | None, Form()] = None,
 ):
-    """Добавляет набор из zip-архива: blocks.json → блоки в конструктор, design.json → устанавливаемый дизайн."""
-    import io
-    import json as _json
-    import zipfile
-
+    """Импортирует элементы и сохраняет дизайн конструктора после проверки архива."""
     from uuid import uuid4
 
+    from api.shared.pack_exchange import exchange_impact, inspect_upload
     from database.web_default_seed import store_pack_design
 
-    raw = await file.read()
-    try:
-        zf = zipfile.ZipFile(io.BytesIO(raw))
-    except Exception:
-        raise HTTPException(status_code=400, detail="Файл не является zip-архивом набора")
+    checked = fingerprint is not None or revision is not None
+    if checked and not all(re.fullmatch(r"[a-f0-9]{64}", value or "") for value in (fingerprint, revision)):
+        raise HTTPException(400, "Для подтверждения нужны контрольная сумма и ревизия проверки")
+    pack = await run_io(inspect_upload, file)
+    report = pack.report
+    if checked and report["fingerprint"] != fingerprint:
+        raise HTTPException(409, "Файл изменился. Проверьте архив ещё раз.")
+    if not report["ok"]:
+        raise HTTPException(400, report["issues"][0]["message"])
+    if report["kind"] == "catalog":
+        raise HTTPException(400, "Это набор из каталога. Откройте «Наборы» → «Каталог» и установите его оттуда.")
+    if checked:
+        impact = await exchange_impact(session, pack, lock=True)
+        if impact["revision"] != revision:
+            raise HTTPException(409, "Состав замен изменился. Проверьте архив ещё раз.")
 
-    names = set(zf.namelist())
-
-    def _read(cands: list[str]):
-        for n in cands:
-            if n in names:
-                try:
-                    return _json.loads(zf.read(n).decode("utf-8"))
-                except Exception:
-                    return None
-        return None
-
-    meta = _read(["meta.json", "pack.json"])
-    meta = meta if isinstance(meta, dict) else {}
-    wiring = _read(["wiring.json"])
-    wiring = wiring if isinstance(wiring, dict) else {}
-    blocks_doc = _read(["blocks.json", "blueprints.json"])
-    design = _read(["design.json", "site.json", "install.json"])
-    design = design if isinstance(design, dict) else {}
-
-    if isinstance(blocks_doc, dict):
-        blueprints = blocks_doc.get("blueprints")
-    else:
-        blueprints = blocks_doc
-    blueprints = blueprints if isinstance(blueprints, list) else []
-
-    base_name = (file.filename or "Набор").rsplit("/", 1)[-1]
-    base_name = base_name.rsplit(".", 1)[0].replace(".solopack", "")
-    name = str(meta.get("name") or base_name or "Импортированный набор").strip() or "Импортированный набор"
-    description = str(meta.get("description") or "").strip()
+    blueprints = pack.blueprints
+    wiring = pack.wiring
+    design = pack.design
+    name = report["name"]
+    description = report["description"]
 
     added_blocks = 0
     if blueprints:
@@ -3160,14 +3704,13 @@ async def import_pack_zip(
         added_screens, _linked = await _merge_wiring_into_landing(session, wiring)
 
     pack_id = ""
-    pages_count = 0
-    has_design = any(not k.startswith("_") and isinstance(v, list) for k, v in design.items())
+    pages_count = report["pages"]
+    has_design = pages_count > 0
     if has_design:
         pack_id = "c" + uuid4().hex[:20]
         await store_pack_design(
             session, pack_id, design, meta={"name": name, "description": description, "custom": True}
         )
-        pages_count = sum(1 for k, v in design.items() if not k.startswith("_") and isinstance(v, list))
 
     if not blueprints and not has_design and not wiring:
         raise HTTPException(status_code=400, detail="В архиве нет ни blocks.json, ни design.json")
@@ -3201,7 +3744,7 @@ async def import_pack_file(
     try:
         body = await request.json()
     except Exception:
-        raise HTTPException(status_code=400, detail="Некорректный файл набора (ожидается JSON)")
+        raise HTTPException(status_code=400, detail="Некорректный файл набора (ожидается JSON)") from None
     if not isinstance(body, dict):
         raise HTTPException(status_code=400, detail="Некорректный формат файла набора")
     meta = body.get("meta") if isinstance(body.get("meta"), dict) else {}
@@ -3242,7 +3785,7 @@ async def delete_custom_pack(
     _identity=Depends(verify_identity_designer),
 ):
     """Удаляет свой набор (встроенные удалять нельзя)."""
-    if not _PACK_ID_RE.match(pack) or pack in _BUILTIN_PACK_IDS:
+    if pack in _BUILTIN_PACK_IDS or not await _valid_design_pack_id(pack):
         raise HTTPException(status_code=400, detail="Нельзя удалить встроенный набор")
     from database.web_default_seed import delete_pack_design
 
@@ -3261,7 +3804,7 @@ async def install_pack_design_endpoint(
     _identity=Depends(verify_identity_designer),
 ):
     """Устанавливает (восстанавливает) дизайн набора. Для «default» — встроенный seed."""
-    if not _PACK_ID_RE.match(pack):
+    if not await _valid_design_pack_id(pack):
         raise HTTPException(status_code=400, detail="Некорректный id набора")
     try:
         if pack == "default":
@@ -3279,7 +3822,7 @@ async def install_pack_design_endpoint(
         raise
     except Exception as e:
         logger.exception("[Site:Packs] Установка оформления набора сорвалась: %s", e)
-        raise HTTPException(status_code=500, detail=f"install_pack_design: {type(e).__name__}: {e}")
+        raise HTTPException(status_code=500, detail=f"install_pack_design: {type(e).__name__}: {e}") from e
     await bump_site_revision(session)
     await _audit_web_admin(session, _identity, "design.install_pack", entity_type="pack", entity_id=pack)
     return {"ok": True, "pack": pack, "seeded": seeded}
@@ -3567,12 +4110,10 @@ async def set_web_maintenance(
     session: AsyncSession = Depends(get_session),
     identity=Depends(verify_identity_designer),
 ):
-    from core.settings.web_config import WEB_CONFIG, update_web_config
+    from core.settings.web_config import update_web_config
 
     enabled = bool((payload or {}).get("enabled"))
-    new_config = dict(WEB_CONFIG)
-    new_config["WEB_MAINTENANCE_MODE"] = enabled
-    await update_web_config(session, new_config)
+    await update_web_config(session, {"WEB_MAINTENANCE_MODE": enabled})
     return {"enabled": enabled}
 
 
@@ -3585,3 +4126,28 @@ async def web_node_status_admin(
     from services.remnawave_monitor import get_client_node_statuses
 
     return {"nodes": await get_client_node_statuses(session)}
+
+
+@router.get("/api/web/analytics/marketing")
+async def marketing_settings(
+    session: AsyncSession = Depends(get_session),
+    _identity=Depends(verify_identity_admin),
+):
+    from database.settings import get_setting
+
+    return MarketingSettings.model_validate(await get_setting(session, SETTING_KEY, {}))
+
+
+@router.post("/api/web/analytics/marketing")
+async def update_marketing_settings(
+    payload: MarketingSettings,
+    session: AsyncSession = Depends(get_session),
+    identity=Depends(verify_identity_admin),
+):
+    from database.settings import set_setting
+
+    await set_setting(
+        session, SETTING_KEY, payload.model_dump(by_alias=True), description="Аналитика и маркетинг сайта"
+    )
+    await _audit_web_admin(session, identity, "analytics.marketing", entity_type="site", entity_id="marketing")
+    return payload

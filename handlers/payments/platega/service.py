@@ -15,19 +15,20 @@ from core.bootstrap import PAYMENTS_CONFIG
 from database import add_payment, async_session_maker
 from database.access.resolution import TelegramId
 from database.payments import resolve_payment_creation_owner
-from services.payments.checkout_snapshot import capture_payment_checkout
 from database.users import get_user_language as _get_user_language
 from handlers.payments.keyboards import (
-    balance_fallback_kb,
     build_amounts_keyboard,
     parse_amount_from_callback,
     pay_keyboard,
     payment_options_for_user,
+    reject_payment_amount,
 )
 from handlers.utils import edit_or_send_message
 from logger import logger
+from services.payments.checkout_snapshot import capture_payment_checkout
 from services.payments.currency_rates import format_for_user, get_rub_rate, pick_currency, to_rub
-from services.payments.owner_refs import payment_owner_token
+from services.payments.limits import payment_limit_error
+from services.payments.owner_refs import payment_order_id, payment_owner_token
 from services.payments.payment_links import register_payment_creator
 from settings.buttons import (
     BACK,
@@ -57,13 +58,6 @@ router = Router()
 
 
 PLATEGA_API_URL = "https://app.platega.io/transaction/process"
-
-PLATEGA_MIN_AMOUNTS: dict[str, int] = {
-    "sbp": 10,
-    "cards": 10,
-    "int": 1,
-    "crypto": 1,
-}
 
 
 class ReplenishBalancePlatega(StatesGroup):
@@ -176,27 +170,27 @@ async def process_callback_pay_platega(
         )
 
 
-@router.callback_query(F.data == "pay_platega_sbp")
+@router.callback_query(F.data == "pay_platega_sbp", flags={"balance_topup": "checkout"})
 async def _pay_platega_sbp(cb: types.CallbackQuery, state: FSMContext, session: AsyncSession):
     await process_callback_pay_platega(cb, state, session, "sbp")
 
 
-@router.callback_query(F.data == "pay_platega_cards")
+@router.callback_query(F.data == "pay_platega_cards", flags={"balance_topup": "checkout"})
 async def _pay_platega_cards(cb: types.CallbackQuery, state: FSMContext, session: AsyncSession):
     await process_callback_pay_platega(cb, state, session, "cards")
 
 
-@router.callback_query(F.data == "pay_platega_int")
+@router.callback_query(F.data == "pay_platega_int", flags={"balance_topup": "checkout"})
 async def _pay_platega_int(cb: types.CallbackQuery, state: FSMContext, session: AsyncSession):
     await process_callback_pay_platega(cb, state, session, "int")
 
 
-@router.callback_query(F.data == "pay_platega_crypto")
+@router.callback_query(F.data == "pay_platega_crypto", flags={"balance_topup": "checkout"})
 async def _pay_platega_crypto(cb: types.CallbackQuery, state: FSMContext, session: AsyncSession):
     await process_callback_pay_platega(cb, state, session, "crypto")
 
 
-@router.callback_query(F.data.startswith("platega_custom_amount|"))
+@router.callback_query(F.data.startswith("platega_custom_amount|"), flags={"balance_topup": True})
 async def process_custom_amount_button(callback_query: types.CallbackQuery, state: FSMContext, session: AsyncSession):
     method_name = callback_query.data.split("|")[1]
     method = PLATEGA_METHODS.get(method_name)
@@ -220,7 +214,7 @@ async def process_custom_amount_button(callback_query: types.CallbackQuery, stat
     await state.set_state(ReplenishBalancePlatega.entering_custom_amount)
 
 
-@router.message(ReplenishBalancePlatega.entering_custom_amount)
+@router.message(ReplenishBalancePlatega.entering_custom_amount, flags={"balance_topup": True})
 async def handle_custom_amount_input(message: types.Message, state: FSMContext, session: AsyncSession):
     data = await state.get_data()
     method_name = data.get("platega_method")
@@ -242,18 +236,6 @@ async def handle_custom_amount_input(message: types.Message, state: FSMContext, 
         if user_amount <= 0:
             raise ValueError
 
-        min_amount = PLATEGA_MIN_AMOUNTS.get(method_name, 10)
-        if currency == "USD":
-            min_amount = 1
-        currency_symbol = "$" if currency == "USD" else "₽"
-
-        if user_amount < min_amount:
-            await edit_or_send_message(
-                target_message=message,
-                text=f"❌ Минимальная сумма для оплаты через Platega — {currency_symbol}{min_amount}.",
-                reply_markup=balance_fallback_kb(),
-            )
-            return
     except Exception:
         await edit_or_send_message(
             target_message=message,
@@ -269,6 +251,8 @@ async def handle_custom_amount_input(message: types.Message, state: FSMContext, 
         async with aiohttp.ClientSession(timeout=timeout) as session_http:
             amount_rub = int(await to_rub(user_amount, "USD", session=session_http))
 
+    if await reject_payment_amount(message, method["provider_key"], amount_rub):
+        return
     await state.update_data(amount=amount_rub)
     payment_url = await generate_platega_payment_link(amount_rub, TelegramId(message.from_user.id), method, session)
 
@@ -302,7 +286,8 @@ async def handle_custom_amount_input(message: types.Message, state: FSMContext, 
     F.data.startswith("platega_sbp_amount|")
     | F.data.startswith("platega_cards_amount|")
     | F.data.startswith("platega_int_amount|")
-    | F.data.startswith("platega_crypto_amount|")
+    | F.data.startswith("platega_crypto_amount|"),
+    flags={"balance_topup": True},
 )
 async def process_amount_selection(callback_query: types.CallbackQuery, state: FSMContext, session: AsyncSession):
     prefixes = ["platega_sbp", "platega_cards", "platega_int", "platega_crypto"]
@@ -315,7 +300,9 @@ async def process_amount_selection(callback_query: types.CallbackQuery, state: F
         )
         return
 
-    method_name = next((p.removeprefix("platega_") for p in prefixes if callback_query.data.startswith(f"{p}_amount|")), None)
+    method_name = next(
+        (p.removeprefix("platega_") for p in prefixes if callback_query.data.startswith(f"{p}_amount|")), None
+    )
     method = PLATEGA_METHODS.get(method_name) if method_name else None
 
     if not method or not _platega_method_enabled(method):
@@ -326,14 +313,7 @@ async def process_amount_selection(callback_query: types.CallbackQuery, state: F
         )
         return
 
-    min_amount = PLATEGA_MIN_AMOUNTS.get(method_name, 10)
-    if amount < min_amount:
-        symbol = "$" if method["currency"] == "USD" else "₽"
-        await edit_or_send_message(
-            target_message=callback_query.message,
-            text=f"❌ Минимальная сумма для оплаты через Platega — {symbol}{min_amount}.",
-            reply_markup=balance_fallback_kb(),
-        )
+    if await reject_payment_amount(callback_query.message, method["provider_key"], amount):
         return
 
     await state.update_data(amount=amount)
@@ -351,9 +331,7 @@ async def process_amount_selection(callback_query: types.CallbackQuery, state: F
 
     tg_id = TelegramId(callback_query.from_user.id)
     language_code = await _get_user_language(session, tg_id)
-    amount_text = await format_for_user(
-        session, tg_id, float(amount), language_code, force_currency=method["currency"]
-    )
+    amount_text = await format_for_user(session, tg_id, float(amount), language_code, force_currency=method["currency"])
 
     await edit_or_send_message(
         target_message=callback_query.message,
@@ -377,12 +355,23 @@ async def generate_platega_payment_link(
     tg_id: int,
     method: dict,
     session: AsyncSession | None = None,
+) -> str | None:
+    """Возвращает ссылку для кнопки оплаты в боте."""
+    invoice = await _create_platega_invoice(amount, tg_id, method, session)
+    return invoice[0] if invoice else None
+
+
+async def _create_platega_invoice(
+    amount: int,
+    tg_id: int,
+    method: dict,
+    session: AsyncSession | None,
     *,
-    payment_id: str | None = None,
     success_url: str | None = None,
     failure_url: str | None = None,
     metadata: dict | None = None,
-) -> str | None:
+) -> tuple[str, str] | None:
+    """Создаёт счёт и возвращает ссылку и сохранённый ID транзакции."""
     tg_id = await resolve_payment_creation_owner(session, tg_id)
     metadata = await capture_payment_checkout(session, tg_id, metadata)
     if not _platega_credentials_ok():
@@ -393,7 +382,7 @@ async def generate_platega_payment_link(
     payment_currency = str(method.get("payment_currency") or method.get("currency") or "RUB").upper()
     method_name = next((k for k, v in PLATEGA_METHODS.items() if v is method), None) or ""
 
-    unique_order_id = payment_id or f"plg_{int(time.time())}_{payment_owner_token(tg_id)}_{int(amount)}"
+    unique_order_id = payment_order_id(f"plg_{int(time.time())}_{payment_owner_token(tg_id)}_{int(amount)}", metadata)
 
     pending_metadata = dict(metadata or {})
     pending_metadata.setdefault("provider", "platega")
@@ -489,7 +478,7 @@ async def generate_platega_payment_link(
                     f"order_id={unique_order_id}, rub_amount={amount}, "
                     f"api_amount={api_amount} {payment_currency}, method={method_code}"
                 )
-                return payment_url
+                return payment_url, transaction_id
     except Exception as e:
         logger.error(f"[Platega] Ошибка создания платежа: {e}")
         return None
@@ -505,7 +494,6 @@ def _create_link_factory(method_name: str):
         failure_url: str | None,
         metadata: dict | None,
     ) -> tuple[str, str | None]:
-        tg_id = await resolve_payment_creation_owner(session, tg_id)
         method = PLATEGA_METHODS.get(method_name)
         if not method or not _platega_method_enabled(method):
             raise ValueError("Способ оплаты Platega недоступен")
@@ -514,25 +502,21 @@ def _create_link_factory(method_name: str):
         if amount_int <= 0:
             raise ValueError("Сумма должна быть больше нуля")
 
-        min_amount = PLATEGA_MIN_AMOUNTS.get(method_name, 10)
-        if amount_int < min_amount:
-            symbol = "$" if method["currency"] == "USD" else "₽"
-            raise ValueError(f"Минимальная сумма Platega — {symbol}{min_amount}")
+        if error := payment_limit_error(method["provider_key"], amount):
+            raise ValueError(error)
 
-        payment_id = f"plg_{int(time.time())}_{payment_owner_token(tg_id)}_{amount_int}"
-        url = await generate_platega_payment_link(
+        invoice = await _create_platega_invoice(
             amount_int,
             tg_id,
             method,
             session,
-            payment_id=payment_id,
             success_url=success_url,
             failure_url=failure_url,
             metadata=metadata,
         )
-        if not url:
+        if not invoice:
             raise ValueError("Не удалось создать платёж Platega")
-        return (url, payment_id)
+        return invoice
 
     return create_link
 

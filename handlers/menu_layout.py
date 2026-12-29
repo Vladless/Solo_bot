@@ -22,6 +22,7 @@ BUTTON_TITLES: dict[str, dict[str, str]] = {
         "instructions": "Инструкции",
         "modules": "Модули",
         "admin": "Админка",
+        "contests": "Розыгрыши",
         "back": "Назад",
     },
     KEY_MENU: {

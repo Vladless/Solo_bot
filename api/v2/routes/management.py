@@ -1,14 +1,16 @@
 import re
 
-from typing import Literal
+from datetime import UTC, datetime
+from typing import Annotated, Literal
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query
 from pydantic import BaseModel
-from sqlalchemy import distinct, exists, func, select, update
+from sqlalchemy import distinct, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from api.admin_permissions import require_admin_action
+from api.admin_permissions import admin_action_capabilities, require_admin_action
 from api.depends import get_session, verify_identity_admin, verify_identity_admin_short
+from api.shared import broadcast_schedules
 from api.shared.broadcast_admin import (
     BroadcastLaunchPayload,
     DomainChange,
@@ -17,34 +19,36 @@ from api.shared.broadcast_admin import (
     ScheduledBroadcastUpdatePayload,
     get_broadcast_bot,
     require_future_schedule,
-    resolve_update_payload,
     restart_bot_process,
 )
 from api.v2.schemas.audit import (
     AuditEventListResponse,
     AuditEventResponse,
+    CampaignAuditItem,
+    CampaignAuditPage,
 )
 from audit import drain_audit_redis_to_db, list_audit_events
 from core.bootstrap import MANAGEMENT_CONFIG
+from core.client_origin import WEB_ORIGINS
 from core.executor import spawn
 from core.redis_cache import cache_incr
 from core.settings.management_config import update_management_config
 from database import async_session_maker
-from database.models import Key, Server, User
+from database.audit import fetch_campaign_audit_page
+from database.models import Identity, Key, Server
 from database.scheduled_broadcasts import (
-    cancel_scheduled_broadcast,
     create_scheduled_broadcast,
-    get_scheduled_broadcast,
-    list_scheduled_broadcasts,
+    mark_scheduled_broadcast_cancelled,
     mark_scheduled_broadcast_failed,
     mark_scheduled_broadcast_sent,
     start_scheduled_broadcast,
-    update_scheduled_broadcast,
 )
 from filters.admin_actions import BULK_ACTION_PERMISSIONS
 from filters.permissions import (
+    PERM_ADS,
     PERM_KEY_CREATE,
     PERM_KEY_VIEW,
+    PERM_USERS,
 )
 from handlers.admin.sender.scheduled_service import (
     execute_broadcast_payload,
@@ -53,6 +57,7 @@ from handlers.admin.sender.scheduled_service import (
     scheduled_broadcast_to_dict,
 )
 from logger import logger
+from services.user_audit import campaign_event_destination, campaign_event_kind, campaign_event_label
 from utils.backup import backup_database
 
 
@@ -204,16 +209,9 @@ async def restore_trials(
     """Сбрасывает trial=0 у пользователей без ключей."""
     await require_admin_action(session, identity, PERM_KEY_CREATE)
     await _admin_rate_limit(identity, "restore_trials", max_calls=3, window_sec=300)
-    stmt = (
-        update(User)
-        .where(
-            User.trial == 1,
-            ~exists(select(Key.user_id).where(Key.user_id == User.id)),
-        )
-        .values(trial=0)
-    )
-    result = await session.execute(stmt)
-    return {"restored": result.rowcount or 0}
+    from services.trial_restore import restore_trials_without_keys
+
+    return {"restored": await restore_trials_without_keys(session)}
 
 
 @router.post("/backup")
@@ -289,6 +287,75 @@ async def get_audit_events_history(
     )
 
 
+@router.get("/campaign-audit", response_model=CampaignAuditPage)
+async def get_campaign_audit(
+    identity: Annotated[Identity, Depends(verify_identity_admin)],
+    session: Annotated[AsyncSession, Depends(get_session)],
+    source: Annotated[str | None, Query(min_length=1, max_length=64)] = None,
+    user_id: Annotated[int | None, Query(gt=0, le=2**63 - 1)] = None,
+    event: Literal["trial_issued", "purchase", "web_page_viewed", "utm_link_opened"] | None = None,
+    include_api_requests: bool = False,
+    before: datetime | None = None,
+    before_id: Annotated[int | None, Query(gt=0)] = None,
+    after: datetime | None = None,
+    after_id: Annotated[int | None, Query(gt=0)] = None,
+    limit: Annotated[int, Query(ge=1, le=100)] = 50,
+):
+    """Показывает сохранённые действия клиентов после присвоения рекламной метки."""
+    await require_admin_action(session, identity, PERM_ADS, PERM_USERS)
+    if (before is None) != (before_id is None) or (after is None) != (after_id is None):
+        raise HTTPException(422, "Для перехода между страницами нужны время и ID события")
+    if before is not None and after is not None:
+        raise HTTPException(422, "Укажите только одно направление просмотра")
+    if before is not None and before.tzinfo is not None:
+        before = before.astimezone(UTC).replace(tzinfo=None)
+    if after is not None and after.tzinfo is not None:
+        after = after.astimezone(UTC).replace(tzinfo=None)
+    rows = await fetch_campaign_audit_page(
+        session,
+        source=source,
+        user_id=user_id,
+        event_filter=event,
+        before=before,
+        before_id=before_id,
+        after=after,
+        after_id=after_id,
+        include_api_requests=include_api_requests,
+        limit=limit,
+    )
+    items = []
+    page = rows[:limit]
+    for row in reversed(page) if after is not None else page:
+        name = " ".join(part for part in (row.first_name, row.last_name) if part)
+        channel = row.channel
+        if row.event_type in ("web_page_viewed", "trial_issued") and row.details.get("origin") in WEB_ORIGINS:
+            channel = row.details["origin"]
+        elif row.event_type == "admin_user_source_assigned":
+            channel = "admin"
+        items.append(
+            CampaignAuditItem(
+                id=row.id,
+                user_id=row.user_id,
+                client_name=name or (f"@{row.username}" if row.username else f"#{row.user_id}"),
+                source_code=row.source_code,
+                source_name=row.source_name,
+                kind=f"audit_{campaign_event_kind(row.event_type, row.path_or_handler)}",
+                label=campaign_event_label(row.event_type, row.path_or_handler, row.details),
+                destination=campaign_event_destination(row.event_type, row.details),
+                channel=channel,
+                result=row.result,
+                created_at=row.created_at.replace(tzinfo=UTC),
+            )
+        )
+    capabilities = await admin_action_capabilities(session, identity, {"profile": (PERM_KEY_VIEW,)})
+    return CampaignAuditPage(
+        items=items,
+        has_next=after is not None or len(rows) > limit,
+        has_previous=before is not None or (after is not None and len(rows) > limit),
+        can_open_profile=capabilities["profile"],
+    )
+
+
 @router.post("/audit-drain")
 async def post_audit_drain(identity=Depends(verify_identity_admin_short)):
     """Выгружает буфер аудита из Redis в БД. Для вызова по крону (например 0 0 * * * в 00:00)."""
@@ -304,6 +371,7 @@ async def post_audit_drain(identity=Depends(verify_identity_admin_short)):
 async def launch_broadcast(
     payload: BroadcastLaunchPayload,
     identity=Depends(verify_identity_admin_short),
+    background: bool = False,
 ):
     """Запуск рассылки по выбранной аудитории. Сессия БД не держится на время рассылки."""
     await _admin_rate_limit(identity, "broadcast", max_calls=5, window_sec=300)
@@ -312,13 +380,18 @@ async def launch_broadcast(
             send_to=payload.send_to,
             text=payload.text,
             photo=payload.photo,
-            cluster_name=payload.cluster_name,
+            cluster_name=payload.audience_value,
             workers=payload.workers,
             messages_per_second=payload.messages_per_second,
             channel=payload.channel,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if getattr(payload, "_approved_audience", None):
+        prepared["approved_audience"] = payload._approved_audience
+    prepared["created_by_tg_id"] = getattr(identity, "tg_id", None)
+    if background:
+        return await execute_broadcast_payload(prepared, bot=get_broadcast_bot(), background=True)
     return await execute_broadcast_payload(prepared, bot=get_broadcast_bot())
 
 
@@ -333,7 +406,7 @@ async def create_broadcast_schedule(
             send_to=payload.send_to,
             text=payload.text,
             photo=payload.photo,
-            cluster_name=payload.cluster_name,
+            cluster_name=payload.audience_value,
             workers=payload.workers,
             messages_per_second=payload.messages_per_second,
             channel=payload.channel,
@@ -364,9 +437,7 @@ async def list_broadcast_schedules(
     limit: int = Query(20, ge=1, le=100),
     offset: int = Query(0, ge=0),
 ):
-    statuses = [item.strip() for item in (status or "").split(",") if item.strip()] or None
-    items = await list_scheduled_broadcasts(session, statuses=statuses, limit=limit, offset=offset)
-    return {"items": [scheduled_broadcast_to_dict(item) for item in items], "limit": limit, "offset": offset}
+    return await broadcast_schedules.list_schedules(session, status, limit, offset)
 
 
 @router.get("/broadcast/scheduled/{broadcast_id}")
@@ -375,10 +446,7 @@ async def get_broadcast_schedule(
     identity=Depends(verify_identity_admin),
     session: AsyncSession = Depends(get_session),
 ):
-    item = await get_scheduled_broadcast(session, broadcast_id)
-    if item is None:
-        raise HTTPException(status_code=404, detail="Scheduled broadcast not found")
-    return {"item": scheduled_broadcast_to_dict(item)}
+    return await broadcast_schedules.get_schedule(session, broadcast_id)
 
 
 @router.patch("/broadcast/scheduled/{broadcast_id}")
@@ -388,17 +456,7 @@ async def update_broadcast_schedule(
     identity=Depends(verify_identity_admin_short),
     session: AsyncSession = Depends(get_session),
 ):
-    current = await get_scheduled_broadcast(session, broadcast_id)
-    if current is None:
-        raise HTTPException(status_code=404, detail="Scheduled broadcast not found")
-    try:
-        values = resolve_update_payload(payload, current)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    updated = await update_scheduled_broadcast(session, broadcast_id, **values)
-    if updated is None:
-        raise HTTPException(status_code=409, detail="Scheduled broadcast can no longer be edited")
-    return {"success": True, "item": scheduled_broadcast_to_dict(updated)}
+    return await broadcast_schedules.update_schedule(session, broadcast_id, payload)
 
 
 @router.post("/broadcast/scheduled/{broadcast_id}/cancel")
@@ -407,10 +465,7 @@ async def cancel_broadcast_schedule(
     identity=Depends(verify_identity_admin_short),
     session: AsyncSession = Depends(get_session),
 ):
-    item = await cancel_scheduled_broadcast(session, broadcast_id)
-    if item is None:
-        raise HTTPException(status_code=409, detail="Scheduled broadcast can no longer be cancelled")
-    return {"success": True, "item": scheduled_broadcast_to_dict(item)}
+    return await broadcast_schedules.cancel_schedule(session, broadcast_id)
 
 
 @router.post("/broadcast/scheduled/{broadcast_id}/send-now")
@@ -423,14 +478,29 @@ async def send_broadcast_schedule_now(
     item = await start_scheduled_broadcast(session, broadcast_id)
     if item is None:
         raise HTTPException(status_code=409, detail="Scheduled broadcast can no longer be sent now")
+    await session.commit()
     try:
         result = await execute_scheduled_broadcast(item, bot=get_broadcast_bot())
     except Exception as exc:
         logger.error("[Site:Broadcast] Немедленная отправка рассылки {} не удалась: {}", broadcast_id, exc)
-        await mark_scheduled_broadcast_failed(session, broadcast_id, str(exc))
+        await mark_scheduled_broadcast_failed(
+            session, broadcast_id, str(exc), worker_token=getattr(item, "worker_token", None)
+        )
+        await session.commit()
         raise HTTPException(status_code=500, detail="Ошибка при выполнении рассылки") from exc
-    if result.get("success"):
-        item = await mark_scheduled_broadcast_sent(session, broadcast_id, result)
+    if result.get("stopped"):
+        item = await mark_scheduled_broadcast_cancelled(
+            session, broadcast_id, result, worker_token=getattr(item, "worker_token", None)
+        )
+    elif result.get("success"):
+        item = await mark_scheduled_broadcast_sent(
+            session, broadcast_id, result, worker_token=getattr(item, "worker_token", None)
+        )
     else:
-        item = await mark_scheduled_broadcast_failed(session, broadcast_id, result.get("message", "Broadcast failed"))
+        item = await mark_scheduled_broadcast_failed(
+            session,
+            broadcast_id,
+            result.get("message", "Broadcast failed"),
+            worker_token=getattr(item, "worker_token", None),
+        )
     return {"success": bool(result.get("success")), "item": scheduled_broadcast_to_dict(item), "result": result}

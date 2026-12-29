@@ -3,7 +3,7 @@ import re
 from fastapi import APIRouter, Depends, HTTPException, Path, Request, Response
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel
-from sqlalchemy import String, func, select
+from sqlalchemy import ColumnElement, String, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from api.depends import (
@@ -30,12 +30,11 @@ from api.v2.schemas.web_public import (
     AccountSummaryResponse,
 )
 from database import (
-    get_balance,
-    get_keys,
-    get_trial,
+    get_balance_trial_key_count,
     identities as idb,
     identity_sessions as idsess,
 )
+from database.access.resolution import UserId
 from database.models import (
     CouponUsage,
     Gift,
@@ -47,8 +46,11 @@ from database.models import (
     WebNotification,
 )
 from database.referrals import get_referral_stats
-from database.web_notifications import count_unread_for_identity
+from database.timestamps import utc_now_naive
+from database.web_notifications import count_unread_for_identity, notification_text
 from logger import logger
+from services.formatting import cashback_history_purpose
+from settings import texts
 from utils.referral_codes import encode_referral_code
 
 
@@ -156,10 +158,8 @@ async def onboarding_complete(
     identity=Depends(verify_identity_token),
 ):
     """Отмечает, что админ прошёл/скипнул онбординг-тур."""
-    from datetime import datetime as _dt
-
     if identity.onboarding_completed_at is None:
-        identity.onboarding_completed_at = _dt.utcnow()
+        identity.onboarding_completed_at = utc_now_naive()
     return IdentityResponse.model_validate(identity)
 
 
@@ -184,14 +184,12 @@ async def onboarding_set_stage(
     identity=Depends(verify_identity_token),
 ):
     """Переводит админа на указанный этап онбординга."""
-    from datetime import datetime as _dt
-
     stage = str(body.get("stage") or "").strip()
     if stage not in _ONBOARDING_STAGES:
         raise HTTPException(status_code=400, detail="Неизвестный этап онбординга")
     identity.onboarding_stage = stage
     if stage == "done" and identity.onboarding_completed_at is None:
-        identity.onboarding_completed_at = _dt.utcnow()
+        identity.onboarding_completed_at = utc_now_naive()
     return IdentityResponse.model_validate(identity)
 
 
@@ -204,12 +202,9 @@ async def auth_summary(
     actor = get_request_actor(request)
     billing_user_id = actor.billing_user_id if actor and actor.billing_user_id is not None else None
     if billing_user_id is None:
-        try:
-            async with session.begin_nested():
-                billing_user_id = await idb.ensure_billing_user_for_identity(session, identity)
-        except Exception as exc:
-            logger.warning("[Site:Account] Не удалось определить клиента для сводки: {}", exc)
-            billing_user_id = None
+        billing_user_id = await idb.ensure_billing_user_for_identity(session, identity)
+
+    balance, trial_status, keys_total = await get_balance_trial_key_count(session, UserId(billing_user_id))
 
     async def _safe(factory, default):
         try:
@@ -219,18 +214,14 @@ async def auth_summary(
             logger.warning("[Site:Account] Сводка аккаунта собрана не полностью: {}", exc)
             return default
 
-    async def _count(model, *conds) -> int:
+    async def _count(model, *conds: ColumnElement[bool]) -> int:
         r = await session.execute(select(func.count()).select_from(model).where(*conds))
         return int(r.scalar_one() or 0)
 
-    balance = float(await _safe(lambda: get_balance(session, billing_user_id), 0.0) or 0.0)
-    trial_status = int(await _safe(lambda: get_trial(session, billing_user_id), 0) or 0)
-    keys = await _safe(lambda: get_keys(session, billing_user_id), None)
-    keys_total = len(keys) if keys else 0
     from core.redis_cache import cache_get, cache_key, cache_set
 
-    counters_key = cache_key("summary_counters", billing_user_id) if billing_user_id is not None else None
-    counters = await cache_get(counters_key) if counters_key else None
+    counters_key = cache_key("summary_counters", billing_user_id)
+    counters = await cache_get(counters_key)
     if not isinstance(counters, dict):
         gifts_sent = await _safe(lambda: _count(Gift, Gift.sender_user_id == billing_user_id), 0)
         gifts_claimed = await _safe(lambda: _count(GiftUsage, GiftUsage.user_id == billing_user_id), 0)
@@ -242,8 +233,7 @@ async def auth_summary(
             "coupons_used": int(coupons_used),
             "partner": partner,
         }
-        if counters_key:
-            await cache_set(counters_key, counters, 60)
+        await cache_set(counters_key, counters, 60)
     gifts_sent = counters["gifts_sent"]
     gifts_claimed = counters["gifts_claimed"]
     coupons_used = counters["coupons_used"]
@@ -257,7 +247,7 @@ async def auth_summary(
         linked_telegram=identity.tg_id is not None,
         created_at=identity.created_at.isoformat() if identity.created_at else None,
         password_set=bool(identity.password_set),
-        referral_code=encode_referral_code(int(billing_user_id)) if billing_user_id is not None else "",
+        referral_code=encode_referral_code(int(billing_user_id)),
         balance=balance,
         trial_status=int(trial_status),
         keys_total=keys_total,
@@ -295,6 +285,15 @@ class MyPaymentsResponse(BaseModel):
     payments: list[MyPaymentItem]
 
 
+def _payment_purpose(payment: Payment) -> str | None:
+    """Описывает операцию по сохранённым реквизитам."""
+    meta = payment.metadata_ if isinstance(payment.metadata_, dict) else {}
+    if payment.payment_system == "cashback":
+        return cashback_history_purpose(meta)
+    value = meta.get("purpose") or meta.get("description") or meta.get("tariff_name")
+    return str(value) if value is not None else None
+
+
 @router.get("/me/payments", response_model=MyPaymentsResponse)
 async def my_payments(
     request: Request,
@@ -322,12 +321,6 @@ async def my_payments(
     payments = rows.scalars().all()
     dated: list[tuple] = []
     for p in payments:
-        meta = p.metadata_ if isinstance(p.metadata_, dict) else None
-        purpose = None
-        if meta:
-            purpose = meta.get("purpose") or meta.get("description") or meta.get("tariff_name")
-            if purpose is not None:
-                purpose = str(purpose)
         dated.append((
             p.created_at,
             MyPaymentItem(
@@ -338,7 +331,7 @@ async def my_payments(
                 status=str(p.status or ""),
                 provider=str(p.payment_system or ""),
                 created_at=p.created_at.isoformat() if p.created_at else None,
-                purpose=purpose,
+                purpose=_payment_purpose(p),
             ),
         ))
 
@@ -427,12 +420,7 @@ async def get_my_payment_invoice(
     ).scalar_one_or_none()
     if payment is None:
         raise HTTPException(status_code=404, detail="Платёж не найден")
-    meta = payment.metadata_ if isinstance(payment.metadata_, dict) else {}
-    purpose = ""
-    if meta:
-        v = meta.get("purpose") or meta.get("description") or meta.get("tariff_name")
-        if v is not None:
-            purpose = str(v)
+    purpose = _payment_purpose(payment)
     created = payment.created_at.strftime("%d.%m.%Y %H:%M") if payment.created_at else "—"
     amount_value = float(payment.amount or 0)
     currency = str(payment.currency or "RUB").upper()
@@ -446,6 +434,9 @@ async def get_my_payment_invoice(
         else "ОТКЛОНЁН"
     )
     provider = str(payment.payment_system or "").upper() or "—"
+    if payment.payment_system == "cashback" and status_norm in {"completed", "success", "paid"}:
+        status_label = texts.CASHBACK_RECEIPT_STATUS
+        provider = texts.CASHBACK_RECEIPT_PROVIDER
     user_label = identity.email or (f"tg · {identity.tg_id}" if identity.tg_id else identity.id)
     payment_identifier = str(payment.payment_id).strip() if payment.payment_id else ""
     title_suffix = payment_identifier if payment_identifier else f"#{payment.id}"
@@ -621,17 +612,11 @@ async def my_search(
         .all()
     )
     for p in payments_rows:
-        meta = p.metadata_ if isinstance(p.metadata_, dict) else None
-        purpose = ""
-        if meta:
-            v = meta.get("purpose") or meta.get("description") or meta.get("tariff_name")
-            if v is not None:
-                purpose = str(v)
         amount_label = f"{float(p.amount or 0):,.0f} {(p.currency or 'RUB').upper()}"
         hits.append(
             AccountSearchHit(
                 kind="payment",
-                label=purpose or amount_label,
+                label=_payment_purpose(p) or amount_label,
                 sublabel=f"{(p.payment_system or '').upper()} · {amount_label}",
                 href="/dashboard",
                 meta=str(p.id),
@@ -657,8 +642,8 @@ async def my_search(
         hits.append(
             AccountSearchHit(
                 kind="notification",
-                label=str(n.title or "—"),
-                sublabel=(str(n.message or "")[:80]),
+                label=notification_text(n.title or "", stored=True) or "—",
+                sublabel=notification_text(n.message or "", stored=True)[:80],
                 href="/dashboard/notifications",
                 meta=str(n.id),
             )

@@ -45,6 +45,8 @@ export function DefaultTariffPanelBlockView({ block, context, editMode }: TypedB
     renameBusy,
     renameError,
     connectLink,
+    canConnect,
+    missingPage,
     keyTitle,
     startRename,
     saveRename,
@@ -68,6 +70,7 @@ export function DefaultTariffPanelBlockView({ block, context, editMode }: TypedB
     primaryLabelDisplay,
     onRenewClick,
     panelMode,
+    isBuying,
     screenFlip,
     revealRef,
     panelModeFadeClass,
@@ -84,6 +87,7 @@ export function DefaultTariffPanelBlockView({ block, context, editMode }: TypedB
     switchListLoading,
     switchLoadedFade,
     switchSortedTariffs,
+    carousel,
     switchPaged,
     switchCards,
     switchCompact,
@@ -108,6 +112,8 @@ export function DefaultTariffPanelBlockView({ block, context, editMode }: TypedB
     switchTariffCurrentBadge, switchTariffSelectLabel, switchTariffUpgradeLabel, switchTariffPerDayLabel,
     switchTariffPageLabel,
   } = cfg;
+  const carouselOpen = panelMode === "switch" && carousel.enabled;
+  const showPurchaseHeader = isBuying && (panelMode === "switch" || panelMode === "pickOptions");
 
   const tabsBar = !isPreview && list.length > 1 ? (
     <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginBottom: 4 }}>
@@ -155,8 +161,11 @@ export function DefaultTariffPanelBlockView({ block, context, editMode }: TypedB
 
   const renderSwitchView = () => (
     <SwitchView
+      key={isBuying ? "buy" : "switch"}
+      carousel={carousel}
+      selectionTitle={isBuying ? buyTariffLabel : switchTariffLabel || panelHeader}
       t={t}
-      activeKey={activeKey}
+      activeKey={isBuying ? null : activeKey}
       isPreview={isPreview}
       switchSortedTariffs={switchSortedTariffs}
       switchTariffsList={switchTariffsList}
@@ -214,7 +223,8 @@ export function DefaultTariffPanelBlockView({ block, context, editMode }: TypedB
           focus="both"
           activeKey={activeKey}
           details={details}
-          deviceOptions={tariffDeviceOptions}
+          deviceOptions={details?.addons_devices_enabled === false ? [] : tariffDeviceOptions}
+          separatePacks={Boolean(tariff?.traffic_addon_options_gb?.length)}
           trafficOptions={tariffTrafficOptions}
           checkoutSlug={checkoutSlug}
           labels={{
@@ -353,7 +363,7 @@ export function DefaultTariffPanelBlockView({ block, context, editMode }: TypedB
       cursor: "pointer",
     });
 
-    const showConnectSection = cfg.showConnectSection && (isPreview || connectLink !== "");
+    const showConnectSection = cfg.showConnectSection && (isPreview || canConnect || missingPage || connectLink !== "");
     const heroDivider = <div aria-hidden style={{ width: 1, alignSelf: "stretch", background: hexToRgba(onAccent, 0.16), flexShrink: 0 }} />;
 
     const chipsRow = list.length > 1 && !isPreview ? (
@@ -437,8 +447,8 @@ export function DefaultTariffPanelBlockView({ block, context, editMode }: TypedB
       <button
         type="button"
         onClick={onConnect}
-        disabled={!connectLink}
-        style={{ ...heroBtn(onAccent, t.accent), minHeight: isMobile ? 52 : 44, flex: isMobile ? "0 0 auto" : "1 1 0", width: isMobile ? "100%" : undefined, minWidth: 0, padding: "0 12px", whiteSpace: "nowrap", fontSize: isMobile ? t.font.md : t.font.sm, opacity: connectLink || isPreview ? 1 : 0.5, cursor: connectLink || isPreview ? "pointer" : "default" }}
+        disabled={!canConnect}
+        style={{ ...heroBtn(onAccent, t.accent), minHeight: isMobile ? 52 : 44, flex: isMobile ? "0 0 auto" : "1 1 0", width: isMobile ? "100%" : undefined, minWidth: 0, padding: "0 12px", whiteSpace: "nowrap", fontSize: isMobile ? t.font.md : t.font.sm, opacity: canConnect || isPreview ? 1 : 0.5, cursor: canConnect ? "pointer" : "default" }}
       >
         {cfg.connectLabel}
       </button>
@@ -559,6 +569,7 @@ export function DefaultTariffPanelBlockView({ block, context, editMode }: TypedB
         {sublineEl}
         {progressEl}
         {connectBtn}
+        {connectBtn && missingPage ? <p role="status">{missingPage}</p> : null}
         {shareBtn || qrBtn ? <div style={{ display: "flex", gap: t.space.smPlus }}>{shareBtn}{qrBtn}</div> : null}
         {tariffButtons}
       </>
@@ -576,6 +587,7 @@ export function DefaultTariffPanelBlockView({ block, context, editMode }: TypedB
               {shareBtn}
               {qrBtn}
             </div>
+            {connectBtn && missingPage ? <p role="status">{missingPage}</p> : null}
           </div>
           {heroDivider}
           <div style={{ flex: "1 1 0", minWidth: 0, display: "flex", flexDirection: "column", gap: t.space.md }}>
@@ -649,11 +661,11 @@ export function DefaultTariffPanelBlockView({ block, context, editMode }: TypedB
 
   return wrap(
     <div ref={mergeRefs(revealRef, screenFlip)} className={ELEMENT_FILL_CLASS} style={{ ...panelStyle(t), ...decor }}>
-      <div style={panelHeaderStyle(t)}>
-        <b style={{ color: t.ink, fontWeight: t.weight.bold }}>{panelHeader}</b>
-        <span style={{ color: t.accent }}>{headerHint}</span>
-      </div>
-      <div className={panelModeFadeClass.trim() || undefined} style={{ ...panelBodyStyle(t), display: "flex", flexDirection: "column", gap: t.space.mdPlus }}>{body}</div>
+      {!carouselOpen && <div style={panelHeaderStyle(t)}>
+        <b style={{ color: t.ink, fontWeight: t.weight.bold }}>{showPurchaseHeader ? buyTariffLabel : panelHeader}</b>
+        {!showPurchaseHeader ? <span style={{ color: t.accent }}>{headerHint}</span> : null}
+      </div>}
+      <div className={panelModeFadeClass.trim() || undefined} style={{ ...panelBodyStyle(t), ...(carouselOpen ? { padding: t.px(16) } : {}), display: "flex", flexDirection: "column", gap: t.space.mdPlus }}>{body}</div>
     </div>,
     false,
     true,

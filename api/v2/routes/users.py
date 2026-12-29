@@ -9,7 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from api.admin_permissions import admin_action_capabilities, require_admin_action
 from api.depends import get_session, verify_identity_admin
 from api.v2.base_crud import generate_crud_router
-from api.v2.routes import user_actions, user_relations
+from api.v2.routes import user_actions, user_relations, user_transfer
 from api.v2.schemas import UserBase, UserResponse, UserUpdate
 from api.v2.schemas.user_management import UserBalanceRequest, UserProfileRequest
 from core.redis_cache import cache_key
@@ -17,10 +17,11 @@ from database import async_session_maker, delete_user_data, get_servers
 from database.access.identity_cache import invalidate_identity_cache
 from database.access.resolution import UserId, get_user_by_id, get_user_by_tg_id, public_tg_id
 from database.cache_purge import defer_purge
-from database.models import Gift, Identity, Key, ManualBan, Payment, Referral, Tariff, User
+from database.models import Gift, Identity, Key, ManualBan, Payment, Referral, Tariff, TrackingSource, User
 from database.payments import add_payment
 from database.users import update_balance
 from filters.permissions import (
+    PERM_ADS,
     PERM_GIFTS,
     PERM_KEY_CREATE,
     PERM_KEY_DELETE,
@@ -33,6 +34,7 @@ from filters.permissions import (
 )
 from logger import logger
 from services.operations import delete_key_from_cluster
+from services.profile_transfer import can_transfer_profile
 from services.user_audit import record_admin_user_event
 
 
@@ -44,6 +46,7 @@ CLIENT_ACTION_PERMISSIONS = {
     "create_subscription": (PERM_KEY_CREATE,),
     "send_message": (PERM_USERS,),
     "view_audit": (PERM_USERS,),
+    "view_campaign": (PERM_ADS, PERM_USERS),
     "view_subscription_history": (PERM_KEY_VIEW,),
     "view_referrals": (PERM_USERS,),
     "view_gifts": (PERM_USERS,),
@@ -113,15 +116,26 @@ async def ban_user(
     user_ref: int = Path(..., description="users.id клиента"),
     identity=ADMIN_IDENTITY,
     session: AsyncSession = DATABASE_SESSION,
+    shadow: bool = False,
 ):
-    """Ставит ручной бан пользователю (блокирует доступ к боту)."""
+    """Блокирует бота или включает теневой бан в боте и кабинете."""
     await require_admin_action(session, identity, PERM_USER_BAN)
     u = await get_user_by_id(session, UserId(user_ref))
     if u is None:
         raise HTTPException(status_code=404, detail="Пользователь не найден")
+    if shadow and u.identity_id and u.identity_id == getattr(identity, "id", None):
+        raise HTTPException(400, detail="Нельзя применить теневой бан к своему аккаунту")
     existing = (await session.execute(select(ManualBan).where(ManualBan.user_id == u.id))).scalar_one_or_none()
+    reason = "shadow" if shadow else "manual"
+    now = datetime.now(UTC)
     if existing is None:
-        session.add(ManualBan(user_id=u.id, tg_id=u.tg_id, reason="manual", banned_by=None))
+        session.add(ManualBan(user_id=u.id, tg_id=u.tg_id, reason=reason, banned_by=getattr(identity, "tg_id", None)))
+    elif shadow or (existing.until is not None and existing.until.replace(tzinfo=UTC) <= now):
+        existing.reason = reason
+        existing.tg_id = u.tg_id
+        existing.banned_at = now
+        existing.banned_by = getattr(identity, "tg_id", None)
+        existing.until = None
     if public_tg_id(u.tg_id) is not None:
         defer_purge(session, cache_key("ban_status", u.tg_id))
     await record_admin_user_event(
@@ -129,6 +143,7 @@ async def ban_user(
         identity=identity,
         user_id=u.id,
         event_type="admin_user_banned",
+        metadata={"reason": reason} if shadow else None,
         path=f"/users/{u.id}/ban",
     )
     return {"banned": True}
@@ -173,6 +188,17 @@ async def user_card(
 
     linked = await session.get(Identity, u.identity_id) if u.identity_id else None
     capabilities = await admin_action_capabilities(session, identity, CLIENT_ACTION_PERMISSIONS)
+    capabilities["transfer_profile"] = isinstance(identity, Identity) and await can_transfer_profile(session, identity)
+    campaign = None
+    if capabilities["view_campaign"] and u.source_code:
+        source = await session.scalar(select(TrackingSource).where(TrackingSource.code == u.source_code))
+        if source is not None:
+            campaign = {
+                "code": source.code,
+                "name": source.name,
+                "assigned_at": u.source_assigned_at.replace(tzinfo=UTC) if u.source_assigned_at else None,
+                "on_signup": u.source_on_signup,
+            }
 
     keys_rows = (
         await session.execute(
@@ -229,7 +255,13 @@ async def user_card(
         await session.execute(select(func.count()).select_from(Gift).where(Gift.sender_user_id == u.id))
     ).scalar() or 0
 
-    ban = (await session.execute(select(ManualBan).where(ManualBan.user_id == u.id).limit(1))).scalar_one_or_none()
+    ban = (
+        await session.execute(
+            select(ManualBan)
+            .where(ManualBan.user_id == u.id, or_(ManualBan.until.is_(None), ManualBan.until > datetime.now(UTC)))
+            .limit(1)
+        )
+    ).scalar_one_or_none()
 
     invited_count = (
         await session.execute(select(func.count()).select_from(Referral).where(Referral.referrer_user_id == u.id))
@@ -240,6 +272,7 @@ async def user_card(
 
     return {
         "user": _user_brief(u),
+        "campaign": campaign,
         "identity": {
             "email": linked.email if linked else None,
             "email_verified": bool(linked and linked.email_verified),
@@ -303,23 +336,31 @@ async def adjust_user_balance(
     user = await get_user_by_id(session, UserId(user_ref))
     if user is None:
         raise HTTPException(status_code=404, detail="Пользователь не найден")
+    return await apply_balance_adjustment(session, identity, user.id, body)
+
+
+async def apply_balance_adjustment(
+    session, identity, user_id: int, body: UserBalanceRequest, *, payment_id: str | None = None
+):
+    """Проводит ручную корректировку и сохраняет идентификатор операции."""
     amount = float(body.amount)
-    balance = await update_balance(session, UserId(user.id), amount)
+    balance = await update_balance(session, UserId(user_id), amount)
     if balance is None:
         raise HTTPException(status_code=409, detail="Недостаточно средств для списания")
     await add_payment(
         session=session,
-        legacy_user_ref=UserId(user.id),
+        legacy_user_ref=UserId(user_id),
         amount=amount,
         payment_system="admin",
+        payment_id=payment_id,
         status="success",
     )
     await record_admin_user_event(
         session,
         identity=identity,
-        user_id=user.id,
+        user_id=user_id,
         event_type="admin_user_balance_adjusted",
-        path=f"/users/{user.id}/balance",
+        path=f"/users/{user_id}/balance",
         metadata={
             "amount": amount,
             "currency": "RUB",
@@ -376,6 +417,7 @@ async def delete_user(
 
 
 router.include_router(user_actions.router)
+router.include_router(user_transfer.router)
 router.include_router(user_relations.router)
 
 

@@ -1,4 +1,4 @@
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict
 
 
 class ReferralResponse(BaseModel):
@@ -6,5 +6,4 @@ class ReferralResponse(BaseModel):
     referrer_user_id: int
     reward_issued: bool = False
 
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)

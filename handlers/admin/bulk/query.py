@@ -22,7 +22,7 @@ async def _cluster_server_names(session: AsyncSession, cluster_name: str) -> lis
     return list(names)
 
 
-async def fetch_matching_keys(session: AsyncSession, data: dict) -> list[Key]:
+async def fetch_matching_keys(session: AsyncSession, data: dict, *, lock: bool = False) -> list[Key]:
     now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
     conds = []
     ftype = data.get("filter_type")
@@ -51,5 +51,8 @@ async def fetch_matching_keys(session: AsyncSession, data: dict) -> list[Key]:
     if not conds:
         return []
 
-    result = await session.execute(select(Key).where(*conds))
+    query = select(Key).where(*conds)
+    if lock:
+        query = query.order_by(Key.user_id, Key.client_id).with_for_update().execution_options(populate_existing=True)
+    result = await session.execute(query)
     return list(result.scalars().all())

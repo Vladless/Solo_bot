@@ -244,12 +244,19 @@ async def activate_coupon(
             return
 
         conditions = []
+        if held.tariff_ids:
+            from database.tariffs import get_tariff_names_groups_subgroups_durations
+
+            names, _, _, days = await get_tariff_names_groups_subgroups_durations(session, held.tariff_ids)
+            labels = [f"{names[i]} · {days[i]} дн." for i in held.tariff_ids if i in names]
+            conditions.append("только для тарифов: " + html.escape(", ".join(labels)[:1500] or "—"))
         if held.min_order_amount:
             conditions.append(f"от {held.min_order_amount} ₽")
         if held.max_discount_amount:
             conditions.append(f"не больше {held.max_discount_amount} ₽")
         tail = f" ({', '.join(conditions)})" if conditions else ""
-        await message.answer(f"✅ Скидка {held.percent}% сохранена{tail} — применится при ближайшей оплате.")
+        when = "применится при оплате выбранного тарифа" if held.tariff_ids else "применится при ближайшей оплате"
+        await message.answer(f"✅ Скидка {held.percent}% сохранена{tail} — {when}.")
         await state.clear()
         return
 

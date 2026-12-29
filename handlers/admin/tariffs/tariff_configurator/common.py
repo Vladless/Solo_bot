@@ -18,6 +18,7 @@ class TariffConfigState(StatesGroup):
     choosing_section = State()
     entering_devices = State()
     entering_traffic = State()
+    entering_traffic_packs = State()
     entering_device_step = State()
     entering_device_overrides = State()
     entering_traffic_step = State()
@@ -35,10 +36,11 @@ def build_config_menu_kb(tariff_id: int) -> InlineKeyboardMarkup:
             ],
             [
                 InlineKeyboardButton(
-                    text="📦 Варианты трафика",
+                    text="📦 Трафик при покупке и продлении",
                     callback_data=f"cfg_edit_traffic|{tariff_id}",
                 )
             ],
+            [InlineKeyboardButton(text="➕ Пакеты трафика для докупки", callback_data=f"cfg_edit_packs|{tariff_id}")],
             [
                 InlineKeyboardButton(
                     text="💰 Шаг за устройство",
@@ -99,6 +101,8 @@ def calculate_traffic_formula_extra(tariff: Tariff, gb_value: int) -> int:
     step = getattr(tariff, "traffic_step_rub", None) or 0
     if gb_value == 0:
         return 0
+    if gb_value in (getattr(tariff, "traffic_addon_options_gb", None) or []):
+        return gb_value * step
     if base_traffic is None or gb_value <= base_traffic:
         return 0
     return (gb_value - base_traffic) * step
@@ -192,7 +196,8 @@ def build_traffic_overrides_screen(tariff: Tariff) -> tuple[str, InlineKeyboardM
     traffic_options = tariff.traffic_options_gb or []
     overrides = getattr(tariff, "traffic_overrides", None) or {}
 
-    all_options = sorted(set(traffic_options + [0]))
+    packs = getattr(tariff, "traffic_addon_options_gb", None) or []
+    all_options = sorted(set(traffic_options + packs + [0]))
 
     lines: list[str] = [
         menu_text(
@@ -221,7 +226,7 @@ def build_traffic_overrides_screen(tariff: Tariff) -> tuple[str, InlineKeyboardM
         if gb == 0:
             label = "безлимит"
         else:
-            label = f"{gb} ГБ"
+            label = f"+{gb} ГБ" if gb in packs else f"{gb} ГБ"
         lines.append(f"• {label}: доплата {effective_extra}₽{status}")
 
     text = "\n".join(lines)
@@ -240,7 +245,7 @@ def build_traffic_overrides_screen(tariff: Tariff) -> tuple[str, InlineKeyboardM
         if gb == 0:
             name = "безлимит"
         else:
-            name = f"{gb} ГБ"
+            name = f"+{gb} ГБ" if gb in packs else f"{gb} ГБ"
         if effective_extra > 0:
             label = f"{status} {name} — доплата +{effective_extra}₽"
         else:
@@ -300,6 +305,8 @@ def build_config_summary_text(tariff: Tariff) -> str:
         label = "безлимит" if int(key) == 0 else f"{int(key)} шт"
         device_rows.append(f"{label}: {int(value)} ₽")
 
+    packs = getattr(tariff, "traffic_addon_options_gb", None)
+    packs_text = ", ".join(f"+{value} ГБ" for value in packs) if packs else "по общим настройкам"
     traffic_rows = [f"Шаг: {traffic_step} ₽ за 1 ГБ"]
     for key, value in sorted(traffic_overrides.items(), key=lambda item: int(item[0])):
         label = "безлимит" if int(key) == 0 else f"{int(key)} ГБ"
@@ -317,7 +324,8 @@ def build_config_summary_text(tariff: Tariff) -> str:
             "⚙️ Выбор клиента",
             "Срок: фиксированный",
             f"Устройства: {devices_choice}",
-            f"Трафик: {traffic_choice}",
+            f"Трафик при покупке и продлении: {traffic_choice}",
+            f"Пакеты докупки: {packs_text}",
         ),
         section("📱 Доплата за устройства", *device_rows),
         section("📦 Доплата за трафик", *traffic_rows),

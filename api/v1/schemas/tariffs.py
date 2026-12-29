@@ -1,7 +1,10 @@
 from datetime import datetime
-from typing import Any
+from typing import Annotated
 
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict, Field
+
+
+TrafficPacks = Annotated[list[Annotated[int, Field(strict=True, gt=0, le=2147483647)]], Field(min_length=1)]
 
 
 class TariffBase(BaseModel):
@@ -10,6 +13,7 @@ class TariffBase(BaseModel):
     duration_days: int
     price_rub: int
     traffic_limit: int | None = None
+    monthly_traffic_reset: bool = False
     device_limit: int | None = None
     is_active: bool = True
     subgroup_title: str | None = None
@@ -21,6 +25,7 @@ class TariffBase(BaseModel):
 
     device_options: list[int] | None = None
     traffic_options_gb: list[int] | None = None
+    traffic_addon_options_gb: TrafficPacks | None = None
 
     device_step_rub: int | None = None
     device_overrides: dict[str, int] | None = None
@@ -34,8 +39,7 @@ class TariffResponse(TariffBase):
     created_at: datetime | None = None
     updated_at: datetime | None = None
 
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
 
 
 class TariffUpdate(BaseModel):
@@ -44,6 +48,7 @@ class TariffUpdate(BaseModel):
     duration_days: int | None = None
     price_rub: int | None = None
     traffic_limit: int | None = None
+    monthly_traffic_reset: bool = False
     device_limit: int | None = None
     is_active: bool | None = None
     subgroup_title: str | None = None
@@ -55,6 +60,7 @@ class TariffUpdate(BaseModel):
 
     device_options: list[int] | None = None
     traffic_options_gb: list[int] | None = None
+    traffic_addon_options_gb: TrafficPacks | None = None
 
     device_step_rub: int | None = None
     device_overrides: dict[str, int] | None = None
@@ -62,5 +68,4 @@ class TariffUpdate(BaseModel):
     traffic_step_rub: int | None = None
     traffic_overrides: dict[str, int] | None = None
 
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)

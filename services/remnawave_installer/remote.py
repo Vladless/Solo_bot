@@ -13,7 +13,7 @@ import sys
 
 from pathlib import PurePosixPath
 
-from .types import NODE_IMAGE, InstallError, InstallSpec
+from .types import NODE_IMAGE, InstallError, InstallSpec, certificate_paths, client_network, needs_certificate
 
 
 ROOT = "/opt/solobot-remnawave"
@@ -346,15 +346,105 @@ store(manifest,json.dumps(managed).encode(),0o600)
             raise InstallError("files", "Запись файла прервана") from None
 
 
+async def check_cascade_address(remote: RemoteServer, spec: InstallSpec) -> None:
+    """Проверяет готовность назначенного IP связи между нодами."""
+    if not spec.cascade_address:
+        return
+    try:
+        expected = ipaddress.ip_address(spec.cascade_address)
+        interfaces = json.loads(await remote.run("ip -j address show", step="cascade_verify"))
+        available = any(
+            ipaddress.ip_address(entry["local"]) == expected
+            and not entry.get("tentative")
+            and not entry.get("dadfailed")
+            and not {"tentative", "dadfailed"}.intersection(entry.get("flags") or [])
+            for interface in interfaces
+            for entry in interface.get("addr_info", [])
+            if entry.get("local")
+        )
+    except (ValueError, TypeError, KeyError, AttributeError):
+        raise InstallError("cascade_verify", "Не удалось проверить сетевые адреса для связи между нодами") from None
+    if not available:
+        raise InstallError(
+            "cascade_verify",
+            "IP связи между нодами не назначен серверу или ещё не готов; настройте его у провайдера",
+            retryable=False,
+        )
+
+
+async def check_cascade_ufw(remote: RemoteServer, spec: InstallSpec, *, enabling: bool = False) -> None:
+    """Предотвращает блокировку IPv6 каскада настройкой UFW."""
+    address = spec.transit_address()
+    if spec.role not in {"entry", "exit", "haproxy_entry", "haproxy_exit"} or not address:
+        return
+    if ipaddress.ip_address(address).version != 6:
+        return
+    if not enabling and "ufw" not in spec.addons:
+        status = await remote.run("if command -v ufw >/dev/null; then LC_ALL=C ufw status; fi", step="ufw")
+        if "Status: active" not in status:
+            return
+    configuration = await remote.run("if test -f /etc/default/ufw; then cat /etc/default/ufw; fi", step="ufw")
+    ipv6 = None
+    for line in configuration.splitlines():
+        match = re.match(r"^\s*(?:export\s+)?IPV6\s*=\s*(.*)$", line)
+        if match:
+            try:
+                values = shlex.split(match.group(1), comments=True)
+            except ValueError:
+                values = []
+            ipv6 = values[0] if len(values) == 1 else ""
+    if ipv6 is not None and ipv6 != "yes":
+        raise InstallError(
+            "ufw",
+            "UFW блокирует IPv6 связи между нодами. Установите IPV6=yes в /etc/default/ufw, примените настройки UFW и повторите установку",
+            retryable=False,
+        )
+
+
+async def check_cascade_connection(remote: RemoteServer, spec: InstallSpec, address: str, port: int) -> None:
+    """Проверяет TCP-связь с выходом через выбранный IP входа."""
+    try:
+        target = ipaddress.ip_address(address)
+        source = ipaddress.ip_address(spec.cascade_address) if spec.cascade_address else None
+    except (ValueError, TypeError):
+        raise InstallError("cascade_verify", "Некорректный IP связи между нодами", retryable=False) from None
+    if type(port) is not int or not 1 <= port <= 65535:
+        raise InstallError("cascade_verify", "Некорректный порт выхода каскада", retryable=False)
+    if source is not None and source.version != target.version:
+        raise InstallError(
+            "cascade_verify", "IP связи входа и выхода каскада должны быть одной версии: IPv4 или IPv6", retryable=False
+        )
+    script = (
+        "import socket,sys\n"
+        "address,port,source=sys.argv[1:]\n"
+        "with socket.create_connection((address,int(port)),timeout=10,source_address=(source,0) if source else None): pass\n"
+    )
+    try:
+        await remote.run(
+            f"python3 -c {shlex.quote(script)} {shlex.quote(str(target))} {port} {shlex.quote(str(source) if source else '')}",
+            step="cascade_verify",
+            timeout=20,
+        )
+    except InstallError:
+        family = "IPv6" if target.version == 6 else "IPv4"
+        raise InstallError(
+            "cascade_verify",
+            f"Вход не может подключиться к выходу по {family}; проверьте маршрут и доступ к TCP-порту {port} на выходе",
+        ) from None
+
+
 async def preflight(remote: RemoteServer, spec: InstallSpec) -> dict:
     """Проверяет Ubuntu, права и конфликты без установки пакетов."""
     from .addons import validate_addons
 
     validate_addons(spec, remote.secrets)
-    service_ports = transport_ports(spec)
-    if spec.transport == "vless_tcp_selfsteal" or spec.transport.startswith("cdn_"):
-        service_ports.append(4443 if spec.transport == "cdn_yandex" else 8443)
-    if len(service_ports) != len(set(service_ports)) or {spec.ssh_port, spec.node_port}.intersection(service_ports):
+    service_ports = transport_bindings(spec)
+    if _uses_tls(spec):
+        service_ports.append((4443 if spec.transport in {"cdn_yandex", "cdn_yandex_v2"} else 8443, "tcp"))
+    management_ports = {(spec.ssh_port, "tcp")}
+    if spec.role != "haproxy_entry":
+        management_ports.add((spec.node_port, "tcp"))
+    if len(service_ports) != len(set(service_ports)) or management_ports.intersection(service_ports):
         raise InstallError("preflight", "Порты SSH, управления, TLS и Xray должны различаться", retryable=False)
     release = await remote.run("cat /etc/os-release", step="preflight")
     values = {}
@@ -368,11 +458,14 @@ async def preflight(remote: RemoteServer, spec: InstallSpec) -> dict:
     if architecture not in {"x86_64", "aarch64"}:
         raise InstallError("preflight", "Поддерживаются серверы amd64 и arm64", retryable=False)
     await remote.run("test -d /run/systemd/system && command -v python3 && command -v flock", step="preflight")
+    await check_cascade_address(remote, spec)
+    await check_cascade_ufw(remote, spec)
     marker = (await remote.run(f"cat {ROOT}/.owner 2>/dev/null || true", step="preflight")).strip()
     conflicts = []
     if marker and marker != owner_id(spec):
         conflicts.append("каталог другой установки")
-    for container in ("remnanode", "cdn-nginx"):
+    containers = ("solobot-haproxy",) if spec.role == "haproxy_entry" else ("remnanode", "cdn-nginx")
+    for container in containers:
         existing = await remote.run(
             "if command -v docker >/dev/null; then docker inspect --format "
             + shlex.quote('{{index .Config.Labels "io.solobot.remnawave.owner"}}')
@@ -380,15 +473,32 @@ async def preflight(remote: RemoteServer, spec: InstallSpec) -> dict:
             step="preflight",
         )
         if existing.strip() and existing.strip() != owner_id(spec):
+            if spec.role == "haproxy_entry":
+                raise InstallError("preflight", "Контейнер HAProxy принадлежит другой установке", retryable=False)
             conflicts.append("контейнер " + container)
     listeners = await remote.run("ss -tlnpH", step="preflight")
-    reserved = transport_ports(spec) + [spec.node_port]
-    if spec.transport.startswith("cdn_") or spec.transport == "vless_tcp_selfsteal":
-        reserved += [8443 if spec.transport != "cdn_yandex" else 4443]
-    if not marker:
+    reserved = [port for port, protocol in service_ports if protocol == "tcp"]
+    if spec.role != "haproxy_entry":
+        reserved.append(spec.node_port)
+    if spec.role == "haproxy_entry":
+        owned_pids = await _node_listener_pids(remote, spec, name="solobot-haproxy")
+        if any(_listener_conflict(listeners, port, owned_pids) for port in reserved):
+            raise InstallError("preflight", "Клиентский TCP-порт HAProxy занят посторонним процессом", retryable=False)
+    elif not marker:
         for port in set(reserved):
             if re.search(rf":{port}\s", listeners):
                 conflicts.append(f"занятый TCP-порт {port}")
+    udp_ports = {port for port, protocol in service_ports if protocol == "udp"}
+    if udp_ports:
+        listeners = await remote.run("ss -ulnpH", step="preflight")
+        owned_pids = await _node_listener_pids(remote, spec) if marker == owner_id(spec) else set()
+        for port in udp_ports:
+            if _listener_conflict(listeners, port, owned_pids):
+                raise InstallError(
+                    "preflight",
+                    f"UDP-порт {port} занят посторонним процессом; освободите порт или выберите другой",
+                    retryable=False,
+                )
     if conflicts and not spec.replace_existing:
         raise InstallError("preflight", "Требуется явное разрешение замены: " + ", ".join(conflicts), retryable=False)
     return {"os": values.get("VERSION_ID"), "architecture": architecture, "conflicts": conflicts}
@@ -396,11 +506,59 @@ async def preflight(remote: RemoteServer, spec: InstallSpec) -> dict:
 
 def transport_ports(spec: InstallSpec) -> list[int]:
     """Возвращает внешние порты транспорта."""
+    if spec.role == "haproxy_entry":
+        return spec.client_ports()
     if spec.transport == "cdn_vk":
         return [80, 443]
-    if spec.transport == "cdn_yandex":
+    if spec.transport in {"cdn_yandex", "cdn_yandex_v2"}:
         return [80, 7443]
-    return [spec.client_port, 80] if spec.transport == "vless_tcp_selfsteal" else [spec.client_port]
+    ports = spec.client_ports()
+    if spec.transport == "vless_tcp_selfsteal" and spec.role == "haproxy_exit":
+        return [*ports, 80, 443]
+    return [*ports, 80] if spec.transport in {"vless_tcp_selfsteal", "hysteria2"} else ports
+
+
+def transport_bindings(spec: InstallSpec) -> list[tuple[int, str]]:
+    """Возвращает внешние порты с учётом сетевого протокола."""
+    if spec.transport == "hysteria2":
+        return [(spec.client_port, client_network(spec)), (80, "tcp")]
+    return [(port, "tcp") for port in transport_ports(spec)]
+
+
+def _listener_conflict(listeners: str, port: int, owned_pids: set[int]) -> bool:
+    """Отличает слушающий порт собственной ноды от чужого процесса."""
+    for line in listeners.splitlines():
+        fields = line.split()
+        if len(fields) < 4 or fields[3].rsplit(":", 1)[-1] != str(port):
+            continue
+        pids = {int(value) for value in re.findall(r"pid=(\d+)", line)}
+        if not pids or not pids.issubset(owned_pids):
+            return True
+    return False
+
+
+async def _node_listener_pids(remote: RemoteServer, spec: InstallSpec, *, name: str = "remnanode") -> set[int]:
+    """Получает PID процессов только собственного контейнера."""
+    if name not in {"remnanode", "solobot-haproxy"}:
+        raise InstallError("preflight", "Неизвестный контейнер установщика", retryable=False)
+    script = (
+        "import json,subprocess,sys\n"
+        f"result=subprocess.run(['docker','inspect',{name!r}],capture_output=True)\n"
+        "if result.returncode: raise SystemExit(0)\n"
+        "data=json.loads(result.stdout)[0]\n"
+        "if (data.get('Config',{}).get('Labels') or {}).get('io.solobot.remnawave.owner')!=sys.argv[1]: raise SystemExit(0)\n"
+        "result=subprocess.run(['docker','top',data['Id'],'-eo','pid'],capture_output=True,text=True,check=True)\n"
+        "print(json.dumps([int(line.strip()) for line in result.stdout.splitlines() if line.strip().isdigit()]))\n"
+    )
+    value = await remote.run(
+        f"if command -v docker >/dev/null; then python3 -c {shlex.quote(script)} {owner_id(spec)}; fi",
+        step="preflight",
+    )
+    try:
+        pids = json.loads(value)
+    except (ValueError, TypeError):
+        return set()
+    return {pid for pid in pids if type(pid) is int and pid > 0} if isinstance(pids, list) else set()
 
 
 async def claim_paths(remote: RemoteServer, spec: InstallSpec) -> None:
@@ -496,8 +654,17 @@ async def _open_firewall(remote: RemoteServer, spec: InstallSpec) -> None:
     status = await remote.run("if command -v ufw >/dev/null; then LC_ALL=C ufw status; fi", step="firewall")
     if "Status: active" not in status:
         return
-    for port in transport_ports(spec):
-        await remote.run(f"ufw allow {port}/tcp comment solobot-remnawave", step="firewall")
+    for port, protocol in transport_bindings(spec):
+        if spec.role == "haproxy_exit" and port in spec.client_ports():
+            for source in spec.haproxy_sources:
+                await remote.run(
+                    f"ufw allow from {shlex.quote(source)} to any port {port} proto {protocol} comment solobot-remnawave",
+                    step="firewall",
+                )
+        else:
+            await remote.run(f"ufw allow {port}/{protocol} comment solobot-remnawave", step="firewall")
+    if spec.role == "haproxy_entry":
+        return
     if not spec.panel_sources:
         await remote.run(f"ufw allow {spec.node_port}/tcp comment solobot-remnawave", step="firewall")
     for source in spec.panel_sources:
@@ -677,6 +844,8 @@ async def deploy_node(
     remote: RemoteServer, spec: InstallSpec, artifacts: dict, log, checkpoint=None, *, runtime_only: bool = False
 ) -> None:
     """Развёртывает ноду либо обновляет только её образ."""
+    if spec.role == "haproxy_entry":
+        raise InstallError("docker", "Вход HAProxy развёртывается отдельно от Remnawave-ноды", retryable=False)
     if runtime_only:
         spec = copy.copy(spec)
         spec.replace_existing = False
@@ -687,8 +856,15 @@ async def deploy_node(
     await claim_paths(remote, spec)
     await ensure_docker(remote)
     if not runtime_only:
+        from .haproxy import protect_haproxy_exit
+
+        await protect_haproxy_exit(remote, spec)
         await _open_firewall(remote, spec)
         await _management_firewall(remote, spec)
+        if spec.transport == "hysteria2":
+            await _prepare_hysteria_tls(remote, spec, artifacts, log)
+    elif spec.transport == "hysteria2":
+        await _check_hysteria_certificate_files(remote, spec)
     compose = _node_compose(spec, artifacts)
     await remote.write(ROOT + "/node/compose.json", json.dumps(compose))
     await _replace_container(remote, spec, "remnanode")
@@ -707,7 +883,7 @@ def _node_compose(spec: InstallSpec, artifacts: dict) -> dict:
     secret = artifacts.get("node_secret")
     if not isinstance(secret, str) or not secret or "\n" in secret:
         raise InstallError("docker", "Не сохранён ключ связи с панелью")
-    return {
+    compose = {
         "services": {
             "remnanode": {
                 "container_name": "remnanode",
@@ -721,11 +897,36 @@ def _node_compose(spec: InstallSpec, artifacts: dict) -> dict:
             }
         },
     }
+    if spec.transport == "hysteria2":
+        compose["services"]["remnanode"]["volumes"] = [ROOT + "/certbot/certs:/etc/letsencrypt:ro"]
+    return compose
 
 
 def _uses_tls(spec: InstallSpec) -> bool:
     """Определяет наличие собственного TLS-прокси."""
-    return spec.transport == "vless_tcp_selfsteal" or spec.transport.startswith("cdn_")
+    return spec.role != "haproxy_entry" and (
+        spec.transport == "vless_tcp_selfsteal" or spec.transport.startswith("cdn_")
+    )
+
+
+def _guard_cascade_alias(spec: InstallSpec, artifacts: dict) -> None:
+    """Не допускает удаления адреса действующей связи между нодами."""
+    if not spec.cascade_address:
+        return
+    state = artifacts.get("exit_ip_change") or {}
+    aliases = [artifacts.get("exit_alias"), state.get("previous") if not state.get("cleaned") else None]
+    if any(
+        alias.get("owned")
+        and alias.get("address") == spec.cascade_address
+        and (spec.exit_ip != alias["address"] or spec.exit_interface not in {"", alias.get("interface")})
+        for alias in aliases
+        if alias
+    ):
+        raise InstallError(
+            "exit_ip",
+            "Сначала перенесите IP связи между нодами на другой назначенный адрес: текущий IP создан установщиком как выходной и будет удалён при этом изменении",
+            retryable=False,
+        )
 
 
 async def prepare_remote_changes(
@@ -737,24 +938,41 @@ async def prepare_remote_changes(
     changed = set(changed)
     if old_spec.address != new_spec.address or old_spec.panel_ref != new_spec.panel_ref:
         raise InstallError("changes", "Перенос сервера или панели требует отдельной установки", retryable=False)
+    if changed.intersection({"exit_ip", "exit_interface"}):
+        _guard_cascade_alias(new_spec, artifacts)
+    if "cascade_address" in changed:
+        await check_cascade_address(remote, new_spec)
     artifacts.setdefault("remote_owner_id", owner_id(old_spec))
     old_spec._owner_id = artifacts["remote_owner_id"]
     new_spec._owner_id = artifacts["remote_owner_id"]
     remote.spec._owner_id = artifacts["remote_owner_id"]
-    if changed.intersection({"transport", "client_port", "node_port"}):
+    if changed.intersection({"transport", "client_port", "node_port", "cascade_routes"}):
 
         def reserved(spec):
-            ports = set(transport_ports(spec)) | {spec.node_port}
+            ports = set(transport_bindings(spec))
+            if spec.role != "haproxy_entry":
+                ports.add((spec.node_port, "tcp"))
             if _uses_tls(spec):
-                ports.add(4443 if spec.transport == "cdn_yandex" else 8443)
+                ports.add((4443 if spec.transport in {"cdn_yandex", "cdn_yandex_v2"} else 8443, "tcp"))
             return ports
 
         new_ports = reserved(new_spec) - reserved(old_spec)
-        listeners = await remote.run("ss -tlnpH", step="preflight")
-        if any(re.search(rf":{port}\s", listeners) for port in new_ports):
-            raise InstallError("preflight", "Новый порт уже занят другим процессом", retryable=False)
+        for protocol, command in (("tcp", "ss -tlnpH"), ("udp", "ss -ulnpH")):
+            ports = {port for port, network in new_ports if network == protocol}
+            if not ports and protocol != "tcp":
+                continue
+            listeners = await remote.run(command, step="preflight")
+            if any(_listener_conflict(listeners, port, set()) for port in ports):
+                raise InstallError("preflight", "Новый порт уже занят другим процессом", retryable=False)
         if old_spec.transport != new_spec.transport and _uses_tls(old_spec):
             await _stop_tls(remote, old_spec)
+    if new_spec.role == "haproxy_exit" and "client_port" in changed:
+        from .haproxy import protect_haproxy_exit
+
+        await claim_paths(remote, new_spec)
+        await protect_haproxy_exit(remote, new_spec, additional_ports=(old_spec.client_port,))
+    if new_spec.role == "haproxy_entry":
+        return
     if "transport" in changed:
         if new_spec.transport.startswith("cdn_"):
             if not artifacts.get("xhttp_path"):
@@ -767,6 +985,21 @@ async def prepare_remote_changes(
         if checkpoint:
             await checkpoint(artifacts)
         await prepare_encryption(remote, new_spec, artifacts, checkpoint)
+    if new_spec.transport == "hysteria2" and changed.intersection({"transport", "domain", "client_port"}):
+        await claim_paths(remote, new_spec)
+        await ensure_docker(remote)
+        await _open_firewall(remote, new_spec)
+        await _prepare_hysteria_tls(remote, new_spec, artifacts)
+        if artifacts.get("remote_deployed") and old_spec.transport != "hysteria2":
+            await _check_container_owner(remote, new_spec, "remnanode")
+            compose = _node_compose(old_spec, artifacts)
+            compose["services"]["remnanode"]["volumes"] = [ROOT + "/certbot/certs:/etc/letsencrypt:ro"]
+            await remote.write(ROOT + "/node/compose.json", json.dumps(compose))
+            await remote.run(
+                f"cd {ROOT}/node && docker compose -f compose.json up -d --no-build --pull never",
+                step="docker",
+                timeout=180,
+            )
     if changed.intersection({"exit_ip", "exit_interface"}):
         change_key = hashlib.sha256(
             f"{old_spec.exit_ip}\n{old_spec.exit_interface}\n{new_spec.exit_ip}\n{new_spec.exit_interface}".encode()
@@ -795,6 +1028,7 @@ async def _cleanup_exit_alias(remote: RemoteServer, spec: InstallSpec, artifacts
     current = artifacts.get("exit_alias") or {}
     if not previous.get("owned") or previous == current or state.get("cleaned"):
         return
+    _guard_cascade_alias(spec, artifacts)
     address = ipaddress.ip_address(previous["address"])
     interface = previous["interface"]
     if not re.fullmatch(r"[A-Za-z0-9_.:-]{1,32}", interface):
@@ -821,10 +1055,18 @@ async def _cleanup_exit_alias(remote: RemoteServer, spec: InstallSpec, artifacts
 
 def _ufw_rules(spec: InstallSpec) -> set[tuple[str, ...]]:
     """Собирает правила, относящиеся к параметрам установки."""
-    rules = {("allow", f"{port}/tcp") for port in transport_ports(spec)}
-    if not spec.panel_sources:
+    rules = set()
+    for port, protocol in transport_bindings(spec):
+        if spec.role == "haproxy_exit" and port in spec.client_ports():
+            rules.update(
+                ("allow", "from", source, "to", "any", "port", str(port), "proto", protocol)
+                for source in spec.haproxy_sources
+            )
+        else:
+            rules.add(("allow", f"{port}/{protocol}"))
+    if spec.role != "haproxy_entry" and not spec.panel_sources:
         rules.add(("allow", f"{spec.node_port}/tcp"))
-    for source in spec.panel_sources:
+    for source in spec.panel_sources if spec.role != "haproxy_entry" else []:
         rules.add(("allow", "from", source, "to", "any", "port", str(spec.node_port), "proto", "tcp"))
     if spec.trusted_ssh_sources:
         for source in spec.trusted_ssh_sources:
@@ -859,6 +1101,7 @@ async def _stop_tls(remote: RemoteServer, spec: InstallSpec) -> None:
         "if result.returncode: raise SystemExit(0)\n"
         "labels=json.loads(result.stdout)[0].get('Config',{}).get('Labels') or {}\n"
         "if labels.get('io.solobot.remnawave.owner')!=sys.argv[1]: raise SystemExit(33)\n"
+        "subprocess.run(['docker','update','--restart=no','cdn-nginx'],check=True,stdout=subprocess.DEVNULL)\n"
         "subprocess.run(['docker','stop','cdn-nginx'],check=True,stdout=subprocess.DEVNULL)\nprint('STOPPED')\n"
     )
     result = await remote.run(f"python3 -c {shlex.quote(script)} {owner_id(spec)}", step="nginx")
@@ -891,36 +1134,87 @@ async def apply_remote_changes(
     new_spec._owner_id = artifacts["remote_owner_id"]
     remote.spec = new_spec
     await claim_paths(remote, new_spec)
-    if "node_port" in changed:
+    if new_spec.role == "haproxy_entry":
+        from .haproxy import deploy_haproxy
+
+        if changed.intersection({"client_port", "exit_install_id", "cascade_routes", "cascade_address"}):
+            await deploy_haproxy(remote, new_spec, artifacts, log, checkpoint)
+    elif new_spec.role == "haproxy_exit" and changed.intersection({"haproxy_sources", "client_port"}):
+        from .haproxy import protect_haproxy_exit
+
+        if "client_port" in changed:
+            await protect_haproxy_exit(remote, new_spec, additional_ports=(old_spec.client_port,))
+        else:
+            await protect_haproxy_exit(remote, new_spec)
+    compose_changed = new_spec.role != "haproxy_entry" and (
+        "node_port" in changed or ("transport" in changed and "hysteria2" in {old_spec.transport, new_spec.transport})
+    )
+    if compose_changed:
         await _check_container_owner(remote, new_spec, "remnanode")
     if _uses_tls(new_spec) and changed.intersection({"transport", "domain", "site_template", "email"}):
         await _check_container_owner(remote, new_spec, "cdn-nginx")
-    if "node_port" in changed:
+    if new_spec.role != "haproxy_entry" and "node_port" in changed:
         await _management_firewall(remote, new_spec, additional_ports=(old_spec.node_port,))
-    elif "panel_sources" in changed:
+    elif new_spec.role != "haproxy_entry" and "panel_sources" in changed:
         await _management_firewall(remote, new_spec)
-    if "node_port" in changed:
-        await log("Обновление порта управления нодой")
+    if compose_changed:
+        await log("Обновление настроек контейнера ноды")
         await remote.write(ROOT + "/node/compose.json", json.dumps(_node_compose(new_spec, artifacts)))
         await remote.run(
             f"cd {ROOT}/node && docker compose -f compose.json up -d --no-build --pull never",
             step="docker",
             timeout=180,
         )
-        await _management_firewall(remote, new_spec)
-    firewall_fields = {"transport", "client_port", "node_port", "ssh_port", "panel_sources", "trusted_ssh_sources"}
+        if "node_port" in changed:
+            await _management_firewall(remote, new_spec)
+    firewall_fields = {
+        "transport",
+        "client_port",
+        "cascade_routes",
+        "node_port",
+        "ssh_port",
+        "panel_sources",
+        "trusted_ssh_sources",
+        "haproxy_sources",
+    }
+    if new_spec.role == "entry" and "cascade_routes" in changed:
+        await log("Проверка клиентских портов всех выходов каскада")
+        ports = set(new_spec.client_ports())
+        removed = set(old_spec.client_ports()) - ports
+        for attempt in range(20):
+            pids = await _node_listener_pids(remote, new_spec)
+            listeners = await remote.run("ss -tlnpH", step="cascade_verify")
+            present = {
+                int(line.split()[3].rsplit(":", 1)[-1])
+                for line in listeners.splitlines()
+                if len(line.split()) >= 4 and line.split()[3].rsplit(":", 1)[-1].isdecimal()
+            }
+            if (
+                ports.issubset(present)
+                and not removed.intersection(present)
+                and not any(_listener_conflict(listeners, port, pids) for port in ports)
+            ):
+                break
+            if attempt < 19:
+                await remote.run("sleep 2", step="cascade_verify", timeout=5)
+        else:
+            raise InstallError(
+                "cascade_verify", "Нода ещё не подтвердила порты всех выходов каскада; повторите применение"
+            )
     if changed.intersection(firewall_fields):
         await _change_firewall(remote, old_spec, new_spec, artifacts)
     old_tls, new_tls = _uses_tls(old_spec), _uses_tls(new_spec)
     if new_tls and changed.intersection({"transport", "domain"}):
         await log("Обновление TLS-прокси и сертификата")
         await _deploy_tls(remote, new_spec, artifacts, log)
-    elif old_tls and not new_tls:
+    elif old_tls and not new_tls and new_spec.transport != "hysteria2":
         await _stop_tls(remote, new_spec)
     elif new_tls and "site_template" in changed:
         await remote.write(ROOT + "/nginx/html/index.html", _site_html(new_spec.site_template), mode=0o644)
         await remote.run("docker exec cdn-nginx nginx -t && docker exec cdn-nginx nginx -s reload", step="nginx")
-    if new_tls and "email" in changed:
+    if old_spec.transport == "hysteria2" and not needs_certificate(new_spec):
+        await _stop_hysteria_tls(remote, new_spec)
+    if needs_certificate(new_spec) and "email" in changed:
         cert_dir = ROOT + "/certbot"
         await remote.run(
             f"docker run --rm -v {cert_dir}/certs:/etc/letsencrypt -v {cert_dir}/var-lib:/var/lib/letsencrypt "
@@ -947,17 +1241,495 @@ async def apply_remote_changes(
     if "antitorrent" in installed.intersection(old_spec.addons) and changed.intersection(firewall_fields):
         await _nft_service(remote, "antitorrent", _antitorrent_rules(new_spec))
     if "shaping" in changed or (
-        artifacts.get("shaping", {}).get("enabled") and changed.intersection({"transport", "client_port"})
+        artifacts.get("shaping", {}).get("enabled")
+        and changed.intersection({"transport", "client_port", "cascade_routes"})
     ):
         await _shaping(remote, new_spec, artifacts, new_spec.shaping or {"enabled": False})
     if changed.intersection({"exit_ip", "exit_interface"}):
         await _cleanup_exit_alias(remote, new_spec, artifacts)
+    if new_spec.role == "haproxy_exit" and "client_port" in changed and old_spec.client_port != new_spec.client_port:
+        await log("Ожидание применения нового порта выхода HAProxy; оба порта защищены")
+        script = (
+            "import json,re,subprocess,sys,time\n"
+            "owner,old_port,new_port=sys.argv[1:]; deadline=time.monotonic()+40\n"
+            "def command(args):\n"
+            " return subprocess.run(args,capture_output=True,text=True,timeout=3)\n"
+            "while time.monotonic()<deadline:\n"
+            " try:\n"
+            "  inspected=command(['docker','inspect','remnanode'])\n"
+            "  if inspected.returncode==0:\n"
+            "   data=json.loads(inspected.stdout)[0]\n"
+            "   if (data.get('Config',{}).get('Labels') or {}).get('io.solobot.remnawave.owner')!=owner: raise SystemExit(33)\n"
+            "   top=command(['docker','top',data['Id'],'-eo','pid']); listeners=command(['ss','-tlnpH'])\n"
+            "   if data.get('State',{}).get('Running') and top.returncode==listeners.returncode==0:\n"
+            "    pids={int(line.strip()) for line in top.stdout.splitlines() if line.strip().isdigit()}\n"
+            "    old=[]; new=[]\n"
+            "    for line in listeners.stdout.splitlines():\n"
+            "     fields=line.split()\n"
+            "     if len(fields)<4: continue\n"
+            "     port=fields[3].rsplit(':',1)[-1]\n"
+            "     if port==old_port: old.append(line)\n"
+            "     if port==new_port: new.append({int(value) for value in re.findall(r'pid=(\\d+)',line)})\n"
+            "    if not old and new and all(ids and ids.issubset(pids) for ids in new): raise SystemExit(0)\n"
+            " except (subprocess.TimeoutExpired,json.JSONDecodeError,IndexError,KeyError): pass\n"
+            " time.sleep(2)\n"
+            "raise SystemExit(38)\n"
+        )
+        try:
+            await remote.run(
+                f"python3 -c {shlex.quote(script)} {owner_id(new_spec)} {old_spec.client_port} {new_spec.client_port}",
+                step="haproxy_verify",
+                timeout=55,
+            )
+        except InstallError:
+            raise InstallError(
+                "haproxy_verify",
+                "Нода ещё не подтвердила смену порта HAProxy; оба порта остаются защищены. Повторите проверку",
+            ) from None
+        from .haproxy import protect_haproxy_exit
+
+        await protect_haproxy_exit(remote, new_spec)
     if checkpoint:
         await checkpoint(artifacts)
 
 
+def _hysteria_certificate_command(spec: InstallSpec) -> str:
+    """Проверяет срок, домен и соответствие ключа TLS-сертификату."""
+    fullchain, private_key = [
+        ROOT + "/certbot/certs" + value.removeprefix("/etc/letsencrypt") for value in certificate_paths(spec)
+    ]
+    certificate, key = shlex.quote(fullchain), shlex.quote(private_key)
+    return (
+        f"openssl x509 -in {certificate} -checkend 86400 -checkhost {shlex.quote(spec.domain)} -noout && "
+        f"openssl verify -purpose sslserver -verify_hostname {shlex.quote(spec.domain)} "
+        f"-untrusted {certificate} {certificate} && "
+        f'test "$(openssl x509 -pubkey -noout -in {certificate})" = "$(openssl pkey -pubout -in {key})"'
+    )
+
+
+async def _check_hysteria_certificate_files(remote: RemoteServer, spec: InstallSpec) -> None:
+    """Не допускает запуск ноды без файлов смонтированного сертификата."""
+    paths = [ROOT + "/certbot/certs" + value.removeprefix("/etc/letsencrypt") for value in certificate_paths(spec)]
+    await remote.run(" && ".join("test -s " + shlex.quote(path) for path in paths), step="certificate")
+
+
+async def _prepare_hysteria_tls(remote: RemoteServer, spec: InstallSpec, artifacts: dict, log=None) -> None:
+    """Готовит сертификат Hysteria2 до первого запуска профиля."""
+    await ensure_http_tools(remote)
+    await remote.run(
+        f"command -v openssl >/dev/null || ( {APT} update && {APT} install -y openssl )",
+        step="certificate",
+        timeout=900,
+    )
+    cert_dir = ROOT + "/certbot"
+    validation = _hysteria_certificate_command(spec)
+    existing = await remote.run(f"( {validation} ) >/dev/null 2>&1 && echo YES || true", step="certificate")
+    if "YES" not in existing:
+        if log:
+            await log("Выпуск TLS-сертификата Hysteria2 через порт 80/TCP")
+        await remote.run("test -z \"$(ss -tlnH 'sport = :80')\"", step="certificate")
+        await remote.run(
+            f"mkdir -p {cert_dir}/certs {cert_dir}/var-lib && docker run --rm --network host "
+            f"-v {cert_dir}/certs:/etc/letsencrypt -v {cert_dir}/var-lib:/var/lib/letsencrypt "
+            "certbot/certbot:v3.2.0 certonly --standalone --non-interactive --agree-tos --keep-until-expiring "
+            f"--cert-name {shlex.quote(spec.domain)} --email {shlex.quote(spec.email)} -d {shlex.quote(spec.domain)}",
+            step="certificate",
+            timeout=300,
+        )
+    await remote.run(validation, step="certificate")
+    renewal = (
+        "import hashlib,json,pathlib,re,subprocess,sys,time\n"
+        f"root=pathlib.Path({ROOT!r}); owner={owner_id(spec)!r}; domain={spec.domain!r}\n"
+        "if (root/'.owner').read_text().strip()!=owner: raise SystemExit(33)\n"
+        "def node():\n"
+        " result=subprocess.run(['docker','inspect','remnanode'],capture_output=True)\n"
+        " if result.returncode: return None\n"
+        " data=json.loads(result.stdout)[0]\n"
+        " if (data.get('Config',{}).get('Labels') or {}).get('io.solobot.remnawave.owner')!=owner: raise SystemExit(33)\n"
+        " if not any(m.get('Source')==str(root/'certbot'/'certs') and m.get('Destination')=='/etc/letsencrypt' "
+        "and m.get('RW') is False for m in data.get('Mounts',[])): raise SystemExit(34)\n"
+        " return data\n"
+        "data=node()\n"
+        "if data is None: raise SystemExit(0)\n"
+        "certificate=root/'certbot'/'certs'/'live'/domain/'fullchain.pem'\n"
+        "before=hashlib.sha256(certificate.read_bytes()).hexdigest()\n"
+        "pending=root/'certbot'/('renew-pending-'+domain+'.json')\n"
+        "if pending.is_symlink(): raise SystemExit(34)\n"
+        "state=json.loads(pending.read_text()) if pending.is_file() else "
+        "{'owner':owner,'domain':domain,'hash':before,'container_id':data['Id'],'was_running':bool(data.get('State',{}).get('Running'))}\n"
+        "if state.get('owner')!=owner or state.get('domain')!=domain: raise SystemExit(33)\n"
+        "if not pending.is_file():\n"
+        " temporary=pending.with_suffix('.tmp')\n"
+        " if temporary.is_symlink(): raise SystemExit(34)\n"
+        " temporary.write_text(json.dumps(state)); temporary.chmod(0o600); temporary.replace(pending)\n"
+        "subprocess.run(['docker','run','--rm','--network','host','-v',str(root/'certbot'/'certs')+':/etc/letsencrypt',"
+        "'-v',str(root/'certbot'/'var-lib')+':/var/lib/letsencrypt','certbot/certbot:v3.2.0','renew','--standalone',"
+        "'--cert-name',domain,'--non-interactive','--quiet'],check=True)\n"
+        "after=hashlib.sha256(certificate.read_bytes()).hexdigest()\n"
+        "if state.get('hash')==after:\n"
+        " pending.unlink(); raise SystemExit(0)\n"
+        f"subprocess.run(['bash','-c',{validation!r}],check=True,stdout=subprocess.DEVNULL)\n"
+        "current=node()\n"
+        "if current is None or current['Id']!=data['Id']: raise SystemExit(35)\n"
+        "restart=current.get('State',{}).get('Running') or "
+        "(state.get('container_id')==current['Id'] and state.get('was_running') is True)\n"
+        "if restart:\n"
+        " subprocess.run(['docker','restart',data['Id']],check=True,stdout=subprocess.DEVNULL)\n"
+        " for attempt in range(45):\n"
+        "  current=node()\n"
+        "  if current is None or current['Id']!=data['Id']: raise SystemExit(35)\n"
+        "  top=subprocess.run(['docker','top',data['Id'],'-eo','pid'],capture_output=True,text=True,check=True)\n"
+        "  pids={int(line.strip()) for line in top.stdout.splitlines() if line.strip().isdigit()}\n"
+        f"  result=subprocess.run(['ss','-ulnpH','sport = :{spec.client_port}'],capture_output=True,text=True,check=True)\n"
+        "  if any((found:={int(value) for value in re.findall(r'pid=(\\d+)',line)}) and found.issubset(pids) for line in result.stdout.splitlines()): break\n"
+        "  time.sleep(2)\n"
+        " else: raise SystemExit(36)\n"
+        "pending.unlink()\n"
+    )
+    await remote.write(ROOT + "/certbot/renew-hysteria.py", renewal, mode=0o700)
+    await remote.write(
+        ROOT + "/certbot/renew.sh",
+        f"set -eu\nflock -w 120 {_LOCK} python3 {ROOT}/certbot/renew-hysteria.py\n",
+        mode=0o700,
+    )
+    await remote.write(
+        "/etc/systemd/system/solobot-remnawave-cert.service",
+        "[Unit]\nDescription=Renew node TLS certificate\nAfter=docker.service\n"
+        f"[Service]\nType=oneshot\nTimeoutStartSec=600\nExecStart=/bin/bash {ROOT}/certbot/renew.sh\n",
+        mode=0o644,
+    )
+    await remote.write(
+        "/etc/systemd/system/solobot-remnawave-cert.timer",
+        "[Unit]\nDescription=Node certificate renewal\n[Timer]\nOnCalendar=*-*-* 03,15:00:00\n"
+        "RandomizedDelaySec=600\nPersistent=true\n[Install]\nWantedBy=timers.target\n",
+        mode=0o644,
+    )
+    await remote.run(
+        "systemctl daemon-reload && systemctl enable --now solobot-remnawave-cert.timer", step="certificate"
+    )
+    artifacts["certificate_domain"] = spec.domain
+
+
+async def _stop_hysteria_tls(remote: RemoteServer, spec: InstallSpec) -> None:
+    """Отключает только собственное продление сертификата Hysteria2."""
+    script = (
+        "import hashlib,json,pathlib,subprocess,sys\n"
+        "root=pathlib.Path(sys.argv[1]); owner=sys.argv[2]\n"
+        "if (root/'.owner').read_text().strip()!=owner: raise SystemExit(33)\n"
+        "managed=json.loads((root/'.managed-files.json').read_text())\n"
+        "paths=[root/'certbot'/'renew.sh',pathlib.Path('/etc/systemd/system/solobot-remnawave-cert.timer')]\n"
+        "for path in paths:\n"
+        " if not path.is_file() or path.is_symlink() or managed.get(str(path))!=hashlib.sha256(path.read_bytes()).hexdigest(): raise SystemExit(34)\n"
+        "subprocess.run(['systemctl','disable','--now','solobot-remnawave-cert.timer'],check=True)\n"
+    )
+    await remote.run(f"python3 -c {shlex.quote(script)} {ROOT} {owner_id(spec)}", step="certificate")
+
+
+def yandex_v2_origin_fingerprint(spec: InstallSpec) -> str:
+    """Связывает origin с доменом, адресом и владельцем."""
+    value = [spec.domain, spec.address, owner_id(spec)]
+    return hashlib.sha256(json.dumps(value, separators=(",", ":")).encode()).hexdigest()
+
+
+def yandex_v2_origin_ready(spec: InstallSpec, artifacts: dict) -> bool:
+    """Проверяет сохранённую готовность только собственного origin."""
+    state = artifacts.get("yandex_v2_origin")
+    return (
+        isinstance(state, dict)
+        and state.get("domain") == spec.domain
+        and state.get("address") == spec.address
+        and state.get("owner_id") == owner_id(spec)
+        and state.get("fingerprint") == yandex_v2_origin_fingerprint(spec)
+        and all(state.get(key) is True for key in ("http_ready", "certificate_ready", "tls_ready"))
+    )
+
+
+def _yandex_cname_script() -> str:
+    """Собирает ограниченную проверку CNAME на авторитетных DNS."""
+    return """import json,re,subprocess,sys
+domain,target=sys.argv[1:3]
+nameservers=json.loads(sys.argv[3])
+confirmed=False
+for nameserver in nameservers:
+ try:
+  result=subprocess.run(['dig','+tcp','+norecurse','+time=2','+tries=1','@'+nameserver,domain,'CNAME','+comments','+answer','+noauthority','+noadditional'],capture_output=True,text=True,encoding='ascii',errors='replace',timeout=4)
+ except (OSError,subprocess.TimeoutExpired):
+  continue
+ if result.returncode or len(result.stdout)>262144: continue
+ text=result.stdout
+ if re.search(r'^;; ->>HEADER<<-.*\\bstatus:\\s*NOERROR(?:,|\\s)',text,re.M) is None: continue
+ flags=re.search(r'^;; flags:\\s*([^;]*);',text,re.M)
+ if flags is None or not {'qr','aa'}.issubset(flags.group(1).split()): continue
+ own=[]
+ for line in text.splitlines():
+  if not line.strip() or line.lstrip().startswith(';'): continue
+  fields=line.split()
+  if len(fields)==5 and fields[1].isdecimal() and fields[2].upper()=='IN' and fields[0].lower().rstrip('.')==domain:
+   own.append(fields)
+ if len(own)==1 and own[0][3].upper()=='CNAME' and own[0][4].lower().rstrip('.')==target:
+  confirmed=True
+  break
+print(json.dumps({'confirmed':confirmed}))
+"""
+
+
+async def confirm_yandex_cname(remote: RemoteServer, spec: InstallSpec, artifacts: dict) -> bool:
+    """Сверяет CNAME напрямую без доверия устаревшим DNS-кешам."""
+    from .types import _domain
+
+    state = artifacts.get("cloud")
+    if (
+        spec.transport != "cdn_yandex_v2"
+        or not isinstance(spec.domain, str)
+        or spec.domain != spec.cdn_domain
+        or not isinstance(state, dict)
+    ):
+        return False
+    nameservers = state.get("cname_nameservers")
+    target = state.get("cname_target")
+    if (
+        not isinstance(nameservers, list)
+        or not 1 <= len(nameservers) <= 8
+        or not isinstance(target, str)
+        or any(not isinstance(nameserver, str) for nameserver in nameservers)
+    ):
+        return False
+    try:
+        domain = _domain(spec.cdn_domain)
+        target = _domain(target)
+        nameservers = list(dict.fromkeys(_domain(nameserver) for nameserver in nameservers))
+    except ValueError:
+        return False
+    if target == domain:
+        return False
+    command = shlex.join(["python3", "-c", _yandex_cname_script(), domain, target, json.dumps(nameservers)])
+    try:
+        raw = await remote.run(command, step="cloud", timeout=40, secret=True)
+        if not isinstance(raw, str) or len(raw) > 2048:
+            return False
+        result = json.loads(raw)
+        return isinstance(result, dict) and result.get("confirmed") is True
+    except (InstallError, TypeError, ValueError):
+        return False
+
+
+def _yandex_v2_health(spec: InstallSpec) -> tuple[str, str]:
+    """Возвращает отдельную проверку собственного origin."""
+    return "/solobot-cdn-health-" + owner_id(spec)[:16], "solobot cdn origin ok\n"
+
+
+def _yandex_v2_nginx_config(spec: InstallSpec, artifacts: dict, *, tls: bool) -> str:
+    """Собирает origin с локальной проверкой ACME и резервом CM."""
+    path = artifacts.get("xhttp_path")
+    if not isinstance(path, str) or not re.fullmatch(r"/(?:[A-Za-z0-9_-]+/){3}", path):
+        raise InstallError("nginx", "Некорректный путь XHTTP", retryable=False)
+    certificate_id = (artifacts.get("cloud") or {}).get("certificate_id")
+    if certificate_id is not None and (
+        not isinstance(certificate_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,100}", certificate_id)
+    ):
+        raise InstallError("nginx", "Некорректный сертификат Certificate Manager", retryable=False)
+    health_path, health_body = _yandex_v2_health(spec)
+    fallback = (
+        "rewrite ^/\\.well-known/acme-challenge/([A-Za-z0-9_-]+)$ "
+        f"https://validation.certificate-manager.api.cloud.yandex.net/{certificate_id}/$1 permanent;"
+        if certificate_id
+        else "return 404;"
+    )
+    common = (
+        "root /usr/share/nginx/html; index index.html; server_tokens off;\n"
+        "client_header_buffer_size 64k; large_client_header_buffers 8 128k;\n"
+        "add_header Cache-Control 'no-store,no-cache,must-revalidate' always;\n"
+        "add_header CDN-Cache-Control no-store always;\n"
+        "location ~ ^/\\.well-known/acme-challenge/[A-Za-z0-9_-]+$ { try_files $uri @cmchallenge; }\n"
+        f"location @cmchallenge {{ {fallback} }}\n"
+        f"location = {health_path} {{ default_type text/plain; return 200 {json.dumps(health_body)}; }}\n"
+        "location / { try_files $uri $uri/ =404; }\n"
+    )
+    config = f"server {{ listen 80; listen [::]:80; server_name {spec.domain};\n{common}}}\n"
+    if tls:
+        certificate = f"/etc/letsencrypt/live/{spec.domain}"
+        config += (
+            f"server {{ listen 7443 ssl; listen [::]:7443 ssl; http2 on; server_name {spec.domain};\n"
+            f"ssl_certificate {certificate}/fullchain.pem; ssl_certificate_key {certificate}/privkey.pem;\n"
+            "ssl_protocols TLSv1.2 TLSv1.3;\n"
+            + common
+            + f"location ^~ {path} {{ proxy_pass http://127.0.0.1:4443; proxy_http_version 1.1; "
+            'proxy_set_header Connection ""; proxy_set_header Host $host; '
+            "proxy_buffering off; proxy_request_buffering off; proxy_cache off; "
+            "proxy_read_timeout 3600s; proxy_send_timeout 3600s; client_max_body_size 0; }\n}\n"
+        )
+    return config
+
+
+async def _confirm_yandex_v2_origin(remote: RemoteServer, spec: InstallSpec, artifacts: dict) -> None:
+    """Проверяет TLS и локальный XHTTP без обращения к DNS домена."""
+    health_path, health_body = _yandex_v2_health(spec)
+    connect = shlex.quote(f"{spec.domain}:7443:127.0.0.1:7443")
+    curl = f"curl --silent --show-error --max-time 20 --noproxy '*' --connect-to {connect} "
+    result = await remote.run(
+        curl + "--fail " + shlex.quote(f"https://{spec.domain}:7443{health_path}"), step="origin", timeout=30
+    )
+    if result != health_body:
+        raise InstallError("origin", "Origin не подтвердил HTTPS и собственную проверочную страницу")
+    await remote.run(
+        "for i in $(seq 1 60); do ss -tlnH 'sport = :4443' | grep -q 127.0.0.1 && exit 0; sleep 5; done; exit 1",
+        step="origin",
+        timeout=310,
+    )
+    status = await remote.run(
+        curl + "-o /dev/null -w '%{http_code}' " + shlex.quote(f"https://{spec.domain}:7443{artifacts['xhttp_path']}"),
+        step="origin",
+        timeout=30,
+    )
+    if status.strip() != "400":
+        raise InstallError("origin", "Origin не подтвердил цепочку nginx → Xray (ожидался HTTP 400)")
+    artifacts["yandex_v2_origin"] = {
+        "domain": spec.domain,
+        "address": spec.address,
+        "owner_id": owner_id(spec),
+        "fingerprint": yandex_v2_origin_fingerprint(spec),
+        "http_ready": True,
+        "certificate_ready": True,
+        "tls_ready": True,
+        "health_path": health_path,
+        "health_body": health_body,
+    }
+
+
+async def sync_yandex_http_origin(remote: RemoteServer, spec: InstallSpec, artifacts: dict) -> None:
+    """Синхронизирует только собственные HTTP-проверки сертификата CM."""
+    if spec.transport != "cdn_yandex_v2":
+        raise InstallError("origin", "HTTP-проверка CM предназначена только для CDN Яндекс 2", retryable=False)
+    state = artifacts.get("cloud") or {}
+    certificate_id = state.get("certificate_id")
+    challenges = state.get("http_challenges")
+    if not isinstance(certificate_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,100}", certificate_id):
+        raise InstallError("origin", "Не сохранён сертификат Certificate Manager", retryable=False)
+    if not isinstance(challenges, list) or len(challenges) > 20:
+        raise InstallError("origin", "Некорректные HTTP-проверки Certificate Manager", retryable=False)
+    pending = {}
+    for challenge in challenges:
+        path = challenge.get("path") if isinstance(challenge, dict) else None
+        content = challenge.get("content") if isinstance(challenge, dict) else None
+        if (
+            not isinstance(path, str)
+            or not re.fullmatch(r"/\.well-known/acme-challenge/[A-Za-z0-9_-]{1,256}", path)
+            or not isinstance(content, str)
+            or not content
+            or len(content) > 16384
+            or any(character in content for character in "\x00\r\n")
+            or path in pending
+        ):
+            raise InstallError("origin", "Некорректные HTTP-проверки Certificate Manager", retryable=False)
+        pending[path] = content
+    if not yandex_v2_origin_ready(spec, artifacts):
+        raise InstallError("origin", "Не подтверждён собственный HTTPS origin для проверки CM", retryable=False)
+    await remote.run(f'test "$(cat {ROOT}/.owner)" = {owner_id(spec)}', step="origin")
+    await _check_container_owner(remote, spec, "cdn-nginx")
+    for path, content in pending.items():
+        await remote.write(ROOT + "/nginx/html" + path, content, mode=0o644)
+    await remote.write(
+        ROOT + "/nginx/conf/default.conf", _yandex_v2_nginx_config(spec, artifacts, tls=True), mode=0o644
+    )
+    await remote.run("docker exec cdn-nginx nginx -t && docker exec cdn-nginx nginx -s reload", step="origin")
+    await _confirm_yandex_v2_origin(remote, spec, artifacts)
+
+
+async def _deploy_yandex_v2_tls(remote: RemoteServer, spec: InstallSpec, artifacts: dict, log) -> None:
+    """Развёртывает один домен с непрерывным продлением через CDN."""
+    await ensure_http_tools(remote)
+    await remote.run(
+        f"command -v dig >/dev/null || ( {APT} update && {APT} install -y dnsutils )",
+        step="dependencies",
+        timeout=900,
+    )
+    await _replace_container(remote, spec, "cdn-nginx")
+    cert_dir = ROOT + "/certbot"
+    webroot = ROOT + "/nginx/html"
+    await remote.run(f"mkdir -p {cert_dir}/certs {cert_dir}/var-lib", step="certificate")
+    await remote.write(webroot + "/index.html", _site_html(spec.site_template), mode=0o644)
+    compose = {
+        "services": {
+            "cdn-nginx": {
+                "container_name": "cdn-nginx",
+                "image": "nginx:1.28",
+                "network_mode": "host",
+                "restart": "always",
+                "labels": {"io.solobot.remnawave.owner": owner_id(spec)},
+                "volumes": [
+                    "./conf:/etc/nginx/conf.d:ro",
+                    "./html:/usr/share/nginx/html:ro",
+                    cert_dir + "/certs:/etc/letsencrypt:ro",
+                ],
+            }
+        }
+    }
+    await remote.write(ROOT + "/nginx/compose.json", json.dumps(compose))
+    certbot = (
+        "docker run --rm --network host "
+        f"-v {cert_dir}/certs:/etc/letsencrypt -v {cert_dir}/var-lib:/var/lib/letsencrypt "
+        f"-v {webroot}:/var/www/acme certbot/certbot:v3.2.0 "
+    )
+    existing = await remote.run(
+        f"test -s {shlex.quote(cert_dir + '/certs/live/' + spec.domain + '/fullchain.pem')} && echo YES || true",
+        step="certificate",
+    )
+    start = (
+        f"cd {ROOT}/nginx && docker compose -f compose.json run --rm --no-deps cdn-nginx nginx -t && "
+        "docker compose -f compose.json up -d --force-recreate"
+    )
+    if existing.strip() != "YES":
+        await log("Запуск HTTP origin и выпуск сертификата через webroot")
+        await remote.write(
+            ROOT + "/nginx/conf/default.conf", _yandex_v2_nginx_config(spec, artifacts, tls=False), mode=0o644
+        )
+        await remote.run(start, step="nginx", timeout=600)
+        await remote.run(
+            certbot + "certonly --webroot -w /var/www/acme --non-interactive --agree-tos "
+            f"--email {shlex.quote(spec.email)} --cert-name {shlex.quote(spec.domain)} -d {shlex.quote(spec.domain)}",
+            step="certificate",
+            timeout=300,
+        )
+    await remote.write(
+        ROOT + "/nginx/conf/default.conf", _yandex_v2_nginx_config(spec, artifacts, tls=True), mode=0o644
+    )
+    await remote.run(start, step="nginx", timeout=600)
+    renewal = (
+        f"set -eu\nflock -w 120 {_LOCK} bash -c "
+        + shlex.quote(
+            certbot + f"renew --webroot -w /var/www/acme --cert-name {shlex.quote(spec.domain)} --quiet && "
+            "docker exec cdn-nginx nginx -t && docker exec cdn-nginx nginx -s reload"
+        )
+        + "\n"
+    )
+    await remote.write(ROOT + "/certbot/renew.sh", renewal, mode=0o700)
+    await remote.write(
+        "/etc/systemd/system/solobot-remnawave-cert.service",
+        "[Unit]\nDescription=Renew node TLS certificate\nAfter=docker.service\n"
+        f"[Service]\nType=oneshot\nExecStart=/bin/bash {ROOT}/certbot/renew.sh\n",
+        mode=0o644,
+    )
+    await remote.write(
+        "/etc/systemd/system/solobot-remnawave-cert.timer",
+        "[Unit]\nDescription=Node certificate renewal\n[Timer]\nOnCalendar=*-*-* 03,15:00:00\n"
+        "RandomizedDelaySec=600\nPersistent=true\n[Install]\nWantedBy=timers.target\n",
+        mode=0o644,
+    )
+    await remote.run(
+        "systemctl daemon-reload && systemctl enable --now solobot-remnawave-cert.timer", step="certificate"
+    )
+    await _confirm_yandex_v2_origin(remote, spec, artifacts)
+
+
 async def _deploy_tls(remote: RemoteServer, spec: InstallSpec, artifacts: dict, log) -> None:
     """Выпускает сертификат и запускает собственный nginx-контейнер."""
+    if not _uses_tls(spec):
+        raise InstallError(
+            "certificate", "Для этой роли и транспорта не используется собственный TLS-прокси", retryable=False
+        )
+    if spec.transport == "cdn_yandex_v2":
+        await _deploy_yandex_v2_tls(remote, spec, artifacts, log)
+        return
     await ensure_http_tools(remote)
     domain = spec.domain
     cert_dir = ROOT + "/certbot"
@@ -1099,12 +1871,21 @@ def _site_html(template: str) -> str:
 
 def _nginx_config(spec: InstallSpec, artifacts: dict) -> str:
     """Создаёт изолированный TLS-прокси без изменения системного nginx."""
+    if spec.transport == "cdn_yandex_v2":
+        return _yandex_v2_nginx_config(spec, artifacts, tls=True)
     certificate = f"/etc/letsencrypt/live/{spec.domain}"
     tls = (
         f"ssl_certificate {certificate}/fullchain.pem;\nssl_certificate_key {certificate}/privkey.pem;\n"
         "ssl_protocols TLSv1.2 TLSv1.3;\nserver_tokens off;\n"
     )
     if spec.transport == "vless_tcp_selfsteal":
+        public_site = (
+            f"server {{ listen 443 ssl; listen [::]:443 ssl; http2 on; server_name {spec.domain};\n"
+            + tls
+            + "root /usr/share/nginx/html; index index.html; location / { try_files $uri $uri/ /index.html; }\n}\n"
+            if spec.role == "haproxy_exit"
+            else ""
+        )
         return (
             f"server {{ listen 80; listen [::]:80; server_name {spec.domain}; "
             "location / { return 301 https://$host$request_uri; } }\n"
@@ -1112,6 +1893,7 @@ def _nginx_config(spec: InstallSpec, artifacts: dict) -> str:
             + tls
             + "set_real_ip_from 127.0.0.1; real_ip_header proxy_protocol;\n"
             "root /usr/share/nginx/html; index index.html; location / { try_files $uri $uri/ /index.html; }\n}\n"
+            + public_site
         )
     path = artifacts.get("xhttp_path")
     if not isinstance(path, str) or not re.fullmatch(r"/[a-z0-9]+/[a-z0-9]+/[a-z0-9]+/", path):

@@ -1,6 +1,6 @@
 import asyncio
 
-from datetime import datetime
+from datetime import UTC, datetime
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -9,12 +9,22 @@ from database.access.resolution import UserId, panel_identity_fields, subscripti
 from database.users import mark_trial_started_if_eligible
 from hooks.processors import process_extract_cryptolink_from_result
 from logger import (
-    CLOGGER as logger,
     PANEL_REMNA,
     PANEL_XUI,
+    colored_logger as logger,
 )
-from panels._3xui import ClientConfig, _update_client, add_client, attach_client, client_exists, get_xui_instance
+from panels._3xui import (
+    ClientConfig,
+    _update_client,
+    add_client,
+    attach_client,
+    client_exists,
+    get_xui_instance,
+    reset_client_traffic,
+)
 from services.cluster_access import is_server_configured, resolve_tariff_servers
+from services.hwid_limits import sync_user_limits
+from services.subscription_links import panel_subscription_short_uuid
 from settings.config import PUBLIC_LINK, REMNAWAVE_LOGIN, REMNAWAVE_PASSWORD, SUPERNODE
 
 from .aggregated_links import make_aggregated_link
@@ -42,6 +52,7 @@ async def create_key_on_cluster(
     from panels.remnawave import get_vless_link_for_remnawave_by_username
     from panels.remnawave_runtime import remnawave_api
     from services.clusters import check_server_key_limit
+    from services.tariffs.traffic_reset import traffic_strategy
 
     try:
         owner_ref = await user_id_from_legacy_ref(session, tg_id)
@@ -71,7 +82,6 @@ async def create_key_on_cluster(
             raise ValueError(f"Нет доступных серверов в кластере {cluster_id}")
 
         tariff = None
-        subgroup_title = None
         need_vless_key = False
 
         traffic_limit_bytes_value = 0
@@ -98,7 +108,6 @@ async def create_key_on_cluster(
             else:
                 device_limit_value = int(hwid_limit)
 
-            subgroup_title = tariff.get("subgroup_title")
             need_vless_key = bool(tariff.get("vless"))
             external_squad_uuid = tariff.get("external_squad") or None
         else:
@@ -147,16 +156,14 @@ async def create_key_on_cluster(
                 if not logged_in:
                     logger.error(f"{PANEL_REMNA} Не удалось войти в Remnawave API")
                 else:
-                    expire_at = datetime.utcfromtimestamp(expiry_timestamp / 1000).isoformat() + "Z"
+                    expire_at = datetime.fromtimestamp(expiry_timestamp / 1000, UTC).isoformat().replace("+00:00", "Z")
                     inbound_ids = [s.get("inbound_id") for s in remnawave_servers if s.get("inbound_id")]
                     if inbound_ids:
-                        short_uuid = None
-                        if remnawave_link and "/" in remnawave_link:
-                            short_uuid = remnawave_link.rstrip("/").split("/")[-1]
+                        short_uuid = panel_subscription_short_uuid(remnawave_link, email)
 
                         user_data = {
                             "username": email,
-                            "trafficLimitStrategy": "NO_RESET",
+                            "trafficLimitStrategy": traffic_strategy(tariff),
                             "expireAt": expire_at,
                             "activeInternalSquads": inbound_ids,
                             "uuid": client_id,
@@ -191,11 +198,13 @@ async def create_key_on_cluster(
                                 and str(existing.get("vlessUuid") or existing.get("uuid") or "") == str(client_id)
                                 and str(existing.get("username") or "") == email
                             ):
-                                restored = await remna.update_user(
+                                restored = await sync_user_limits(
+                                    remna,
                                     uuid=client_id,
                                     lookup_username=email,
                                     expire_at=expire_at,
                                     active_user_inbounds=inbound_ids,
+                                    traffic_limit_strategy=traffic_strategy(tariff),
                                     traffic_limit_bytes=traffic_limit_bytes_value,
                                     hwid_device_limit=device_limit_value,
                                     external_squad_uuid=external_squad_uuid or "",
@@ -262,7 +271,6 @@ async def create_key_on_cluster(
                         is_trial=is_trial,
                         total_traffic_limit_bytes=traffic_limit_bytes_value,
                         device_limit_value=device_limit_value,
-                        reuse_existing=reuse_existing,
                     )
                     xui_confirmed = xui_confirmed or confirmed is True
             else:
@@ -278,7 +286,6 @@ async def create_key_on_cluster(
                         is_trial=is_trial,
                         total_traffic_limit_bytes=traffic_limit_bytes_value,
                         device_limit_value=device_limit_value,
-                        reuse_existing=reuse_existing,
                     )
                     for server in xui_servers
                 ]
@@ -289,7 +296,6 @@ async def create_key_on_cluster(
             raise ValueError("Создание ключа не подтверждено ни на одном сервере")
 
         cluster_all = enabled_servers
-        subgroup_code = subgroup_title if subgroup_title else None
 
         link_ref = await subscription_owner_ref(session, tg_id)
 
@@ -300,7 +306,6 @@ async def create_key_on_cluster(
             email=email,
             client_id=final_client_id,
             tg_id=link_ref,
-            subgroup_code=subgroup_code,
             remna_link_override=remnawave_key or remnawave_link_value,
             plan=plan,
         )
@@ -324,6 +329,7 @@ async def create_key_on_cluster(
                 current_device_limit=current_device_limit,
                 current_traffic_limit=current_traffic_limit_gb,
                 selected_price_rub=selected_price_rub,
+                trial_issued=bool(is_trial or (tariff and tariff.get("group_code") == "trial")),
             )
             await mark_trial_started_if_eligible(session, tg_id)
             try:
@@ -354,10 +360,10 @@ async def create_client_on_server(
     plan: int | None = None,
     session: AsyncSession | None = None,
     is_trial: bool = False,
-    total_traffic_limit_bytes: int = 0,
-    device_limit_value: int = 0,
-    reuse_existing: bool = False,
+    total_traffic_limit_bytes: int | None = None,
+    device_limit_value: int | None = None,
     panel_tg_id: int | None = None,
+    reset_traffic: bool = False,
 ) -> bool:
     """Создаёт клиента и подтверждает его наличие на сервере."""
 
@@ -389,20 +395,23 @@ async def create_client_on_server(
             sub_id = unique_email
         unique_email = unique_email.lower()
 
-        if plan is not None and (total_traffic_limit_bytes == 0 or device_limit_value == 0):
+        if plan is not None and (total_traffic_limit_bytes is None or device_limit_value is None):
             tariff = await get_tariff_by_id(session, plan)
             logger.debug(f"{PANEL_XUI} [Tariff Debug] Получен тариф: {tariff}")
             if not tariff:
                 raise ValueError(f"{PANEL_XUI} Тариф с id={plan} не найден.")
 
-            if total_traffic_limit_bytes == 0:
+            if total_traffic_limit_bytes is None:
                 raw_limit = tariff.get("traffic_limit")
                 base_gb = int(raw_limit) if raw_limit else 0
                 total_traffic_limit_bytes = base_gb * 1024 * 1024 * 1024
 
-            if device_limit_value == 0:
+            if device_limit_value is None:
                 raw_device_limit = tariff.get("device_limit")
                 device_limit_value = int(raw_device_limit) if raw_device_limit is not None else 0
+
+        total_traffic_limit_bytes = int(total_traffic_limit_bytes or 0)
+        device_limit_value = int(device_limit_value or 0)
 
         confirmed = False
         try:
@@ -411,7 +420,7 @@ async def create_client_on_server(
                 f"bytes={total_traffic_limit_bytes}, Devices={device_limit_value}"
             )
             traffic_limit_bytes = total_traffic_limit_bytes
-            reuse_client = reuse_existing and await client_exists(xui, unique_email)
+            reuse_client = await client_exists(xui, unique_email)
             if not reuse_client:
                 result = await add_client(
                     xui,
@@ -430,7 +439,7 @@ async def create_client_on_server(
                 confirmed = bool(
                     result and result.get("status") == "success" and str(result.get("client_id") or "") == client_id
                 )
-                reuse_client = bool(reuse_existing and result and result.get("status") == "duplicate")
+                reuse_client = bool(result and result.get("status") == "duplicate")
             if reuse_client:
                 client, _ = await attach_client(xui, int(inbound_id), unique_email, client_id)
                 client.update(
@@ -441,6 +450,8 @@ async def create_client_on_server(
                     tgId=int(panel_tg) if panel_tg and int(panel_tg) > 0 else 0,
                 )
                 await _update_client(xui, unique_email, client)
+                if reset_traffic:
+                    await reset_client_traffic(xui, int(inbound_id), unique_email, client_id)
                 confirmed = True
             if confirmed:
                 logger.info(f"{PANEL_XUI} [Client] Клиент успешно добавлен на сервер {server_name}")

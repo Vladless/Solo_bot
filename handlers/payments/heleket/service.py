@@ -1,5 +1,3 @@
-import base64
-import hashlib
 import json
 import time
 
@@ -14,27 +12,31 @@ from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from core.settings.payments_config import PAYMENTS_CONFIG
 from database import register_pending_payment
 from database.access.resolution import TelegramId
 from database.payments import resolve_payment_creation_owner
-from services.payments.checkout_snapshot import capture_payment_checkout
 from database.users import get_user_language
+from handlers.payments.access import balance_topup_enabled
 from handlers.payments.keyboards import (
-    balance_fallback_kb,
     build_amounts_keyboard,
     parse_amount_from_callback,
     pay_keyboard,
     payment_options_for_user,
+    reject_payment_amount,
 )
 from handlers.utils import edit_or_send_message
 from logger import logger
+from services.payments.checkout_snapshot import capture_payment_checkout
 from services.payments.currency_rates import (
     format_for_user,
     get_rub_rate,
     pick_currency,
     to_rub,
 )
-from services.payments.owner_refs import payment_owner_token
+from services.payments.heleket.signature import heleket_signature
+from services.payments.limits import payment_limit_error
+from services.payments.owner_refs import payment_order_id, payment_owner_token
 from services.payments.payment_links import register_payment_creator
 from settings.buttons import BACK, HELEKET, PAY_2
 from settings.config import (
@@ -43,7 +45,6 @@ from settings.config import (
     HELEKET_MERCHANT_ID,
     HELEKET_RETURN_URL,
     HELEKET_SUCCESS_URL,
-    PROVIDERS_ENABLED,
 )
 from settings.texts import (
     HELEKET_CRYPTO_DESCRIPTION,
@@ -63,7 +64,7 @@ class ReplenishBalanceHeleket(StatesGroup):
 
 HELEKET_METHODS = {
     "crypto": {
-        "enable": PROVIDERS_ENABLED.get("HELEKET", False),
+        "provider_key": "HELEKET",
         "currency": "USD",
         "to_currency": None,
         "button": HELEKET,
@@ -81,13 +82,15 @@ async def process_callback_pay_heleket(
         await state.clear()
 
         if not method_name:
-            enabled_methods = [name for name, m in HELEKET_METHODS.items() if m["enable"]]
+            enabled_methods = [
+                name for name, m in HELEKET_METHODS.items() if PAYMENTS_CONFIG.get(m["provider_key"], False)
+            ]
             if len(enabled_methods) == 1:
                 method_name = enabled_methods[0]
 
         if method_name:
             method = HELEKET_METHODS.get(method_name)
-            if not method or not method["enable"]:
+            if not method or not PAYMENTS_CONFIG.get(method["provider_key"], False):
                 await edit_or_send_message(
                     target_message=callback_query.message,
                     text="Ошибка: выбранный способ оплаты недоступен.",
@@ -120,9 +123,9 @@ async def process_callback_pay_heleket(
 
         builder = InlineKeyboardBuilder()
         for name, method in HELEKET_METHODS.items():
-            if method["enable"]:
+            if PAYMENTS_CONFIG.get(method["provider_key"], False):
                 builder.row(InlineKeyboardButton(text=method["button"], callback_data=f"heleket_method|{name}"))
-        builder.row(InlineKeyboardButton(text=BACK, callback_data="balance"))
+        builder.row(InlineKeyboardButton(text=BACK, callback_data="balance" if balance_topup_enabled() else "profile"))
 
         await edit_or_send_message(
             target_message=callback_query.message,
@@ -140,12 +143,12 @@ async def process_callback_pay_heleket(
         await callback_query.answer("Произошла ошибка при инициализации платежа. Попробуйте позже.", show_alert=True)
 
 
-@router.callback_query(F.data.startswith("heleket_method|"))
+@router.callback_query(F.data.startswith("heleket_method|"), flags={"balance_topup": True})
 async def process_method_selection(callback_query: types.CallbackQuery, state: FSMContext, session: AsyncSession):
     method_name = callback_query.data.split("|")[1]
     method = HELEKET_METHODS.get(method_name)
 
-    if not method or not method["enable"]:
+    if not method or not PAYMENTS_CONFIG.get(method["provider_key"], False):
         await edit_or_send_message(
             target_message=callback_query.message,
             text="Ошибка: выбранный способ оплаты недоступен.",
@@ -175,7 +178,7 @@ async def process_method_selection(callback_query: types.CallbackQuery, state: F
     await state.set_state(ReplenishBalanceHeleket.choosing_amount)
 
 
-@router.callback_query(F.data.startswith("heleket_custom_amount|"))
+@router.callback_query(F.data.startswith("heleket_custom_amount|"), flags={"balance_topup": True})
 async def process_custom_amount_button(callback_query: types.CallbackQuery, state: FSMContext, session: AsyncSession):
     method_name = callback_query.data.split("|")[1]
     await state.update_data(heleket_method=method_name)
@@ -195,13 +198,13 @@ async def process_custom_amount_button(callback_query: types.CallbackQuery, stat
     await state.set_state(ReplenishBalanceHeleket.entering_custom_amount)
 
 
-@router.message(ReplenishBalanceHeleket.entering_custom_amount)
+@router.message(ReplenishBalanceHeleket.entering_custom_amount, flags={"balance_topup": True})
 async def handle_custom_amount_input(message: types.Message, state: FSMContext, session: AsyncSession):
     data = await state.get_data()
     method_name = data.get("heleket_method")
     method = HELEKET_METHODS.get(method_name)
 
-    if not method or not method["enable"]:
+    if not method or not PAYMENTS_CONFIG.get(method["provider_key"], False):
         await edit_or_send_message(
             target_message=message,
             text="Ошибка: выбранный способ оплаты недоступен.",
@@ -217,16 +220,6 @@ async def handle_custom_amount_input(message: types.Message, state: FSMContext, 
         if user_amount <= 0:
             raise ValueError
 
-        min_amount = 1 if currency == "USD" else 10
-        currency_symbol = "$" if currency == "USD" else "₽"
-
-        if user_amount < min_amount:
-            await edit_or_send_message(
-                target_message=message,
-                text=f"❌ Минимальная сумма для оплаты криптовалютой — {currency_symbol}{min_amount}.",
-                reply_markup=balance_fallback_kb(),
-            )
-            return
     except Exception:
         await edit_or_send_message(
             target_message=message,
@@ -242,6 +235,8 @@ async def handle_custom_amount_input(message: types.Message, state: FSMContext, 
         async with aiohttp.ClientSession(timeout=timeout) as session_http:
             amount_rub = int(await to_rub(user_amount, "USD", session=session_http))
 
+    if await reject_payment_amount(message, "HELEKET", amount_rub):
+        return
     await state.update_data(amount=amount_rub)
     payment_url = await generate_heleket_payment_link(amount_rub, TelegramId(message.from_user.id), method, session)
 
@@ -267,7 +262,7 @@ async def handle_custom_amount_input(message: types.Message, state: FSMContext, 
     await state.set_state(ReplenishBalanceHeleket.waiting_for_payment_confirmation)
 
 
-@router.callback_query(F.data.startswith("heleket_crypto_amount|"))
+@router.callback_query(F.data.startswith("heleket_crypto_amount|"), flags={"balance_topup": True})
 async def process_amount_selection(callback_query: types.CallbackQuery, state: FSMContext, session: AsyncSession):
     amount = parse_amount_from_callback(callback_query.data, prefixes=["heleket_crypto"])
     if amount is None:
@@ -281,7 +276,7 @@ async def process_amount_selection(callback_query: types.CallbackQuery, state: F
     method_name = "crypto"
     method = HELEKET_METHODS.get(method_name)
 
-    if not method or not method["enable"]:
+    if not method or not PAYMENTS_CONFIG.get(method["provider_key"], False):
         await edit_or_send_message(
             target_message=callback_query.message,
             text="Ошибка: выбранный способ оплаты недоступен.",
@@ -289,12 +284,7 @@ async def process_amount_selection(callback_query: types.CallbackQuery, state: F
         )
         return
 
-    if amount < 10:
-        await edit_or_send_message(
-            target_message=callback_query.message,
-            text="❌ Минимальная сумма для оплаты криптовалютой — 10₽ (≈0.1$).",
-            reply_markup=balance_fallback_kb(),
-        )
+    if await reject_payment_amount(callback_query.message, "HELEKET", amount):
         return
 
     await state.update_data(amount=amount)
@@ -364,9 +354,7 @@ async def generate_heleket_payment_link(
                 data["to_currency"] = method["to_currency"]
 
             json_data = json.dumps(data, separators=(",", ":"))
-            base64_data = base64.b64encode(json_data.encode("utf-8")).decode("utf-8")
-            sign_string = base64_data + HELEKET_API_KEY
-            signature = hashlib.md5(sign_string.encode("utf-8")).hexdigest()
+            signature = heleket_signature(json_data, HELEKET_API_KEY)
 
             headers = {
                 "merchant": HELEKET_MERCHANT_ID,
@@ -426,12 +414,12 @@ async def create_link(
 ) -> tuple[str, str | None]:
     tg_id = await resolve_payment_creation_owner(session, tg_id)
     method = HELEKET_METHODS.get("crypto")
-    if not method or not method.get("enable"):
+    if not method or not PAYMENTS_CONFIG.get(method["provider_key"], False):
         raise ValueError("Heleket недоступен")
     amount_int = int(amount)
-    order_id = f"{int(time.time())}_{payment_owner_token(tg_id)}"
-    if amount_int < 10:
-        raise ValueError("Минимальная сумма для Heleket — 10₽")
+    order_id = payment_order_id(f"{int(time.time())}_{payment_owner_token(tg_id)}", metadata)
+    if error := payment_limit_error("HELEKET", amount):
+        raise ValueError(error)
     url = await generate_heleket_payment_link(
         amount_int,
         tg_id,

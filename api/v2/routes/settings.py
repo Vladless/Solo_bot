@@ -8,6 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from api.admin_permissions import require_full_admin
 from api.depends import get_session, verify_identity_admin
 from api.v2.schemas import SettingResponse, SettingUpsert
+from core.settings.autopay_locations import AUTOPAY_MANAGEMENT_OPTIONS
 from core.settings.bonus_config import (
     BONUS_CONFIG,
     BONUS_HINTS,
@@ -20,15 +21,41 @@ from core.settings.bonus_config import (
     update_bonus_config,
 )
 from core.settings.buttons_config import BUTTONS_CONFIG, update_buttons_config
+from core.settings.kassai_autopay_config import (
+    KASSAI_AUTOPAY_CONFIG,
+    KASSAI_AUTOPAY_SETTING_KEY,
+    KASSAI_AUTOPAY_SETTING_LIMITS,
+    update_kassai_autopay_config,
+    validate_kassai_autopay_settings,
+)
 from core.settings.management_config import MANAGEMENT_CONFIG, update_management_config
 from core.settings.modes_config import MODES_CONFIG, update_modes_config
-from core.settings.money_config import MONEY_CONFIG, update_money_config
-from core.settings.notifications_config import NOTIFICATIONS_CONFIG, update_notifications_config
+from core.settings.money_config import CASHBACK_RATE_FIELDS, CASHBACK_WINDOW_FIELDS, MONEY_CONFIG, update_money_config
+from core.settings.notifications_config import (
+    ADMIN_ROUTE_LIMITS,
+    NOTIFICATIONS_CONFIG,
+    NotificationRouteError,
+    update_notifications_config,
+)
+from core.settings.overpay_autopay_config import (
+    OVERPAY_AUTOPAY_CONFIG,
+    OVERPAY_AUTOPAY_SETTING_KEY,
+    OVERPAY_AUTOPAY_SETTING_LIMITS,
+    update_overpay_autopay_config,
+    validate_overpay_autopay_settings,
+)
+from core.settings.payhot_autopay_config import (
+    PAYHOT_AUTOPAY_CONFIG,
+    PAYHOT_AUTOPAY_SETTING_KEY,
+    PAYHOT_AUTOPAY_SETTING_LIMITS,
+    update_payhot_autopay_config,
+    validate_payhot_autopay_settings,
+)
 from core.settings.payments_config import PAYMENTS_CONFIG, update_payments_config
 from core.settings.providers_order_config import PROVIDERS_ORDER, update_providers_order
 from core.settings.remnawave_config import REMNAWAVE_CONFIG, update_remnawave_config
 from core.settings.tariffs_config import TARIFFS_CONFIG, update_tariffs_config
-from core.settings.web_config import WEB_CONFIG, update_web_config
+from core.settings.web_config import WEB_CONFIG, refresh_web_config, update_web_config
 from core.settings.yookassa_autopay_config import (
     AUTOPAY_SETTING_LIMITS,
     YOOKASSA_AUTOPAY_CONFIG,
@@ -41,25 +68,37 @@ from database.settings import set_setting
 from database.settings_cache import settings_cache
 from handlers.admin.settings.settings_config import (
     ADMIN_NOTIFICATION_TITLES,
+    ADMIN_ROUTE_TITLES,
     BUTTON_TITLES,
+    GIFT_CASHBACK_RULE_TITLES,
+    KASSAI_AUTOPAY_TITLES,
     MANAGEMENT_TITLES,
     MODES_TITLES,
     MONEY_FIELDS,
     NOTIFICATION_TIME_FIELDS,
     NOTIFICATION_TITLES,
+    OVERPAY_AUTOPAY_TITLES,
+    PAYHOT_AUTOPAY_TITLES,
     PAYMENT_CASHBOX_GROUPS,
     PAYMENT_CASHBOX_TITLES,
     PAYMENT_PROVIDER_TITLES,
+    REFERRAL_NEW_CLIENT_SOURCE_TITLES,
     REMNAWAVE_TITLES,
     SINGLE_SUBSCRIPTION_TITLES,
     TARIFFS_TITLES,
     WEB_TITLES,
-    YOOKASSA_AUTOPAY_OPTIONS,
     YOOKASSA_AUTOPAY_TITLES,
     YOOKASSA_TITLES,
 )
-from handlers.admin.settings.settings_descriptions import SECTION_DESCRIPTIONS, SETTING_HINTS
-from settings.texts import YOOKASSA_MARKUP_INVALID
+from handlers.admin.settings.settings_descriptions import (
+    GIFT_CASHBACK_RULE_HINTS,
+    KASSAI_AUTOPAY_SETTING_HINTS,
+    OVERPAY_AUTOPAY_SETTING_HINTS,
+    PAYHOT_AUTOPAY_SETTING_HINTS,
+    REFERRAL_NEW_CLIENT_SOURCE_HINTS,
+    SECTION_DESCRIPTIONS,
+    SETTING_HINTS,
+)
 
 
 SETTING_INVALID_VALUE = "Некорректное значение настройки."
@@ -74,14 +113,16 @@ class ConfigUpdatePayload(BaseModel):
 
 
 @router.get("/", response_model=list[SettingResponse])
-async def get_all_settings(identity=Depends(verify_identity_admin)):
-    """Список всех настроек (из кэша, без запроса к БД)."""
-    return settings_cache.get_all()
+async def get_all_settings(identity=Depends(verify_identity_admin), session: AsyncSession = Depends(get_session)):
+    """Возвращает настройки со свежей конфигурацией сайта."""
+    web_config = await refresh_web_config(session)
+    return [{**item, "value": web_config} if item["key"] == "WEB_CONFIG" else item for item in settings_cache.get_all()]
 
 
 @router.get("/configs")
-async def get_configs(identity=Depends(verify_identity_admin)):
+async def get_configs(identity=Depends(verify_identity_admin), session: AsyncSession = Depends(get_session)):
     """Возвращает текущие настройки по разделам."""
+    web_config = await refresh_web_config(session)
     return {
         "payments": dict(PAYMENTS_CONFIG),
         "buttons": dict(BUTTONS_CONFIG),
@@ -91,25 +132,34 @@ async def get_configs(identity=Depends(verify_identity_admin)):
         "money": dict(MONEY_CONFIG),
         "providers_order": dict(PROVIDERS_ORDER),
         "tariffs": dict(TARIFFS_CONFIG),
-        "web": dict(WEB_CONFIG),
+        "web": web_config,
         "remnawave": dict(REMNAWAVE_CONFIG),
         "management": dict(MANAGEMENT_CONFIG),
         "yookassa": dict(YOOKASSA_CONFIG),
         "yookassa_autopay": {
             key: value for key, value in YOOKASSA_AUTOPAY_CONFIG.items() if key in YOOKASSA_AUTOPAY_TITLES
         },
+        "kassai_autopay": dict(KASSAI_AUTOPAY_CONFIG),
+        "overpay_autopay": dict(OVERPAY_AUTOPAY_CONFIG),
+        "payhot_autopay": dict(PAYHOT_AUTOPAY_CONFIG),
     }
 
 
+_CASHBACK_WINDOW_LABELS = {
+    key: f"{boundary} · {MONEY_FIELDS[CASHBACK_RATE_FIELDS[operation]].removesuffix(' (%)')}"
+    for operation, bounds in CASHBACK_WINDOW_FIELDS.items()
+    for key, boundary in zip(bounds, ("Начало", "Окончание"), strict=True)
+}
+
 _SCHEMA_SECTIONS: list[tuple[str, str, dict, dict]] = [
     ("payments", "Кассы", PAYMENTS_CONFIG, PAYMENT_PROVIDER_TITLES),
-    ("money", "Деньги", MONEY_CONFIG, MONEY_FIELDS),
+    ("money", "Деньги", MONEY_CONFIG, {**MONEY_FIELDS, **_CASHBACK_WINDOW_LABELS}),
     ("buttons", "Кнопки", BUTTONS_CONFIG, BUTTON_TITLES),
     (
         "notifications",
         "Уведомления",
         NOTIFICATIONS_CONFIG,
-        {**NOTIFICATION_TITLES, **ADMIN_NOTIFICATION_TITLES, **NOTIFICATION_TIME_FIELDS},
+        {**NOTIFICATION_TITLES, **ADMIN_NOTIFICATION_TITLES, **ADMIN_ROUTE_TITLES, **NOTIFICATION_TIME_FIELDS},
     ),
     ("modes", "Режимы", MODES_CONFIG, MODES_TITLES),
     ("tariffs", "Тарификация", TARIFFS_CONFIG, TARIFFS_TITLES),
@@ -133,12 +183,64 @@ _FIELD_LABELS: dict[str, str] = {
     "CURRENCY_MODE": "Режим валют",
 }
 
+_FIELD_ENGLISH_LABELS = {
+    "CASHBACK_GIFT_RULE": "Gift cashback timing",
+    "REFERRAL_NEW_CLIENT_SOURCE": "How the new referral signed up",
+    "REFERRAL_LINK_REWARD_RATES": "Rewards for referral links",
+    "REFERRAL_GIFT_REWARD_RATES": "Rewards for gift links",
+}
+
 _FIELD_OPTIONS: dict[str, list[dict[str, str]]] = {
     "KEY_ADDONS_PACK_MODE": [
         {"value": "", "label": "Выключено"},
         {"value": "traffic", "label": "Только трафик"},
         {"value": "devices", "label": "Только устройства"},
         {"value": "all", "label": "Трафик и устройства"},
+    ],
+    "CASHBACK_MODE": [
+        {"value": "payments", "label": "За пополнение баланса"},
+        {"value": "purchases", "label": "За выбранные виды покупок"},
+    ],
+    "CASHBACK_GIFT_RULE": [
+        {
+            "value": rule,
+            "label": GIFT_CASHBACK_RULE_TITLES[rule],
+            "label_en": title,
+            "description": GIFT_CASHBACK_RULE_HINTS[rule],
+            "description_en": description,
+        }
+        for rule, title, description in (
+            ("purchase", "At purchase", "To the sender as soon as the gift is paid for"),
+            ("activation", "On redemption", "To the sender when any recipient redeems the gift"),
+            (
+                "new_activation",
+                "On redemption by a new customer",
+                "To the sender when a new customer signs up through this gift link and redeems the gift",
+            ),
+        )
+    ],
+    "REFERRAL_NEW_CLIENT_SOURCE": [
+        {
+            "value": source,
+            "label": REFERRAL_NEW_CLIENT_SOURCE_TITLES[source],
+            "label_en": title,
+            "description": REFERRAL_NEW_CLIENT_SOURCE_HINTS[source],
+            "description_en": description,
+        }
+        for source, title, description in (
+            (
+                "link_or_gift",
+                "Referral or gift link",
+                "The customer first signs up through the inviter’s referral or gift link. "
+                "For a gift link, they must also redeem that gift.",
+            ),
+            ("link", "Referral link only", "The customer first signs up through the inviter’s referral link."),
+            (
+                "gift",
+                "Gift link only",
+                "The customer first signs up through the inviter’s gift link and redeems that gift.",
+            ),
+        )
     ],
     "CURRENCY_MODE": [
         {"value": "RUB", "label": "Только рубли"},
@@ -152,11 +254,14 @@ _FIELD_OPTIONS: dict[str, list[dict[str, str]]] = {
         {"value": "webapp_only", "label": "Только веб-апп"},
     ],
     "DAILY_BONUS_MODE": BONUS_MODE_OPTIONS,
-    **YOOKASSA_AUTOPAY_OPTIONS,
+    "MANAGE_BUTTON_LOCATION": AUTOPAY_MANAGEMENT_OPTIONS,
 }
 
 _FIELD_NUMBER_LIMITS: dict[str, dict[str, int | float]] = {
-    key: {"min": minimum, "max": maximum} for key, (minimum, maximum) in AUTOPAY_SETTING_LIMITS.items()
+    **{key: {"min": minimum, "max": maximum} for key, (minimum, maximum) in AUTOPAY_SETTING_LIMITS.items()},
+    "SUBSCRIPTION_TRANSFER_PRICE": {"min": 0, "step": 1},
+    "TARIFF_SWITCH_COOLDOWN_DAYS": {"min": 0, "step": 1},
+    **{key: {"min": 0, "max": 100} for key in CASHBACK_RATE_FIELDS.values()},
 }
 
 
@@ -181,7 +286,15 @@ def _schema_fields(config: dict, titles: dict, scope: str | None = None) -> list
             continue
         if key == "QUICK_AMOUNTS" and isinstance(value, list | tuple):
             value = ", ".join(str(amount) for amount in value)
+        if scope == "yookassa" and key in {"PAGE_TEST_USERS", "PAGE_METHODS"} and isinstance(value, list | tuple):
+            value = ", ".join(str(item) for item in value)
+        if key == "CASHBACK" and isinstance(value, bool):
+            value = int(value)
+        if key.startswith("CASHBACK_") and key.endswith(("_START_AT", "_END_AT")):
+            value = value or ""
         field_type = "enum" if options else _field_type(value)
+        if key.startswith("EMAIL_") and key.endswith(("_BODY", "_TEMPLATE")):
+            field_type = "text"
         if scope == "yookassa" and key == "MARKUP_PERCENT":
             field_type = "number"
         if field_type is None:
@@ -196,10 +309,32 @@ def _schema_fields(config: dict, titles: dict, scope: str | None = None) -> list
             field["scope"] = scope
         if scope == "yookassa" and key == "MARKUP_PERCENT":
             field.update(min=0, max=100)
+        if scope == "yookassa" and key == "PAGE_LINK_TTL_MINUTES":
+            field.update(min=1, max=1440, step=1)
         field.update(_FIELD_NUMBER_LIMITS.get(key, {}))
+        if key in ADMIN_ROUTE_LIMITS:
+            minimum, maximum = ADMIN_ROUTE_LIMITS[key]
+            field.update(min=minimum, max=maximum, step=1)
+        if scope == "kassai_autopay" and key in KASSAI_AUTOPAY_SETTING_LIMITS:
+            minimum, maximum = KASSAI_AUTOPAY_SETTING_LIMITS[key]
+            field.update(min=minimum, max=maximum)
+        if scope == "overpay_autopay" and key in OVERPAY_AUTOPAY_SETTING_LIMITS:
+            minimum, maximum = OVERPAY_AUTOPAY_SETTING_LIMITS[key]
+            field.update(min=minimum, max=maximum)
+        if scope == "payhot_autopay" and key in PAYHOT_AUTOPAY_SETTING_LIMITS:
+            minimum, maximum = PAYHOT_AUTOPAY_SETTING_LIMITS[key]
+            field.update(min=minimum, max=maximum)
         hint = SETTING_HINTS.get(key) or BONUS_HINTS.get(key)
+        if scope == "kassai_autopay":
+            hint = KASSAI_AUTOPAY_SETTING_HINTS.get(key)
+        if scope == "overpay_autopay":
+            hint = OVERPAY_AUTOPAY_SETTING_HINTS.get(key)
+        if scope == "payhot_autopay":
+            hint = PAYHOT_AUTOPAY_SETTING_HINTS.get(key)
         if hint:
             field["hint"] = hint
+        if key in _FIELD_ENGLISH_LABELS:
+            field["label_en"] = _FIELD_ENGLISH_LABELS[key]
         if options:
             field["options"] = options
         fields.append(field)
@@ -207,8 +342,9 @@ def _schema_fields(config: dict, titles: dict, scope: str | None = None) -> list
 
 
 @router.get("/schema")
-async def get_settings_schema(identity=Depends(verify_identity_admin)):
+async def get_settings_schema(identity=Depends(verify_identity_admin), session: AsyncSession = Depends(get_session)):
     """Возвращает схему настроек веб-админки."""
+    await refresh_web_config(session)
     sections = []
     for scope, title, config, titles in _SCHEMA_SECTIONS:
         fields = _schema_fields(config, titles)
@@ -234,6 +370,21 @@ async def get_settings_schema(identity=Depends(verify_identity_admin)):
                         _schema_fields(YOOKASSA_AUTOPAY_CONFIG, YOOKASSA_AUTOPAY_TITLES, "yookassa_autopay")
                     )
                     description = SECTION_DESCRIPTIONS.get("yookassa", "")
+                elif cashbox == "KASSAI":
+                    cashbox_fields.extend(
+                        _schema_fields(KASSAI_AUTOPAY_CONFIG, KASSAI_AUTOPAY_TITLES, "kassai_autopay")
+                    )
+                    description = SECTION_DESCRIPTIONS.get("kassai", "")
+                elif cashbox == "OVERPAY":
+                    cashbox_fields.extend(
+                        _schema_fields(OVERPAY_AUTOPAY_CONFIG, OVERPAY_AUTOPAY_TITLES, "overpay_autopay")
+                    )
+                    description = SECTION_DESCRIPTIONS.get("overpay", "")
+                elif cashbox == "PAYHOT":
+                    cashbox_fields.extend(
+                        _schema_fields(PAYHOT_AUTOPAY_CONFIG, PAYHOT_AUTOPAY_TITLES, "payhot_autopay")
+                    )
+                    description = SECTION_DESCRIPTIONS.get("payhot", "")
                 children.append({
                     "scope": f"payment_cashbox_{cashbox.lower()}",
                     "title": PAYMENT_CASHBOX_TITLES[cashbox],
@@ -271,6 +422,14 @@ async def update_config_scope(
     data = dict(payload.value or {})
     normalized = scope.strip().lower().replace("-", "_")
     if normalized == "payments":
+        if {"KASSAI_AUTOPAY", "OVERPAY_AUTOPAY", "PAYHOT_AUTOPAY"}.intersection(data):
+            if any(
+                not isinstance(data[key], bool)
+                for key in ("KASSAI_AUTOPAY", "OVERPAY_AUTOPAY", "PAYHOT_AUTOPAY")
+                if key in data
+            ):
+                raise HTTPException(status_code=400, detail=SETTING_INVALID_VALUE)
+            await require_full_admin(session, identity)
         cleaned = {**PAYMENTS_CONFIG, **{key: bool(value) for key, value in data.items()}}
         await update_payments_config(session, cleaned)
         return {"payments": dict(PAYMENTS_CONFIG)}
@@ -279,21 +438,25 @@ async def update_config_scope(
         await update_buttons_config(session, cleaned)
         return {"buttons": dict(BUTTONS_CONFIG)}
     if normalized == "notifications":
+        if any(key in data and data[key] != NOTIFICATIONS_CONFIG.get(key, 0) for key in ADMIN_ROUTE_LIMITS):
+            await require_full_admin(session, identity)
         boolean_keys = {*NOTIFICATION_TITLES, *ADMIN_NOTIFICATION_TITLES}
         if any(key in boolean_keys and not isinstance(value, bool) for key, value in data.items()):
             raise HTTPException(status_code=400, detail=SETTING_INVALID_VALUE)
         try:
             await update_notifications_config(session, data)
+        except NotificationRouteError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=TRAFFIC_SETTINGS_INVALID) from exc
         return {"notifications": dict(NOTIFICATIONS_CONFIG)}
     if normalized == "yookassa":
-        if "MARKUP_ENABLED" in data and not isinstance(data["MARKUP_ENABLED"], bool):
+        if any(key in data and not isinstance(data[key], bool) for key in ("MARKUP_ENABLED", "PAGE_ENABLED")):
             raise HTTPException(status_code=400, detail=SETTING_INVALID_VALUE)
         try:
             await update_yookassa_config(session, data)
         except ValueError as exc:
-            raise HTTPException(status_code=400, detail=YOOKASSA_MARKUP_INVALID) from exc
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         return {"yookassa": dict(YOOKASSA_CONFIG)}
     if normalized == "yookassa_autopay":
         await require_full_admin(session, identity)
@@ -309,6 +472,30 @@ async def update_config_scope(
                 key: value for key, value in YOOKASSA_AUTOPAY_CONFIG.items() if key in YOOKASSA_AUTOPAY_TITLES
             }
         }
+    if normalized == "kassai_autopay":
+        await require_full_admin(session, identity)
+        try:
+            values = validate_kassai_autopay_settings(data)
+            await update_kassai_autopay_config(session, values)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {"kassai_autopay": dict(KASSAI_AUTOPAY_CONFIG)}
+    if normalized == "overpay_autopay":
+        await require_full_admin(session, identity)
+        try:
+            values = validate_overpay_autopay_settings(data)
+            await update_overpay_autopay_config(session, values)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {"overpay_autopay": dict(OVERPAY_AUTOPAY_CONFIG)}
+    if normalized == "payhot_autopay":
+        await require_full_admin(session, identity)
+        try:
+            values = validate_payhot_autopay_settings(data)
+            await update_payhot_autopay_config(session, values)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {"payhot_autopay": dict(PAYHOT_AUTOPAY_CONFIG)}
     if normalized == "modes":
         if "SINGLE_SUBSCRIPTION_OPEN_PROFILE" in data and not isinstance(
             data["SINGLE_SUBSCRIPTION_OPEN_PROFILE"], bool
@@ -318,7 +505,10 @@ async def update_config_scope(
         await update_modes_config(session, cleaned)
         return {"modes": dict(MODES_CONFIG)}
     if normalized == "money":
-        await update_money_config(session, {**MONEY_CONFIG, **data})
+        try:
+            await update_money_config(session, data)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         return {"money": dict(MONEY_CONFIG)}
     if normalized == "providers_order":
         cleaned: dict[str, int] = {}
@@ -338,7 +528,10 @@ async def update_config_scope(
         if "KEY_ADDONS_PACK_MODE" in cleaned:
             mode = str(cleaned.get("KEY_ADDONS_PACK_MODE") or "").strip().lower()
             cleaned["KEY_ADDONS_PACK_MODE"] = mode if mode in {"", "traffic", "devices", "all"} else ""
-        await update_tariffs_config(session, cleaned)
+        try:
+            await update_tariffs_config(session, cleaned)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         return {"tariffs": dict(TARIFFS_CONFIG)}
     if normalized == BONUS_SECTION_SLUG:
         merged = dict(BONUS_CONFIG)
@@ -361,11 +554,11 @@ async def update_config_scope(
                 raise HTTPException(
                     status_code=400, detail="Интервал напоминания о почте: целое число от 1 до 365 дней"
                 )
-        merged = dict(WEB_CONFIG)
-        merged.update(data)
-        await update_web_config(session, merged)
+        await update_web_config(session, data)
         return {"web": dict(WEB_CONFIG)}
     if normalized == "remnawave":
+        if "AUTO_MAINTENANCE_ENABLED" in data and not isinstance(data["AUTO_MAINTENANCE_ENABLED"], bool):
+            raise HTTPException(status_code=400, detail="Для автотехрежима укажите логическое значение")
         merged = dict(REMNAWAVE_CONFIG)
         merged.update({k: v for k, v in data.items() if k not in _SCHEMA_HIDDEN_KEYS})
         await update_remnawave_config(session, merged)
@@ -383,12 +576,13 @@ async def update_config_scope(
 
 
 @router.get("/{key}", response_model=SettingResponse)
-async def get_setting_by_key(key: str, identity=Depends(verify_identity_admin)):
-    """Настройка по ключу (из кэша, без запроса к БД)."""
-    obj = settings_cache.get(key)
-    if not obj:
-        raise HTTPException(status_code=404, detail="Setting not found")
-    return obj
+async def get_setting_by_key(
+    key: str, identity=Depends(verify_identity_admin), session: AsyncSession = Depends(get_session)
+):
+    """Возвращает настройку и свежую конфигурацию сайта."""
+    from api.shared.settings import read_setting
+
+    return await read_setting(key, session, settings_cache, refresh_web_config)
 
 
 @router.post("/{key}", response_model=SettingResponse)
@@ -399,6 +593,60 @@ async def upsert_setting(
     session: AsyncSession = Depends(get_session),
 ):
     """Создание или обновление настройки по ключу."""
+    if key in {"MONEY_CONFIG", "YOOKASSA_CONFIG"}:
+        if not isinstance(payload.value, dict):
+            raise HTTPException(status_code=400, detail=SETTING_INVALID_VALUE)
+        try:
+            if key == "MONEY_CONFIG":
+                return await update_money_config(session, payload.value, replace=True, description=payload.description)
+            await update_yookassa_config(session, payload.value)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        result = await session.execute(select(Setting).where(Setting.key == key))
+        obj = result.scalar_one()
+        if payload.description is not None:
+            obj.description = payload.description
+        return obj
+    if key == "WEB_CONFIG":
+        if not isinstance(payload.value, dict):
+            raise HTTPException(status_code=400, detail=SETTING_INVALID_VALUE)
+        await update_web_config(session, payload.value)
+        result = await session.execute(select(Setting).where(Setting.key == key))
+        obj = result.scalar_one()
+        if payload.description is not None:
+            obj.description = payload.description
+        return obj
+    if key == "TARIFFS_CONFIG":
+        if not isinstance(payload.value, dict):
+            raise HTTPException(status_code=400, detail=SETTING_INVALID_VALUE)
+        try:
+            await update_tariffs_config(session, {**TARIFFS_CONFIG, **payload.value})
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        result = await session.execute(select(Setting).where(Setting.key == key))
+        return result.scalar_one()
+    if key in {KASSAI_AUTOPAY_SETTING_KEY, OVERPAY_AUTOPAY_SETTING_KEY, PAYHOT_AUTOPAY_SETTING_KEY}:
+        await require_full_admin(session, identity)
+        try:
+            update_config = {
+                KASSAI_AUTOPAY_SETTING_KEY: update_kassai_autopay_config,
+                OVERPAY_AUTOPAY_SETTING_KEY: update_overpay_autopay_config,
+                PAYHOT_AUTOPAY_SETTING_KEY: update_payhot_autopay_config,
+            }[key]
+            await update_config(session, payload.value)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        result = await session.execute(select(Setting).where(Setting.key == key))
+        return result.scalar_one()
+    elif key == "PAYMENTS_CONFIG":
+        values = payload.value
+        if not isinstance(values, dict):
+            raise HTTPException(status_code=400, detail=SETTING_INVALID_VALUE)
+        recurring = ("KASSAI_AUTOPAY", "OVERPAY_AUTOPAY", "PAYHOT_AUTOPAY")
+        if any(key in values and not isinstance(values[key], bool) for key in recurring):
+            raise HTTPException(status_code=400, detail=SETTING_INVALID_VALUE)
+        if any(values.get(key, False) != PAYMENTS_CONFIG.get(key, False) for key in recurring):
+            await require_full_admin(session, identity)
     obj = await set_setting(
         session=session,
         key=key,
@@ -423,6 +671,8 @@ async def delete_setting(
     session: AsyncSession = Depends(get_session),
 ):
     """Удаление настройки по ключу."""
+    if key in {KASSAI_AUTOPAY_SETTING_KEY, OVERPAY_AUTOPAY_SETTING_KEY, PAYHOT_AUTOPAY_SETTING_KEY, "PAYMENTS_CONFIG"}:
+        await require_full_admin(session, identity)
     result = await session.execute(select(Setting).where(Setting.key == key))
     obj = result.scalar_one_or_none()
     if not obj:

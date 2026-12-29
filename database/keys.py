@@ -1,4 +1,5 @@
 import inspect
+import uuid
 
 from datetime import UTC, datetime
 from types import SimpleNamespace
@@ -8,11 +9,18 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.client_origin import client_origin
 from core.redis_cache import cache_delete, cache_get, cache_key, cache_set
-from database.access.resolution import UserId, resolve_uid_cached, resolve_user_optional, user_ref_cache_key
+from database.access.resolution import (
+    UserId,
+    public_tg_id,
+    resolve_uid_cached,
+    resolve_user_optional,
+    user_ref_cache_key,
+)
 from database.cache_purge import is_purge_pending
-from database.models import Key, Tariff, User
+from database.models import AuditEvent, Key, Tariff, User
 from database.users import invalidate_profile_cache, invalidate_user_snapshot
 from logger import logger
+from services.resource_events import defer_resource_change
 from settings.cache_config import (
     KEYS_LIST_CACHE_TTL_SEC,
     KEY_COUNT_CACHE_TTL_SEC,
@@ -20,8 +28,12 @@ from settings.cache_config import (
 )
 
 
-async def invalidate_key_details(email: str) -> None:
-    await cache_delete(cache_key("key_details", email))
+async def invalidate_key_details(email: str, *, session: AsyncSession | None = None) -> None:
+    from database.cache_purge import defer_purge
+
+    key = cache_key("key_details", email)
+    if not defer_purge(session, key):
+        await cache_delete(key)
 
 
 async def invalidate_key_email(client_id: str) -> None:
@@ -52,6 +64,7 @@ async def invalidate_keys_list(session: AsyncSession, legacy_user_ref: int) -> N
     if u is None:
         await _purge_keys_cache_ids(session, legacy_user_ref)
         return
+    defer_resource_change(session, "core.subscriptions", user_id=u.id)
     if u.tg_id is not None:
         await _purge_keys_cache_ids(session, u.id, u.tg_id)
     else:
@@ -87,6 +100,7 @@ async def store_key(
     selected_price_rub: int | None = None,
     current_device_limit: int | None = None,
     current_traffic_limit: int | None = None,
+    trial_issued: bool = False,
 ):
     """Сохраняет или обновляет ключ подписки."""
     u = await resolve_user_optional(session, legacy_user_ref)
@@ -102,6 +116,7 @@ async def store_key(
             "expiry_time": expiry_time,
             "key": key,
             "server_id": server_id,
+            "location_revision": str(uuid.uuid4()),
             "remnawave_link": remnawave_link,
             "tariff_id": tariff_id,
             "alias": alias,
@@ -152,7 +167,8 @@ async def store_key(
         try:
             from database.subscription_events import record_subscription_event
 
-            await record_subscription_event(
+            origin = client_origin()
+            recorded = await record_subscription_event(
                 session,
                 event_type="created",
                 user_id=uid,
@@ -162,10 +178,24 @@ async def store_key(
                 server_id=server_id,
                 price_rub=float(selected_price_rub) if selected_price_rub is not None else None,
                 expiry_time=expiry_time,
-                source=client_origin(),
+                source=origin,
+                metadata={"is_trial": trial_issued},
             )
-        except Exception:
-            pass
+            if recorded and trial_issued:
+                session.add(
+                    AuditEvent(
+                        event_type="trial_issued",
+                        channel="telegram" if origin == "bot" else "api",
+                        path_or_handler="trial_issued",
+                        actor_identity_id=u.identity_id,
+                        actor_tg_id=public_tg_id(u.tg_id),
+                        entity_type="billing_user",
+                        entity_id=str(uid),
+                        metadata_={"origin": origin, "campaign": u.source_code},
+                    )
+                )
+        except Exception as error:
+            logger.warning("[Store Key] Не удалось записать создание подписки: {}", error)
 
     invalidate_user_snapshot(uid)
     if u.tg_id is not None:
@@ -237,8 +267,8 @@ async def get_key_for_checkout(
     if email:
         query = query.where(Key.email == str(email))
     if lock:
-        query = query.with_for_update().execution_options(populate_existing=True)
-    return await session.scalar(query)
+        query = query.with_for_update()
+    return await session.scalar(query.execution_options(populate_existing=True))
 
 
 async def get_key_by_email(session: AsyncSession, email: str, legacy_user_ref: int | None = None) -> Key | None:
@@ -255,7 +285,9 @@ async def get_key_by_email(session: AsyncSession, email: str, legacy_user_ref: i
 async def get_key_by_client_id(session: AsyncSession, client_id: str, legacy_user_ref: int | None = None) -> Key | None:
     stmt = select(Key).where(Key.client_id == client_id)
     if legacy_user_ref is not None:
-        uid = await resolve_uid_cached(session, legacy_user_ref)
+        uid = legacy_user_ref
+        if not isinstance(uid, UserId):
+            uid = await resolve_uid_cached(session, uid)
         if uid is None:
             return None
         stmt = stmt.where(Key.user_id == uid)
@@ -339,10 +371,10 @@ async def get_key_expiry_presets(session: AsyncSession, email: str) -> tuple[str
     return key_obj.client_id, unique_durations
 
 
-async def get_key_details(session: AsyncSession, email: str) -> dict | None:
+async def get_key_details(session: AsyncSession, email: str, *, fresh: bool = False) -> dict | None:
     """Возвращает данные ключа по email с учётом кеша."""
     ckey = cache_key("key_details", email)
-    pending = is_purge_pending(session, ckey)
+    pending = fresh or is_purge_pending(session, ckey)
     cached = None if pending else await cache_get(ckey)
     if isinstance(cached, dict):
         return cached
@@ -391,6 +423,9 @@ async def get_key_details(session: AsyncSession, email: str) -> dict | None:
         "current_device_limit": key.current_device_limit,
         "current_traffic_limit": key.current_traffic_limit,
     }
+    basis_revision = getattr(key, "cashback_basis_revision", None)
+    if isinstance(basis_revision, str):
+        out["cashback_basis_revision"] = basis_revision
     if not pending:
         await cache_set(ckey, out, KEY_DETAILS_CACHE_TTL_SEC)
         if key.client_id:
@@ -419,26 +454,36 @@ async def get_key_count(session: AsyncSession, legacy_user_ref: int) -> int:
 
 async def get_key_by_user_and_email(session: AsyncSession, user_id: int, email: str) -> Key | None:
     """Возвращает ORM-объект Key по паре (users.id, email) или None."""
-    result = await session.execute(select(Key).where(Key.user_id == int(user_id), Key.email == email))
+    result = await session.execute(
+        select(Key).where(Key.user_id == int(user_id), Key.email == email).execution_options(populate_existing=True)
+    )
     return result.scalar_one_or_none()
+
+
+async def _write_key_changes(session: AsyncSession, statement) -> int:
+    """Получает владельцев изменённых подписок прямо из запроса записи."""
+    from services.resource_events import write_resource_rows
+
+    return await write_resource_rows(session, statement, Key.user_id, "core.subscriptions")
 
 
 async def delete_key_by_user_and_email(session: AsyncSession, user_id: int, email: str) -> None:
     """Удаляет ключ клиента по users.id и email."""
-    await session.execute(delete(Key).where(Key.user_id == int(user_id), Key.email == email))
+    await _write_key_changes(session, delete(Key).where(Key.user_id == int(user_id), Key.email == email))
 
 
 async def get_user_keys_with_servers_by_email(
     session: AsyncSession, user_id: int, email: str
 ) -> list[tuple[str, str, dict]]:
     """Возвращает ключи клиента с данными серверов."""
-    from sqlalchemy import or_
+    from sqlalchemy import and_, or_
 
     from database.models import Server
 
+    cluster_exists = select(Server.id).where(Server.cluster_name == Key.server_id).correlate(Key).exists()
     join_cond = or_(
-        Key.server_id == Server.server_name,
         Key.server_id == Server.cluster_name,
+        and_(Key.server_id == Server.server_name, ~cluster_exists),
     )
     result = await session.execute(
         select(Key.client_id, Key.server_id, Server)
@@ -508,8 +553,8 @@ async def _log_key_deletions(session: AsyncSession, rows, client_ids) -> None:
                 was_expired=was_expired,
                 source="cron",
             )
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.warning("[Keys] Не удалось записать события удаления ключей ({})", type(exc).__name__)
 
 
 async def delete_key(session: AsyncSession, identifier: int | str, *, user_id: int | None = None):
@@ -527,7 +572,7 @@ async def delete_key(session: AsyncSession, identifier: int | str, *, user_id: i
             legacy_for_cache, email_for_cache = deleted_rows[0].user_id, deleted_rows[0].email
         await _log_key_deletions(session, deleted_rows, [identifier] * len(deleted_rows))
         await cache_delete(cache_key("key_email", identifier))
-        await session.execute(delete(Key).where(scope))
+        await _write_key_changes(session, delete(Key).where(scope))
     else:
         u = await resolve_user_optional(session, identifier)
         if u is None:
@@ -558,6 +603,8 @@ async def update_key_expiry(
     price_rub: float | None = None,
     *,
     user_id: int | None = None,
+    tariff_id: int | None = None,
+    placement_changed: bool = False,
 ):
     scope = Key.client_id == client_id
     if user_id is not None:
@@ -568,7 +615,10 @@ async def update_key_expiry(
         ).first()
     except Exception:
         ctx = None
-    await session.execute(update(Key).where(scope).values(expiry_time=new_expiry_time))
+    values = {"expiry_time": new_expiry_time}
+    if placement_changed:
+        values["location_revision"] = str(uuid.uuid4())
+    await _write_key_changes(session, update(Key).where(scope).values(**values))
     await invalidate_key_details_by_client_id(session, client_id)
     logger.info(f"Срок действия ключа {client_id} обновлён до {new_expiry_time}")
     if not record_event or ctx is None:
@@ -582,14 +632,14 @@ async def update_key_expiry(
             user_id=ctx.user_id if ctx else None,
             tg_id=ctx.tg_id if ctx else None,
             client_id=client_id,
-            tariff_id=ctx.tariff_id if ctx else None,
+            tariff_id=tariff_id if tariff_id is not None else ctx.tariff_id,
             server_id=ctx.server_id if ctx else None,
             price_rub=price_rub,
             expiry_time=new_expiry_time,
             source=client_origin(),
         )
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.warning("[Keys] Не удалось записать событие продления ({})", type(exc).__name__)
 
 
 async def mark_key_as_frozen(session: AsyncSession, legacy_user_ref: int, client_id: str, time_left: int):
@@ -604,6 +654,7 @@ async def mark_key_as_frozen(session: AsyncSession, legacy_user_ref: int, client
                 is_frozen = TRUE
             WHERE user_id = :user_id
               AND client_id = :client_id
+              AND is_frozen IS NOT TRUE
             """
         ),
         {"expiry": time_left, "user_id": u.id, "client_id": client_id},
@@ -641,7 +692,7 @@ async def update_key_tariff(session: AsyncSession, client_id: str, tariff_id: in
     scope = Key.client_id == client_id
     if user_id is not None:
         scope &= Key.user_id == int(user_id)
-    await session.execute(update(Key).where(scope).values(tariff_id=tariff_id))
+    await _write_key_changes(session, update(Key).where(scope).values(tariff_id=tariff_id))
     await invalidate_key_details_by_client_id(session, client_id)
     logger.info(f"Тариф ключа {client_id} обновлён на {tariff_id}")
 
@@ -656,15 +707,18 @@ async def update_key_renewal_snapshot(
     selected_traffic_limit: int | None = None,
     current_traffic_limit: int | None = None,
     apply_limits: bool = True,
+    last_tariff_change_at: datetime | None = None,
 ) -> None:
     """Обновляет тариф и при необходимости лимиты ключа."""
     values: dict = {"tariff_id": tariff_id}
+    if last_tariff_change_at is not None:
+        values["last_tariff_change_at"] = last_tariff_change_at
     if apply_limits:
         values["selected_device_limit"] = selected_device_limit
         values["current_device_limit"] = current_device_limit
         values["selected_traffic_limit"] = selected_traffic_limit
         values["current_traffic_limit"] = current_traffic_limit
-    await session.execute(update(Key).where(Key.email == email).values(**values))
+    await _write_key_changes(session, update(Key).where(Key.email == email).values(**values))
     await invalidate_key_details(email)
 
 
@@ -678,39 +732,43 @@ async def update_key_post_creation_snapshot(
     selected_price_rub: int | None,
 ) -> None:
     """Сохраняет выбранные параметры созданного ключа."""
-    await session.execute(
+    from database.cache_purge import defer_purge
+
+    await _write_key_changes(
+        session,
         update(Key)
         .where(Key.user_id == int(user_id), Key.email == email)
         .values(
             selected_device_limit=selected_device_limit,
             selected_traffic_limit=selected_traffic_limit,
             selected_price_rub=selected_price_rub,
-        )
+        ),
     )
-    await invalidate_key_details(email)
+    if not defer_purge(session, cache_key("key_details", email)):
+        await invalidate_key_details(email)
 
 
 async def get_subscription_link(session: AsyncSession, email: str) -> str | None:
-    result = await session.execute(select(func.coalesce(Key.key, Key.remnawave_link)).where(Key.email == email))
+    result = await session.execute(select(Key.subscription_link).where(Key.email == email))
     return result.scalar_one_or_none()
 
 
 async def update_key_client_id(session: AsyncSession, email: str, new_client_id: str):
-    await session.execute(update(Key).where(Key.email == email).values(client_id=new_client_id))
+    await _write_key_changes(session, update(Key).where(Key.email == email).values(client_id=new_client_id))
     await invalidate_key_details(email)
     logger.info(f"client_id обновлён для {email} -> {new_client_id}")
 
 
 async def update_key_link(session: AsyncSession, email: str, link: str) -> bool:
-    q = update(Key).where(Key.email == email).values(key=link).returning(Key.client_id)
-    res = await session.execute(q)
-    ok = res.scalar_one_or_none() is not None
+    ok = await _write_key_changes(session, update(Key).where(Key.email == email).values(key=link)) == 1
     if ok:
         await invalidate_key_details(email)
     return ok
 
 
 async def update_key_subscription_links(session: AsyncSession, email: str, link: str) -> bool:
+    from database.cache_purge import defer_purge
+
     stmt = (
         update(Key)
         .where(Key.email == email)
@@ -718,21 +776,25 @@ async def update_key_subscription_links(session: AsyncSession, email: str, link:
             key=link,
             remnawave_link=link,
         )
-        .returning(Key.client_id)
+        .returning(Key.user_id)
     )
     res = await session.execute(stmt)
-    ok = res.scalar_one_or_none() is not None
-    if ok:
-        await invalidate_key_details(email)
-    return ok
+    owner_id = res.scalar_one_or_none()
+    if owner_id is None:
+        return False
+    defer_resource_change(session, "core.subscriptions", user_id=owner_id)
+    list_key = user_ref_cache_key("keys_list", UserId(owner_id))
+    if not defer_purge(session, list_key, cache_key("key_details", email)):
+        await cache_delete(list_key)
+    await invalidate_key_details(email)
+    return True
 
 
 async def update_key_email_and_link(
     session: AsyncSession, old_email: str, new_email: str, link: str, client_id: str
 ) -> bool:
-    stmt = update(Key).where(Key.email == old_email).values(email=new_email, key=link).returning(Key.client_id)
-    res = await session.execute(stmt)
-    ok = res.scalar_one_or_none() is not None
+    stmt = update(Key).where(Key.email == old_email).values(email=new_email, key=link)
+    ok = await _write_key_changes(session, stmt) == 1
     if ok:
         await invalidate_key_details(old_email)
         await invalidate_key_details(new_email)
@@ -750,6 +812,8 @@ async def save_key_config_with_mode(
     has_traffic_choice: bool,
     config_mode: str,
     user_id: int | None = None,
+    *,
+    preserve_devices: bool = False,
 ) -> None:
     values: dict = {}
 
@@ -759,9 +823,10 @@ async def save_key_config_with_mode(
         if has_traffic_choice and selected_traffic_gb is not None:
             values["current_traffic_limit"] = int(selected_traffic_gb)
     elif config_mode == "addon":
-        device_val = int(selected_devices) if selected_devices is not None and has_device_choice else None
-        values["selected_device_limit"] = device_val
-        values["current_device_limit"] = device_val
+        if not preserve_devices:
+            device_val = int(selected_devices) if selected_devices is not None and has_device_choice else None
+            values["selected_device_limit"] = device_val
+            values["current_device_limit"] = device_val
         if has_traffic_choice and selected_traffic_gb is not None:
             values["selected_traffic_limit"] = int(selected_traffic_gb)
             values["current_traffic_limit"] = int(selected_traffic_gb)
@@ -773,8 +838,9 @@ async def save_key_config_with_mode(
         values["selected_device_limit"] = device_val
         values["selected_traffic_limit"] = traffic_val
         values["selected_price_rub"] = int(total_price)
-        values["current_device_limit"] = device_val
-        values["current_traffic_limit"] = traffic_val
+        if config_mode != "downgrade":
+            values["current_device_limit"] = device_val
+            values["current_traffic_limit"] = traffic_val
 
     if not values:
         return
@@ -782,10 +848,12 @@ async def save_key_config_with_mode(
     stmt = update(Key).where(Key.email == email)
     if user_id is not None:
         stmt = stmt.where(Key.user_id == int(user_id))
-    result = await session.execute(stmt.values(**values))
-    if user_id is not None and (result.rowcount or 0) != 1:
+    from services.resource_events import write_resource_rows
+
+    changed = await write_resource_rows(session, stmt.values(**values), Key.user_id, "core.subscriptions")
+    if user_id is not None and changed != 1:
         raise ValueError("Key owner changed while saving its configuration")
-    await invalidate_key_details(email)
+    await invalidate_key_details(email, session=session if user_id is not None else None)
 
 
 async def reset_key_tariff_state(session: AsyncSession, legacy_user_ref: int, email: str, tariff_id: int) -> None:
@@ -849,7 +917,8 @@ async def save_admin_key_config(
     total_traffic: int | None,
     selected_price: int | None,
 ) -> None:
-    await session.execute(
+    await _write_key_changes(
+        session,
         update(Key)
         .where(Key.email == email)
         .values(
@@ -858,7 +927,7 @@ async def save_admin_key_config(
             selected_traffic_limit=base_traffic,
             current_traffic_limit=total_traffic,
             selected_price_rub=selected_price,
-        )
+        ),
     )
     await invalidate_key_details(email)
 
@@ -868,13 +937,14 @@ async def reset_key_current_limits_to_selected(session: AsyncSession, client_id:
     scope = Key.client_id == client_id
     if user_id is not None:
         scope &= Key.user_id == int(user_id)
-    await session.execute(
+    await _write_key_changes(
+        session,
         update(Key)
         .where(scope)
         .values(
             current_device_limit=Key.selected_device_limit,
             current_traffic_limit=Key.selected_traffic_limit,
-        )
+        ),
     )
     await invalidate_key_details_by_client_id(session, client_id)
     logger.info(f"Текущие лимиты ключа {client_id} сброшены к выбранным")

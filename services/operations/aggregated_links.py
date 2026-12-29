@@ -5,7 +5,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from core.bootstrap import MODES_CONFIG
 from database import filter_cluster_by_subgroup, get_key_details, get_tariff_by_id
 from logger import logger
-from panels._3xui import get_vless_link_for_client, get_xui_instance, resolve_inbound_host
+from panels._3xui import _get_inbound_cached, get_vless_link_for_client, get_xui_instance, resolve_inbound_host
 from panels.remnawave_runtime import with_remnawave_api
 from services.subscription_links import preserve_saved_public_link
 from settings.config import HAPP_CRYPTOLINK, LEGACY_LINKS, PUBLIC_LINK, SUPERNODE
@@ -58,14 +58,16 @@ async def _try_build_remna_vless(
 
         return best_vless, sub_url, happ_link
 
-    result = await with_remnawave_api(session, str(server_ref), _build, fallback_any=True, timeout_sec=8.0)
+    result = await with_remnawave_api(
+        session, str(server_ref), _build, timeout_sec=8.0, api_url=si.get("api_url") or ""
+    )
     if result is None:
         logger.warning("[Remnawave] login failed")
         return None, None, None
     return result
 
 
-async def _try_build_3xui_vless(servers: list, email: str) -> str | None:
+async def _try_build_3xui_vless(servers: list, email: str, client_id: str) -> str | None:
     async def one(si: dict) -> str | None:
         name = si.get("server_name", "unknown")
         inbound_id = si.get("inbound_id")
@@ -78,7 +80,7 @@ async def _try_build_3xui_vless(servers: list, email: str) -> str | None:
             logger.warning(f"[{name}] 3x-ui недоступен для VLESS: {e}")
             return None
         try:
-            inbound = await xui.inbound.get_by_id(int(inbound_id))
+            inbound = await _get_inbound_cached(xui, int(inbound_id), refresh=True)
             if not inbound:
                 return None
             port = getattr(inbound, "port", None)
@@ -93,6 +95,7 @@ async def _try_build_3xui_vless(servers: list, email: str) -> str | None:
                 external_host=host,
                 port=int(port) if port else None,
                 remark=email,
+                client_id=client_id,
             )
         except Exception as e:
             logger.warning(f"[{name}] ошибка VLESS: {e}")
@@ -144,14 +147,14 @@ async def make_aggregated_link(
     if vless_needed:
         if legacy_links_enabled:
             if xui:
-                xui_link = await _try_build_3xui_vless(xui, email)
+                xui_link = await _try_build_3xui_vless(xui, email, client_id)
                 if xui_link:
                     logger.info("[agg_link] LEGACY choose 3x-ui VLESS")
                     return xui_link
             logger.info("[agg_link] LEGACY fallback base")
             return public_link
         if xui:
-            xui_link = await _try_build_3xui_vless(xui, email)
+            xui_link = await _try_build_3xui_vless(xui, email, client_id)
             if xui_link:
                 logger.info("[agg_link] choose 3x-ui VLESS")
                 return xui_link

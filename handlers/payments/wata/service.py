@@ -15,20 +15,27 @@ from core.bootstrap import PAYMENTS_CONFIG
 from database import add_payment, async_session_maker
 from database.access.resolution import TelegramId
 from database.payments import resolve_payment_creation_owner
-from services.payments.checkout_snapshot import capture_payment_checkout
 from database.users import get_user_language
+from handlers.payments.access import balance_topup_enabled
 from handlers.payments.keyboards import (
-    balance_fallback_kb,
     build_amounts_keyboard,
     parse_amount_from_callback,
     pay_keyboard,
     payment_options_for_user,
+    reject_payment_amount,
 )
 from handlers.utils import edit_or_send_message
 from logger import logger
+from services.payments.checkout_snapshot import capture_payment_checkout
 from services.payments.currency_rates import format_for_user, get_rub_rate, pick_currency, to_rub
-from services.payments.owner_refs import payment_owner_token
+from services.payments.limits import payment_limit_error
+from services.payments.owner_refs import payment_order_id, payment_owner_token
 from services.payments.payment_links import register_payment_creator
+from settings import (
+    buttons,
+    config as settings_config,
+    texts,
+)
 from settings.buttons import BACK, PAY_2, WATA_INT, WATA_RU
 from settings.config import (
     WATA_FAIL_URL,
@@ -49,11 +56,6 @@ router = Router()
 
 WATA_API_LINKS_URL = "https://api.wata.pro/api/h2h/links"
 
-WATA_MIN_AMOUNTS = {
-    "ru": 10,
-    "int": 1,
-}
-
 
 class ReplenishBalanceWata(StatesGroup):
     choosing_method = State()
@@ -63,6 +65,13 @@ class ReplenishBalanceWata(StatesGroup):
 
 
 WATA_METHODS = {
+    "cards": {
+        "provider_key": "WATA_CARDS",
+        "currency": "RUB",
+        "token": getattr(settings_config, "WATA_CARDS_TOKEN", ""),
+        "button": getattr(buttons, "WATA_CARDS", "WATA · Карты РФ"),
+        "desc": getattr(texts, "WATA_CARDS_DESCRIPTION", WATA_RU_DESCRIPTION),
+    },
     "ru": {
         "provider_key": "WATA_RU",
         "currency": "RUB",
@@ -81,10 +90,12 @@ WATA_METHODS = {
 
 
 def _wata_method_enabled(method: dict) -> bool:
-    return bool(PAYMENTS_CONFIG.get(method["provider_key"], False))
+    return bool(PAYMENTS_CONFIG.get(method["provider_key"], False)) and (
+        method["provider_key"] != "WATA_CARDS" or bool(method.get("token"))
+    )
 
 
-@router.callback_query(F.data == "pay_wata", flags={"popup": True})
+@router.callback_query(F.data == "pay_wata", flags={"popup": True, "balance_topup": "checkout"})
 async def process_callback_pay_wata(
     callback_query: types.CallbackQuery,
     state: FSMContext,
@@ -143,7 +154,7 @@ async def process_callback_pay_wata(
                         callback_data=f"wata_method|{name}",
                     )
                 )
-        builder.row(InlineKeyboardButton(text=BACK, callback_data="balance"))
+        builder.row(InlineKeyboardButton(text=BACK, callback_data="balance" if balance_topup_enabled() else "profile"))
 
         await edit_or_send_message(
             target_message=callback_query.message,
@@ -164,7 +175,7 @@ async def process_callback_pay_wata(
         )
 
 
-@router.callback_query(F.data.startswith("wata_method|"))
+@router.callback_query(F.data.startswith("wata_method|"), flags={"balance_topup": True})
 async def process_method_selection(callback_query: types.CallbackQuery, state: FSMContext, session: AsyncSession):
     method_name = callback_query.data.split("|")[1]
     method = WATA_METHODS.get(method_name)
@@ -204,7 +215,7 @@ async def process_method_selection(callback_query: types.CallbackQuery, state: F
     await state.set_state(ReplenishBalanceWata.choosing_amount)
 
 
-@router.callback_query(F.data.startswith("wata_custom_amount|"))
+@router.callback_query(F.data.startswith("wata_custom_amount|"), flags={"balance_topup": True})
 async def process_custom_amount_button(callback_query: types.CallbackQuery, state: FSMContext, session: AsyncSession):
     method_name = callback_query.data.split("|")[1]
     await state.update_data(wata_method=method_name)
@@ -224,7 +235,7 @@ async def process_custom_amount_button(callback_query: types.CallbackQuery, stat
     await state.set_state(ReplenishBalanceWata.entering_custom_amount)
 
 
-@router.message(ReplenishBalanceWata.entering_custom_amount)
+@router.message(ReplenishBalanceWata.entering_custom_amount, flags={"balance_topup": True})
 async def handle_custom_amount_input(message: types.Message, state: FSMContext, session: AsyncSession):
     data = await state.get_data()
     method_name = data.get("wata_method")
@@ -246,18 +257,6 @@ async def handle_custom_amount_input(message: types.Message, state: FSMContext, 
         if user_amount <= 0:
             raise ValueError
 
-        min_amount = WATA_MIN_AMOUNTS.get(method_name, 10)
-        if currency == "USD":
-            min_amount = 1
-        currency_symbol = "$" if currency == "USD" else "₽"
-
-        if user_amount < min_amount:
-            await edit_or_send_message(
-                target_message=message,
-                text=f"❌ Минимальная сумма для оплаты через WATA — {currency_symbol}{min_amount}.",
-                reply_markup=balance_fallback_kb(),
-            )
-            return
     except Exception:
         await edit_or_send_message(
             target_message=message,
@@ -273,6 +272,8 @@ async def handle_custom_amount_input(message: types.Message, state: FSMContext, 
         async with aiohttp.ClientSession(timeout=timeout) as session_http:
             amount_rub = int(await to_rub(user_amount, "USD", session=session_http))
 
+    if await reject_payment_amount(message, method["provider_key"], amount_rub):
+        return
     await state.update_data(amount=amount_rub)
     payment_url = await generate_wata_payment_link(amount_rub, TelegramId(message.from_user.id), method, session)
 
@@ -300,9 +301,14 @@ async def handle_custom_amount_input(message: types.Message, state: FSMContext, 
     await state.set_state(ReplenishBalanceWata.waiting_for_payment_confirmation)
 
 
-@router.callback_query(F.data.startswith("wata_ru_amount|") | F.data.startswith("wata_int_amount|"))
+@router.callback_query(
+    F.data.startswith("wata_ru_amount|")
+    | F.data.startswith("wata_cards_amount|")
+    | F.data.startswith("wata_int_amount|"),
+    flags={"balance_topup": True},
+)
 async def process_amount_selection(callback_query: types.CallbackQuery, state: FSMContext, session: AsyncSession):
-    amount = parse_amount_from_callback(callback_query.data, prefixes=["wata_ru", "wata_int"])
+    amount = parse_amount_from_callback(callback_query.data, prefixes=["wata_ru", "wata_cards", "wata_int"])
     if amount is None:
         await edit_or_send_message(
             target_message=callback_query.message,
@@ -311,7 +317,7 @@ async def process_amount_selection(callback_query: types.CallbackQuery, state: F
         )
         return
 
-    method_name = "ru" if callback_query.data.startswith("wata_ru") else "int"
+    method_name = callback_query.data.split("_")[1]
     method = WATA_METHODS.get(method_name)
 
     if not method or not _wata_method_enabled(method):
@@ -322,14 +328,7 @@ async def process_amount_selection(callback_query: types.CallbackQuery, state: F
         )
         return
 
-    min_amount = WATA_MIN_AMOUNTS.get(method_name, 10)
-    if amount < min_amount:
-        currency_symbol = "$" if method["currency"] == "USD" else "₽"
-        await edit_or_send_message(
-            target_message=callback_query.message,
-            text=f"❌ Минимальная сумма для оплаты через WATA — {currency_symbol}{min_amount}.",
-            reply_markup=balance_fallback_kb(),
-        )
+    if await reject_payment_amount(callback_query.message, method["provider_key"], amount):
         return
 
     await state.update_data(amount=amount)
@@ -347,9 +346,7 @@ async def process_amount_selection(callback_query: types.CallbackQuery, state: F
 
     tg_id = TelegramId(callback_query.from_user.id)
     language_code = await get_user_language(session, tg_id)
-    amount_text = await format_for_user(
-        session, tg_id, float(amount), language_code, force_currency=method["currency"]
-    )
+    amount_text = await format_for_user(session, tg_id, float(amount), language_code, force_currency=method["currency"])
 
     await edit_or_send_message(
         target_message=callback_query.message,
@@ -489,12 +486,10 @@ def create_link_factory(method_name: str):
         if amount_int <= 0:
             raise ValueError("Сумма должна быть больше нуля")
 
-        min_amount = WATA_MIN_AMOUNTS.get(method_name, 10)
-        if amount_int < min_amount:
-            symbol = "$" if method["currency"] == "USD" else "₽"
-            raise ValueError(f"Минимальная сумма Wata — {symbol}{min_amount}")
+        if error := payment_limit_error(method["provider_key"], amount):
+            raise ValueError(error)
 
-        payment_id = f"{int(time.time())}_{payment_owner_token(tg_id)}_{amount_int}"
+        payment_id = payment_order_id(f"{int(time.time())}_{payment_owner_token(tg_id)}_{amount_int}", metadata)
         url = await generate_wata_payment_link(
             amount_int,
             tg_id,
@@ -512,5 +507,6 @@ def create_link_factory(method_name: str):
     return create_link
 
 
+register_payment_creator("WATA_CARDS", create_link_factory("cards"))
 register_payment_creator("WATA_RU", create_link_factory("ru"))
 register_payment_creator("WATA_INT", create_link_factory("int"))

@@ -6,12 +6,14 @@ from aiogram import F, Router
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import CallbackQuery, Message
+from aiogram.utils.keyboard import InlineKeyboardBuilder
 
 from core.settings.remnawave_config import (
     REMNAWAVE_CONFIG,
     get_host_rotation_allowed,
     get_load_monitor_groups,
     get_node_health_allowed,
+    is_auto_maintenance_enabled,
     is_host_auto_disable_enabled,
     is_load_monitor_enabled,
     update_remnawave_config,
@@ -19,9 +21,11 @@ from core.settings.remnawave_config import (
 from database import async_session_maker, get_servers
 from logger import logger
 from panels import remnawave as remnawave_panel
+from services.remnawave_availability import panel_monitor
+from settings.buttons import BACK
 from settings.config import REMNAWAVE_LOGIN, REMNAWAVE_PASSWORD, REMNAWAVE_TOKEN_LOGIN_ENABLED
 
-from ..panel.headers import card, menu_text, quote, section
+from ..panel.headers import card, copy_fields, menu_text, quote, section
 from ..panel.keyboard import AdminPanelCallback
 from .keyboard import (
     LOAD_MONITOR_SNAPSHOT_NODES_PER_PAGE,
@@ -103,6 +107,9 @@ def _load_group_by_index(groups: list[dict[str, Any]], page: int) -> tuple[int, 
 
 
 def _root_text() -> str:
+    maintenance = "Включён" if is_auto_maintenance_enabled() else "Выключен"
+    if panel_monitor.active:
+        maintenance = "Бот на техработах из-за потери связи"
     node_state = "✅ Включён" if _node_health_enabled() else "❌ Выключен"
     rot_state = "✅ Включена" if _host_rotation_enabled() else "❌ Выключена"
     load_state = "✅ Включён" if is_load_monitor_enabled() else "❌ Выключен"
@@ -111,6 +118,12 @@ def _root_text() -> str:
         "Remnawave",
         "Фоновые задачи по API панели.",
         card(
+            section(
+                "🛠 Автотехрежим",
+                f"Статус: {maintenance}",
+                "Проверка каждые 30 секунд. Если все включённые панели недоступны дважды подряд, "
+                "бот приостановит обслуживание. При восстановлении связи ручной техрежим сохранится.",
+            ),
             section("🩺 Проверка нод", f"Статус: {node_state}", f"Интервал: {_node_interval()} мин"),
             section(
                 "🔀 Ротация хостов",
@@ -278,15 +291,82 @@ def _health_nodes_text(nodes: list[tuple[str, dict[str, Any]]], allowed: set[str
     )
 
 
+_HWID_MODES = {
+    "off": "Выключено",
+    "report": "Только отчёт",
+    "reset": "Сброс и отчёт",
+    "notify": "Сброс, отчёт и уведомление клиента",
+}
+_HWID_INTERVALS = (1, 6, 12, 24)
+
+
+@router.callback_query(AdminPanelCallback.filter(F.action.startswith("rw_hwid")))
+async def hwid_settings(callback: CallbackQuery, callback_data: AdminPanelCallback) -> None:
+    """Настраивает сверку привязок и фоновую проверку."""
+    cfg = dict(REMNAWAVE_CONFIG)
+    action = callback_data.action
+    if action == "rw_hwid_sync":
+        cfg["HWID_CHECK_ON_SYNC"] = not cfg.get("HWID_CHECK_ON_SYNC", True)
+    elif action == "rw_hwid_hours" and callback_data.page in _HWID_INTERVALS:
+        cfg["HWID_AUDIT_HOURS"] = callback_data.page
+    elif action.removeprefix("rw_hwid_") in _HWID_MODES:
+        cfg["HWID_AUDIT_MODE"] = action.removeprefix("rw_hwid_")
+    elif action != "rw_hwid":
+        await callback.answer("Неизвестный режим", show_alert=True)
+        return
+    if action != "rw_hwid" and cfg == REMNAWAVE_CONFIG:
+        await callback.answer()
+        return
+    if cfg != REMNAWAVE_CONFIG:
+        async with async_session_maker() as session:
+            await update_remnawave_config(session, cfg)
+    kb = InlineKeyboardBuilder()
+    mark = "✅" if cfg.get("HWID_CHECK_ON_SYNC", True) else "❌"
+    kb.button(text=f"{mark} Сверять при синхронизации", callback_data=AdminPanelCallback(action="rw_hwid_sync").pack())
+    for name, title in _HWID_MODES.items():
+        mark = "●" if name == cfg.get("HWID_AUDIT_MODE", "off") else "○"
+        kb.button(text=f"{mark} {title}", callback_data=AdminPanelCallback(action=f"rw_hwid_{name}").pack())
+    for hours in _HWID_INTERVALS:
+        mark = "✓ " if hours == cfg.get("HWID_AUDIT_HOURS", 24) else ""
+        kb.button(text=f"{mark}{hours} ч", callback_data=AdminPanelCallback(action="rw_hwid_hours", page=hours).pack())
+    kb.button(text=BACK, callback_data=AdminPanelCallback(action="settings_remnawave").pack())
+    kb.adjust(1, 1, 1, 1, 1, 4, 1)
+    await callback.message.edit_text(
+        menu_text(
+            "Лимиты устройств HWID",
+            quote(
+                "При снижении лимита бот всегда сбрасывает привязки после обновления панели. Сверка при синхронизации также устраняет превышения при прежнем лимите."
+            ),
+            "Фоновая проверка активных подписок",
+            quote(
+                "При включении или смене режима обход начнётся в течение минуты. В режимах сброса удаляются все привязки при превышении. Клиенту нужно обновить подписку на выбранных устройствах."
+            ),
+        ),
+        reply_markup=kb.as_markup(),
+    )
+    await callback.answer()
+
+
 @router.callback_query(AdminPanelCallback.filter(F.action == "settings_remnawave"))
 async def open_remnawave_settings(callback: CallbackQuery) -> None:
     await callback.message.edit_text(
         text=_root_text(),
         reply_markup=build_settings_remnawave_kb(
-            _node_health_enabled(), _host_rotation_enabled(), is_load_monitor_enabled()
+            _node_health_enabled(), _host_rotation_enabled(), is_load_monitor_enabled(), is_auto_maintenance_enabled()
         ),
     )
     await callback.answer()
+
+
+@router.callback_query(AdminPanelCallback.filter(F.action == "rw_auto_maintenance"))
+async def toggle_auto_maintenance(callback: CallbackQuery) -> None:
+    """Переключает автоматический техрежим при потере связи с панелями."""
+    async with async_session_maker() as session:
+        await update_remnawave_config(
+            session, {**REMNAWAVE_CONFIG, "AUTO_MAINTENANCE_ENABLED": not is_auto_maintenance_enabled()}
+        )
+    panel_monitor.reset()
+    await open_remnawave_settings(callback)
 
 
 @router.callback_query(AdminPanelCallback.filter(F.action == "rw_node_menu"))
@@ -666,7 +746,7 @@ def _load_monitor_text() -> str:
             f"Статус: {'✅ включён' if enabled else '❌ выключен'}",
             f"Интервал: {_load_monitor_interval()} мин",
             f"Подтверждений перегрузки: {_load_monitor_overload_confirmations()} проверок подряд",
-            f"Групп: {len(groups)} · выбранных нод: {selected_nodes}",
+            f"Групп: <code>{len(groups)}</code> · выбранных нод: <code>{selected_nodes}</code>",
         ),
         quote(
             "Бот читает системные метрики Remnawave: load average, число ядер, память и RX/TX. Для порога берётся load average за 1 минуту, делённый на число ядер и умноженный на 100%.",
@@ -1178,7 +1258,7 @@ def _load_snapshot_node_text(node: dict[str, Any], limit: int) -> str:
         return section(f"🟡 {name}", "Системные метрики нагрузки недоступны.")
 
     load_avg = node.get("load_avg") or []
-    load_values = " / ".join(
+    load_values = (
         f"{float(load_avg[index]):.2f}" if index < len(load_avg) and load_avg[index] is not None else "—"
         for index in range(3)
     )
@@ -1192,9 +1272,9 @@ def _load_snapshot_node_text(node: dict[str, Any], limit: int) -> str:
     online = str(node["online"]) if node.get("online") is not None else "—"
     return section(
         f"{status} {name}",
-        f"Load 1/5/15 мин: {load_values}",
-        f"Нагрузка: {load_label} · {threshold} · ядер: {cores}",
-        f"RAM: {memory} · RX/TX: {rx}/{tx} Мбит/с · онлайн: {online}",
+        f"Load 1/5/15 мин: {copy_fields(load_values, ' / ')}",
+        f"Нагрузка: <code>{load_label}</code> · <code>{threshold}</code> · ядер: <code>{cores}</code>",
+        f"RAM: <code>{memory}</code> · RX/TX: <code>{rx}</code>/<code>{tx}</code> Мбит/с · онлайн: <code>{online}</code>",
     )
 
 

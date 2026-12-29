@@ -1,11 +1,16 @@
 import uuid
 
-from datetime import datetime
+from typing import Literal
 
-from sqlalchemy import BigInteger, Boolean, Column, DateTime, ForeignKey, Integer, String
+from sqlalchemy import JSON, BigInteger, Boolean, Column, DateTime, ForeignKey, Integer, String
 from sqlalchemy.orm import Mapped, mapped_column
 
+from database.timestamps import utc_now_naive
+
 from ._base import Base, DictLikeMixin
+
+
+GiftCashbackRule = Literal["purchase", "activation", "new_activation"]
 
 
 class Gift(DictLikeMixin, Base):
@@ -19,7 +24,7 @@ class Gift(DictLikeMixin, Base):
     selected_months = Column(Integer)
     expiry_time = Column(DateTime)
     gift_link = Column(String)
-    created_at = Column(DateTime, default=datetime.utcnow)
+    created_at = Column(DateTime, default=utc_now_naive)
     is_used = Column(Boolean, default=False)
     is_unlimited = Column(Boolean, default=False)
     max_usages = Column(Integer, nullable=True)
@@ -28,6 +33,14 @@ class Gift(DictLikeMixin, Base):
     selected_device_limit = Column(Integer, nullable=True)
     selected_traffic_gb = Column(Integer, nullable=True)
     selected_price_rub = Column(Integer, nullable=True)
+    cashback_offer: Mapped[dict | None] = mapped_column(JSON(none_as_null=True))
+
+    @property
+    def gift_rule(self) -> GiftCashbackRule:
+        """Возвращает условие кэшбэка, зафиксированное при покупке."""
+        if self.cashback_offer is None:
+            return "purchase"
+        return self.cashback_offer.get("gift_rule", "new_activation")
 
 
 class GiftUsage(DictLikeMixin, Base):
@@ -36,4 +49,4 @@ class GiftUsage(DictLikeMixin, Base):
     gift_id = Column(String, ForeignKey("gifts.gift_id"), primary_key=True)
     user_id = Column(BigInteger, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, primary_key=True)
     tg_id = Column(BigInteger, nullable=True, index=True)
-    used_at = Column(DateTime, default=datetime.utcnow)
+    used_at = Column(DateTime, default=utc_now_naive)

@@ -6,12 +6,16 @@ from logger import logger
 
 from .settings.bonus_config import BONUS_CONFIG, load_bonus_config, update_bonus_config
 from .settings.buttons_config import BUTTONS_CONFIG, load_buttons_config, update_buttons_config
+from .settings.kassai_autopay_config import load_kassai_autopay_config
 from .settings.legal_config import LEGAL_CONFIG, load_legal_config, update_legal_config
 from .settings.management_config import MANAGEMENT_CONFIG, load_management_config, update_management_config
 from .settings.menu_layout_config import MENU_LAYOUT, load_menu_layout, update_menu_layout
 from .settings.modes_config import MODES_CONFIG, load_modes_config, update_modes_config
 from .settings.money_config import MONEY_CONFIG, load_money_config, update_money_config
 from .settings.notifications_config import NOTIFICATIONS_CONFIG, load_notifications_config, update_notifications_config
+from .settings.overpay_autopay_config import load_overpay_autopay_config
+from .settings.payhot_autopay_config import load_payhot_autopay_config
+from .settings.payment_limits import load_payment_limits
 from .settings.payments_config import PAYMENTS_CONFIG, load_payments_config, update_payments_config
 from .settings.providers_order_config import PROVIDERS_ORDER, load_providers_order, update_providers_order
 from .settings.remnawave_config import REMNAWAVE_CONFIG, load_remnawave_config, update_remnawave_config
@@ -32,8 +36,12 @@ async def bootstrap() -> None:
         await load_notifications_config(session)
         await load_modes_config(session)
         await load_payments_config(session)
+        await load_payment_limits(session)
         await load_yookassa_config(session)
         await load_yookassa_autopay_config(session)
+        await load_kassai_autopay_config(session)
+        await load_overpay_autopay_config(session)
+        await load_payhot_autopay_config(session)
         await load_providers_order(session)
         await load_money_config(session)
         await load_management_config(session)

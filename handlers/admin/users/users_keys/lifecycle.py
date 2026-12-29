@@ -2,9 +2,14 @@ from database.access.resolution import UserId
 from database.keys import lock_owned_key_for_operation
 from filters.admin_actions import admin_action_allowed
 from filters.permissions import PERM_KEY_VIEW
+from logger import logger
 from middlewares.session import operation_session
+from services.errors import ValidationError
+from services.operations.update import rotate_remnawave_subscription_link
+from services.renewal_access import resolve_key_server_scope
 
 from ...panel.headers import card, menu_text, quote, section
+from ..keyboard import build_editor_kb
 from ._common import *
 from .edit import handle_key_edit
 
@@ -322,90 +327,102 @@ async def handle_recreate_key_confirm(
         cluster_id = key_obj.server_id
         old_link = key_obj.remnawave_link or key_obj.key
 
-        servers = await get_servers(session)
-        cluster = servers.get(cluster_id)
-
-        if not cluster:
-            for _, server_list in servers.items():
-                for server_info in server_list:
-                    if server_info.get("server_name", "").lower() == cluster_id.lower():
-                        cluster = [server_info]
-                        break
-                if cluster:
-                    break
-
-        if not cluster:
+        try:
+            scope = await resolve_key_server_scope(session, key_obj, case_insensitive_node=True)
+        except ValidationError:
             await callback_query.message.edit_text(
                 text=menu_text("Подписка", f"❌ Кластер {cluster_id} не найден."),
                 reply_markup=build_editor_kb(user_id),
             )
             return
 
-        remnawave_servers = [s for s in cluster if s.get("panel_type", "3x-ui").lower() == "remnawave"]
-        threexui_servers = [s for s in cluster if s.get("panel_type", "3x-ui").lower() != "remnawave"]
+        enabled = [s for s in scope.servers if s.get("enabled")]
+        has_remnawave = any(s.get("panel_type", "3x-ui").lower() == "remnawave" for s in enabled)
+        threexui_servers = [s for s in enabled if s.get("panel_type", "3x-ui").lower() == "3x-ui"]
 
-        if remnawave_servers:
-            api_url = remnawave_servers[0].get("api_url")
-            if not api_url:
-                await callback_query.message.edit_text(
-                    text=menu_text("Подписка", "❌ У Remnawave сервера не задан api_url."),
-                    reply_markup=build_editor_kb(user_id),
-                )
-                return
+        if has_remnawave and threexui_servers:
+            await callback_query.message.edit_text(
+                text=menu_text(
+                    "Подписка",
+                    "Смена ссылки для смешанного кластера Remnawave и 3x-ui не поддерживается. Изменения не внесены.",
+                ),
+                reply_markup=build_editor_kb(user_id),
+            )
+            return
 
-            api = remnawave_panel.RemnawaveAPI(api_url)
-            try:
-                if not REMNAWAVE_TOKEN_LOGIN_ENABLED:
-                    await api.login(REMNAWAVE_LOGIN, REMNAWAVE_PASSWORD)
-
-                user_data = await api.revoke_user_subscription(client_id, username=old_email)
-            finally:
-                await api.aclose()
-
-            if not user_data:
-                await callback_query.message.edit_text(
-                    text=menu_text("Подписка", "❌ Не удалось выполнить revoke. Проверьте логи."),
-                    reply_markup=build_editor_kb(user_id),
-                )
-                return
-
-            new_link = user_data.get("subscriptionUrl")
-
-            if not new_link:
-                await callback_query.message.edit_text(
-                    text=menu_text("Подписка", "❌ Revoke выполнен, но новая ссылка не получена."),
-                    reply_markup=build_editor_kb(user_id),
-                )
-                return
-
-            await update_key_subscription_links(session, old_email, new_link)
+        if has_remnawave:
+            old_link, new_link = await rotate_remnawave_subscription_link(
+                session,
+                user_id=key_obj.user_id,
+                client_id=client_id,
+                email=old_email,
+                server_id=cluster_id,
+            )
 
         elif threexui_servers:
             from database.keys import update_key_email_and_link
-            from panels._3xui import change_client_email, get_xui_instance
+            from panels._3xui import _client_snapshot, change_client_email, get_xui_instance
             from settings.config import PUBLIC_LINK, SUPERNODE
 
             new_email = await generate_random_email(session=session)
-            changed_any = False
+            prepared = []
+            attempted = []
+            failed = []
             for server in threexui_servers:
                 api_url = server.get("api_url")
                 inbound_id = server.get("inbound_id")
                 server_name = server.get("server_name", "unknown")
                 if not api_url or not inbound_id:
+                    failed.append(server_name)
                     continue
                 old_unique = f"{old_email}_{server_name.lower()}" if SUPERNODE else old_email
                 new_unique = f"{new_email}_{server_name.lower()}" if SUPERNODE else new_email
                 try:
                     xui = await get_xui_instance(api_url)
-                    if await change_client_email(xui, int(inbound_id), old_unique, new_unique, new_email, client_id):
-                        changed_any = True
+                    client, _ = await _client_snapshot(xui, int(inbound_id), old_unique, client_id)
+                    prepared.append((
+                        xui,
+                        int(inbound_id),
+                        old_unique,
+                        new_unique,
+                        client.get("subId") or "",
+                        server_name,
+                    ))
                 except Exception as e:
+                    failed.append(server_name)
                     logger.error(f"[3x-ui revoke] сервер {server_name}: {e}")
 
-            if not changed_any:
+            if not failed:
+                for item in prepared:
+                    xui, inbound_id, old_unique, new_unique, _old_sub_id, server_name = item
+                    attempted.append(item)
+                    try:
+                        if not await change_client_email(xui, inbound_id, old_unique, new_unique, new_email, client_id):
+                            failed.append(server_name)
+                    except Exception as error:
+                        failed.append(server_name)
+                        logger.error("[3x-ui revoke] сервер {}: {}", server_name, error)
+                    if failed:
+                        break
+
+            if failed:
+                rollback_failed = []
+                for xui, inbound_id, old_unique, new_unique, old_sub_id, server_name in reversed(attempted):
+                    try:
+                        if not await change_client_email(
+                            xui, inbound_id, new_unique, old_unique, old_sub_id, client_id
+                        ):
+                            rollback_failed.append(server_name)
+                    except Exception as error:
+                        rollback_failed.append(server_name)
+                        logger.error("[3x-ui revoke] откат на {}: {}", server_name, error)
                 await callback_query.message.edit_text(
                     text=menu_text(
-                        "Подписка", "❌ Не удалось сменить ссылку ни на одном 3x-ui сервере. Проверьте логи."
+                        "Подписка",
+                        "❌ Смена ссылки подтверждена не на всех 3x-ui серверах. Прежняя запись сохранена.",
+                        f"⚠️ Не удалось восстановить прежнюю ссылку на: {', '.join(rollback_failed)}. Проверьте логи."
+                        if rollback_failed
+                        else "",
                     ),
                     reply_markup=build_editor_kb(user_id),
                 )
@@ -485,7 +502,7 @@ async def handle_recreate_key_confirm(
         )
 
     except Exception as e:
-        logger.error(f"Ошибка при revoke ключа {old_email}: {e}")
+        logger.error(f"Ошибка при revoke ключа {key_ref}: {e}")
         await callback_query.message.edit_text(
             text=menu_text("Подписка", f"❌ Ошибка при пересоздании: {e}"),
             reply_markup=build_editor_kb(user_id),

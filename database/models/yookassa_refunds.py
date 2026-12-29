@@ -1,9 +1,9 @@
 import uuid
 
-from datetime import datetime
-
 from sqlalchemy import BigInteger, CheckConstraint, Column, DateTime, ForeignKey, Index, Integer, Numeric, String, text
 from sqlalchemy.dialects.postgresql import JSONB
+
+from database.timestamps import utc_now_naive
 
 from ._base import Base, DictLikeMixin
 
@@ -53,5 +53,5 @@ class RefundOperation(DictLikeMixin, Base):
     first_submitted_at = Column(DateTime, nullable=True)
     next_retry_at = Column(DateTime, nullable=True)
     expires_at = Column(DateTime, nullable=False)
-    created_at = Column(DateTime, nullable=False, default=datetime.utcnow)
-    updated_at = Column(DateTime, nullable=False, default=datetime.utcnow, onupdate=datetime.utcnow)
+    created_at = Column(DateTime, nullable=False, default=utc_now_naive)
+    updated_at = Column(DateTime, nullable=False, default=utc_now_naive, onupdate=utc_now_naive)

@@ -5,6 +5,7 @@ from aiogram import BaseMiddleware
 from aiogram.types import CallbackQuery, Message, Update
 
 from core.bootstrap import MANAGEMENT_CONFIG
+from services.remnawave_availability import panel_monitor
 
 
 class MaintenanceModeMiddleware(BaseMiddleware):
@@ -15,7 +16,7 @@ class MaintenanceModeMiddleware(BaseMiddleware):
         data: dict[str, Any],
     ) -> Any:
         maintenance_enabled = bool(MANAGEMENT_CONFIG.get("MAINTENANCE_ENABLED", False))
-        if not maintenance_enabled:
+        if not maintenance_enabled and not panel_monitor.active:
             return await handler(event, data)
 
         target = event

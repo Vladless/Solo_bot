@@ -1,3 +1,5 @@
+from datetime import UTC, datetime
+from html import escape
 from math import ceil, isfinite
 from typing import Any
 
@@ -5,6 +7,7 @@ from database.coupons import get_coupon_by_code_ci
 from database.temporary_data import create_temporary_data
 from database.users import get_balance
 from services.coupons import resolve_percent_coupon
+from services.errors import ValidationError
 from settings.texts import FASTFLOW_COUPON_APPLIED_TEMPLATE
 
 
@@ -41,6 +44,13 @@ def checkout_price(temp_key: str, payload: dict) -> float | None:
         price = float(raw)
     except (TypeError, ValueError, OverflowError):
         return None
+    if (
+        temp_key == "waiting_for_renewal_payment"
+        and isfinite(price) and price < 0
+        and payload.get("coupon_id")
+        and payload.get("refund_to_balance_rub") == -price
+    ):
+        return 0.0
     return price if isfinite(price) and price >= 0 else None
 
 
@@ -60,31 +70,60 @@ async def apply_checkout_coupon(
     if base_price is None:
         return payload, required_amount, ""
 
+    tariff_id = payload.get("tariff_id") if temp_key in {
+        "waiting_for_payment", "waiting_for_renewal_payment", "waiting_for_gift_payment"
+    } else None
     new_price, discount, coupon_id, code = await resolve_percent_coupon(
         session=session,
         billing_user_id=user_ref,
         base_price_rub=base_price,
+        tariff_id=int(tariff_id) if tariff_id else None,
         coupon_code=coupon_code,
     )
     if coupon_id is None or discount <= 0:
         return payload, required_amount, ""
 
-    balance = await get_balance(session, user_ref)
-    required = int(max(0, ceil(float(new_price) - float(balance))))
-
     updated = dict(payload)
-    updated["required_amount"] = required
     updated["coupon_id"] = int(coupon_id)
     updated["applied_coupon_code"] = str(code or "")
     for key in PRICE_KEYS:
         if key in updated:
             updated[key] = int(new_price)
 
+    if temp_key == "waiting_for_renewal_payment" and payload.get("cashback_operation") == "tariff_switch":
+        from services.keys import compute_renewal_quote
+
+        quote = await compute_renewal_quote(
+            session,
+            billing_user_id=user_ref,
+            key_email=payload["email"],
+            current_tariff_id=None,
+            current_selected_device=None,
+            current_selected_traffic=None,
+            current_expiry_ms=0,
+            now_ms=int(datetime.now(UTC).timestamp() * 1000),
+            new_tariff_id=payload["tariff_id"],
+            new_selected_device=payload.get("selected_device_limit"),
+            new_selected_traffic=payload.get("selected_traffic_limit"),
+            coupon_code=code,
+        )
+        if quote.coupon_id != coupon_id or quote.new_full_price_rub != new_price or not quote.is_switch:
+            raise ValidationError("Условия смены тарифа изменились. Выберите тариф заново.")
+        updated.update(
+            cost=quote.net_cost_rub,
+            refund_to_balance_rub=quote.refund_to_balance_rub,
+            new_expiry_time=quote.new_expiry_ms,
+            cashback_withheld_rub=quote.cashback_withheld_rub,
+        )
+
+    balance = await get_balance(session, user_ref)
+    required = max(0, ceil(float(updated.get("cost", new_price)) - float(balance)))
+    updated["required_amount"] = required
     await create_temporary_data(session, user_ref, temp_key, updated)
 
     coupon = await get_coupon_by_code_ci(session, str(code or ""))
     note = FASTFLOW_COUPON_APPLIED_TEMPLATE.format(
-        code=str(code or ""),
+        code=escape(str(code or "")),
         percent=int(getattr(coupon, "percent", 0) or 0),
         old_price=int(base_price),
         discount=int(discount),

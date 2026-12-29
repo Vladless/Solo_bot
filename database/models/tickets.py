@@ -20,6 +20,17 @@ from sqlalchemy.dialects.postgresql import JSONB
 from ._base import Base, DictLikeMixin
 
 
+class SupportBotBlock(DictLikeMixin, Base):
+    """Блокировка личных обращений в конкретном боте поддержки."""
+
+    __tablename__ = "support_bot_blocks"
+
+    bot_id = Column(BigInteger, primary_key=True)
+    tg_id = Column(BigInteger, primary_key=True)
+    agent_tg_id = Column(BigInteger, nullable=False)
+    created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(UTC), nullable=False)
+
+
 class Ticket(DictLikeMixin, Base):
     __tablename__ = "tickets"
 
@@ -56,6 +67,7 @@ class TicketMessage(DictLikeMixin, Base):
     agent_tg_id = Column(BigInteger, nullable=True)
     body = Column(Text, nullable=False, server_default=sql_text("''"))
     attachments = Column(JSONB, nullable=True)
+    telegram_html = Column(Text, nullable=True)
     revision = Column(Integer, nullable=False, default=0, server_default=sql_text("0"))
     edited_at = Column(DateTime(timezone=True), nullable=True)
     deleted_at = Column(DateTime(timezone=True), nullable=True)

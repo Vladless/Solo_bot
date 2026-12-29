@@ -12,7 +12,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from database.access.resolution import TelegramId
 from database.temporary_data import get_temporary_data
 from handlers.payments.constants import ALLOWED_TEMP_PAYMENT_STATES
-from handlers.payments.keyboards import back_keyboard, build_amounts_keyboard, pay_keyboard, payment_options_for_user
+from handlers.payments.keyboards import (
+    back_keyboard,
+    build_amounts_keyboard,
+    pay_keyboard,
+    payment_options_for_user,
+    reject_payment_amount,
+)
 from handlers.utils import edit_or_send_message
 from logger import logger
 from services.payments.currency_rates import format_for_user
@@ -190,6 +196,7 @@ async def _show_invoice(
     expected_state: str | None = None,
     customer_phone: str | None = None,
     checkout_snapshot: dict | None = None,
+    metadata: dict | None = None,
 ) -> bool:
     """Создаёт счёт и показывает ссылку для оплаты."""
     message = target_message or (event.message if isinstance(event, CallbackQuery) else event)
@@ -203,6 +210,12 @@ async def _show_invoice(
     if not await _invoice_context_current(state, request_id, expected_state):
         return False
     if not await _available_for(event, method_name, target_message=message, back=back):
+        return False
+    if await reject_payment_amount(
+        message,
+        "PAYHOT_AUTOPAY" if (metadata or {}).get("autopay_consent") else f"PAYHOT_{method_name.upper()}",
+        amount,
+    ):
         return False
     if method_name == "sberpay" and customer_phone is None:
         await _request_phone(
@@ -225,11 +238,14 @@ async def _show_invoice(
                 raise ValueError(texts.PAYHOT_CHECKOUT_CHANGED)
             if not await _invoice_context_current(state, request_id, expected_state):
                 return False
-        metadata = (
-            {"source": "telegram_fast_flow"}
-            if fast
-            else {"source": "telegram_balance", "payment_flow": "balance_topup"}
-        )
+        metadata = {
+            **(
+                {"source": "telegram_fast_flow"}
+                if fast
+                else {"source": "telegram_balance", "payment_flow": "balance_topup"}
+            ),
+            **(metadata or {}),
+        }
         if method_name == "sberpay":
             metadata["payhot_customer_phone"] = normalize_phone(customer_phone)
         payment_url, _payment_id = await create_invoice(
@@ -276,7 +292,10 @@ async def _show_invoice(
     return False
 
 
-@router.callback_query(F.data.in_({"pay_payhot_cards", "pay_payhot_sbp", "pay_payhot_sberpay"}))
+@router.callback_query(
+    F.data.in_({"pay_payhot_cards", "pay_payhot_sbp", "pay_payhot_sberpay"}),
+    flags={"balance_topup": "checkout"},
+)
 async def pay_payhot_start(callback: CallbackQuery, state: FSMContext, session: AsyncSession) -> None:
     """Открывает рублёвые суммы выбранного способа PayHOT."""
     method_name = callback.data.removeprefix("pay_payhot_")
@@ -296,6 +315,7 @@ async def pay_payhot_start(callback: CallbackQuery, state: FSMContext, session: 
         text=texts.PAYHOT_PAYMENT_MENU_TITLE.format(method=METHOD_LABELS[method_name]),
         reply_markup=build_amounts_keyboard(
             prefix="payhot",
+            provider_id=f"PAYHOT_{method_name.upper()}",
             pattern=f"{{prefix}}_amount|{method_name}|{{price}}",
             back_cb="pay",
             custom_cb=f"payhot_custom|{method_name}",
@@ -304,7 +324,7 @@ async def pay_payhot_start(callback: CallbackQuery, state: FSMContext, session: 
     )
 
 
-@router.callback_query(F.data.startswith("payhot_amount|"))
+@router.callback_query(F.data.startswith("payhot_amount|"), flags={"balance_topup": True})
 async def pay_payhot_amount(callback: CallbackQuery, state: FSMContext, session: AsyncSession) -> None:
     """Создаёт счёт для выбранной рублёвой суммы."""
     try:
@@ -320,7 +340,7 @@ async def pay_payhot_amount(callback: CallbackQuery, state: FSMContext, session:
     await _show_invoice(callback, session, amount, method_name, state=state)
 
 
-@router.callback_query(F.data.startswith("payhot_custom|"))
+@router.callback_query(F.data.startswith("payhot_custom|"), flags={"balance_topup": True})
 async def custom_amount(callback: CallbackQuery, state: FSMContext) -> None:
     """Сохраняет приглашение к вводу суммы в рублях."""
     method_name = callback.data.removeprefix("payhot_custom|")
@@ -343,7 +363,7 @@ async def custom_amount(callback: CallbackQuery, state: FSMContext) -> None:
     )
 
 
-@router.message(ReplenishPayhotState.entering_custom_amount)
+@router.message(ReplenishPayhotState.entering_custom_amount, flags={"balance_topup": True})
 async def custom_amount_input(message: Message, state: FSMContext, session: AsyncSession) -> None:
     """Проверяет введённую сумму и заменяет приглашение счётом."""
     expected_state = ReplenishPayhotState.entering_custom_amount.state
@@ -381,7 +401,7 @@ async def custom_amount_input(message: Message, state: FSMContext, session: Asyn
     )
 
 
-@router.message(ReplenishPayhotState.entering_phone)
+@router.message(ReplenishPayhotState.entering_phone, flags={"balance_topup": "payhot_pending"})
 async def phone_input(message: Message, state: FSMContext, session: AsyncSession) -> None:
     """Проверяет свой номер и создаёт сохранённый счёт SberPay."""
     expected_state = ReplenishPayhotState.entering_phone.state

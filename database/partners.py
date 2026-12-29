@@ -1,9 +1,10 @@
-from sqlalchemy import inspect, select, text
+from sqlalchemy import func, inspect, literal_column, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from database.access.resolution import TelegramId, resolve_user_optional
+from database.access.resolution import TelegramId, UserId, resolve_user_optional
+from database.invitations import lock_invitation_users
 from database.migrations.partners import PARTNER_OWNER_COLUMNS
-from database.models import User
+from database.models import Referral, User
 from utils.referral_codes import decode_partner_code, encode_partner_code
 
 
@@ -72,28 +73,40 @@ async def resolve_partner_telegram(session: AsyncSession, tg_id: int) -> dict | 
     return await get_partner_profile(session, user.id) if user else None
 
 
+async def _partner_code_owner(
+    session: AsyncSession, code: str, *, check_custom: bool, lock: bool = False
+) -> int | None:
+    """Находит владельца кода с учётом персональных кодов модуля."""
+    if check_custom:
+        query = select(User.id).where(func.lower(literal_column("partner_code")) == code.lower()).limit(1)
+        owner = await session.scalar(query.with_for_update() if lock else query)
+        if owner is not None:
+            return owner
+    ref = decode_partner_code(code)
+    if ref is None or int(ref) > 2**63 - 1:
+        return None
+    column = User.id if isinstance(ref, UserId) else User.tg_id
+    query = select(User.id).where(column == ref)
+    return await session.scalar(query.with_for_update() if lock else query)
+
+
+async def signup_partner_owner(session: AsyncSession, code: str, *, telegram_number: bool) -> int | None:
+    """Фиксирует владельца партнёрского кода в транзакции регистрации."""
+    check_custom = False
+    if not telegram_number:
+        check_custom = await session.run_sync(
+            lambda sync: any(col["name"] == "partner_code" for col in inspect(sync.connection()).get_columns("users"))
+        )
+    return await _partner_code_owner(session, code, check_custom=check_custom, lock=True)
+
+
 async def find_partner_by_code(session: AsyncSession, code: str) -> dict | None:
     """Находит владельца партнёрского кода без смешения идентификаторов."""
     code = str(code or "").strip()
     if not code:
         return None
-    row = (
-        (
-            await session.execute(
-                text(
-                    f"SELECT {PROFILE_COLUMNS} FROM users WHERE lower(COALESCE(partner_code, '')) = lower(:code) LIMIT 1"
-                ),
-                {"code": code},
-            )
-        )
-        .mappings()
-        .first()
-    )
-    if row:
-        return dict(row)
-    ref = decode_partner_code(code)
-    user = await resolve_user_optional(session, ref) if ref is not None else None
-    return await get_partner_profile(session, user.id) if user else None
+    owner = await _partner_code_owner(session, code, check_custom=True)
+    return await get_partner_profile(session, owner) if owner is not None else None
 
 
 async def ensure_partner_code(session: AsyncSession, user_id: int, raw_code: str | None) -> str:
@@ -130,13 +143,14 @@ async def create_partner_link(session: AsyncSession, partner_user_id: int, joine
     """Привязывает приглашённого к партнёру с блокировкой клиента."""
     if int(partner_user_id) == int(joined_user_id):
         raise ValueError("self")
-    profiles = {}
-    for user_id in sorted({int(partner_user_id), int(joined_user_id)}):
-        profiles[user_id] = await get_partner_profile(session, user_id, lock=True)
-    partner, joined = profiles[int(partner_user_id)], profiles[int(joined_user_id)]
+    await lock_invitation_users(session, partner_user_id, joined_user_id)
+    partner = await get_partner_profile(session, partner_user_id)
+    joined = await get_partner_profile(session, joined_user_id)
     if not partner or not joined:
         raise ValueError("missing")
-    if await get_partner_link(session, joined_user_id):
+    if await get_partner_link(session, joined_user_id) or await session.scalar(
+        select(Referral.referrer_user_id).where(Referral.referred_user_id == joined_user_id)
+    ):
         raise ValueError("already")
     params = {
         "partner_user_id": int(partner_user_id),
@@ -149,6 +163,16 @@ async def create_partner_link(session: AsyncSession, partner_user_id: int, joine
             "INSERT INTO partners (partner_user_id, joined_user_id, partner_tg_id, joined_tg_id) VALUES (:partner_user_id, :joined_user_id, :partner_tg_id, :joined_tg_id)"
         ),
         params,
+    )
+    from database.invite_attribution import invitation_new_only, record_relationship_invitation
+
+    await record_relationship_invitation(
+        session,
+        kind="partner",
+        inviter_id=int(partner_user_id),
+        invitee_id=int(joined_user_id),
+        inviter_tg_id=partner["tg_id"],
+        new_only=await invitation_new_only(session, kind="partner"),
     )
     return params
 
@@ -367,14 +391,17 @@ async def create_partner_payout(
     owner = await get_partner_profile(session, user_id, lock=True)
     if owner is None:
         raise ValueError("missing")
-    debit = float(amount if debit_amount is None else debit_amount)
-    if not 0 < debit <= 100_000_000 or not 0 <= float(amount) <= debit or status not in {"pending", "approved"}:
+    debit = round(float(amount if debit_amount is None else debit_amount), 2)
+    amount = round(float(amount), 2)
+    if not 0 < debit <= 100_000_000 or not 0 <= amount <= debit or status not in {"pending", "approved"}:
         raise ValueError("amount")
     result = await session.execute(
         text(
-            "UPDATE users SET partner_balance = COALESCE(partner_balance, 0) - :amount WHERE id = :id AND COALESCE(partner_balance, 0) >= :amount RETURNING partner_balance"
+            "UPDATE users SET partner_balance = ROUND(CAST(COALESCE(partner_balance, 0) AS NUMERIC) - CAST(:amount AS NUMERIC), 2) "
+            "WHERE id = :id AND ROUND(CAST(COALESCE(partner_balance, 0) AS NUMERIC), 2) >= CAST(:amount AS NUMERIC) "
+            "RETURNING partner_balance"
         ),
-        {"id": int(user_id), "amount": debit},
+        {"id": int(user_id), "amount": str(debit)},
     )
     balance = result.scalar()
     if balance is None:
@@ -434,10 +461,7 @@ async def decide_partner_payout(session: AsyncSession, payout_id: int, approve: 
     if amount is None:
         return False
     if not approve:
-        await session.execute(
-            text("UPDATE users SET partner_balance = COALESCE(partner_balance, 0) + :amount WHERE id = :id"),
-            {"id": owner["id"], "amount": float(amount)},
-        )
+        await credit_partner_balance(session, owner["id"], float(amount))
     return True
 
 
@@ -585,9 +609,10 @@ async def credit_partner_balance(session: AsyncSession, user_id: int, amount: fl
     """Начисляет партнёрский бонус только каноническому владельцу."""
     result = await session.execute(
         text(
-            "UPDATE users SET partner_balance = COALESCE(partner_balance, 0) + :amount WHERE id = :id RETURNING partner_balance"
+            "UPDATE users SET partner_balance = ROUND(CAST(COALESCE(partner_balance, 0) AS NUMERIC) + CAST(:amount AS NUMERIC), 2) "
+            "WHERE id = :id RETURNING partner_balance"
         ),
-        {"id": int(user_id), "amount": float(amount)},
+        {"id": int(user_id), "amount": str(round(float(amount), 2))},
     )
     balance = result.scalar()
     if balance is None:

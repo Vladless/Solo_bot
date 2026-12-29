@@ -4,10 +4,11 @@ from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from core.settings.payments_config import PAYMENTS_CONFIG
 from database import get_temporary_data
 from database.access.resolution import TelegramId
 from database.models import User
-from handlers.payments.keyboards import balance_fallback_kb
+from handlers.payments.keyboards import back_keyboard, reject_payment_amount
 from handlers.utils import edit_or_send_message
 from logger import logger
 from services.payments.currency_rates import format_for_user
@@ -27,7 +28,7 @@ router = Router(name="kassai_router")
 router.include_router(service_router)
 
 
-@router.callback_query(F.data == "pay_kassai_cards")
+@router.callback_query(F.data == "pay_kassai_cards", flags={"balance_topup": "checkout"})
 async def handle_pay_kassai_cards(
     callback_query: types.CallbackQuery,
     state: FSMContext,
@@ -37,7 +38,7 @@ async def handle_pay_kassai_cards(
     await process_callback_pay_kassai(callback_query, state, session, method_name="cards")
 
 
-@router.callback_query(F.data == "pay_kassai_sbp")
+@router.callback_query(F.data == "pay_kassai_sbp", flags={"balance_topup": "checkout"})
 async def handle_pay_kassai_sbp(
     callback_query: types.CallbackQuery,
     state: FSMContext,
@@ -45,6 +46,16 @@ async def handle_pay_kassai_sbp(
 ):
     """Обработчик оплаты через KassaI СБП."""
     await process_callback_pay_kassai(callback_query, state, session, method_name="sbp")
+
+
+@router.callback_query(F.data == "pay_kassai_sberpay", flags={"balance_topup": "checkout"})
+async def handle_pay_kassai_sberpay(
+    callback_query: types.CallbackQuery,
+    state: FSMContext,
+    session: AsyncSession,
+):
+    """Обработчик оплаты через KassaI SberPay."""
+    await process_callback_pay_kassai(callback_query, state, session, method_name="sberpay")
 
 
 async def _handle_custom_amount_input_kassai(
@@ -72,32 +83,21 @@ async def _handle_custom_amount_input_kassai(
         await edit_or_send_message(
             target_message=message,
             text="❌ Не удалось определить сумму оплаты.",
-        )
-        return
-
-    min_amounts = {"cards": 50, "sbp": 10}
-    method_labels = {"cards": "картой", "sbp": "через СБП"}
-    min_amount = min_amounts.get(method_name, 10)
-
-    if amount < min_amount:
-        method_label = method_labels.get(method_name, "")
-        error_msg = f"❌ Минимальная сумма для оплаты {method_label} — {min_amount}₽."
-        await edit_or_send_message(
-            target_message=message,
-            text=error_msg,
-            reply_markup=balance_fallback_kb(),
+            reply_markup=back_keyboard("fastflow_back"),
         )
         return
 
     method = KASSAI_METHODS.get(method_name)
-    if not method or not method["enable"]:
-        method_label = "картами" if method_name == "cards" else "через СБП"
+    if not method or not PAYMENTS_CONFIG.get(method["provider_key"], False):
+        method_label = {"cards": "картами", "sbp": "через СБП", "sberpay": "через SberPay"}.get(method_name, "")
         await edit_or_send_message(
             target_message=message,
             text=f"❌ Оплата {method_label} KassaAI временно недоступна.",
         )
         return
 
+    if await reject_payment_amount(message, method["provider_key"], amount, back_cb="fastflow_back"):
+        return
     try:
         payment_url = await generate_kassai_payment_link(amount, tg_id, method, session)
 
@@ -105,6 +105,7 @@ async def _handle_custom_amount_input_kassai(
             await edit_or_send_message(
                 target_message=message,
                 text=("❌ Произошла ошибка при создании платежа. Попробуйте позже или выберите другой способ оплаты."),
+                reply_markup=back_keyboard("fastflow_back"),
             )
             return
 
@@ -128,12 +129,12 @@ async def _handle_custom_amount_input_kassai(
 
         await edit_or_send_message(target_message=message, text=text_out, reply_markup=markup)
     except Exception as e:
-        method_label = "Cards" if method_name == "cards" else "SBP"
+        method_label = method_name
         logger.error(f"Ошибка при создании платежа KassaAI {method_label} для пользователя {tg_id}: {e}")
         await edit_or_send_message(
             target_message=message,
             text="Произошла ошибка при создании платежа. Попробуйте позже.",
-            reply_markup=InlineKeyboardMarkup(inline_keyboard=[]),
+            reply_markup=back_keyboard("fastflow_back"),
         )
 
 
@@ -155,3 +156,13 @@ async def handle_custom_amount_input_kassai_sbp(
 ):
     """Запускает быструю оплату через KassaI СБП."""
     await _handle_custom_amount_input_kassai(event, session, "sbp", pay_button_text, main_menu_text)
+
+
+async def handle_custom_amount_input_kassai_sberpay(
+    event,
+    session: AsyncSession,
+    pay_button_text: str = PAY_2,
+    main_menu_text: str = MAIN_MENU,
+):
+    """Запускает быструю оплату через KassaI SberPay."""
+    await _handle_custom_amount_input_kassai(event, session, "sberpay", pay_button_text, main_menu_text)

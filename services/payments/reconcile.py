@@ -33,6 +33,12 @@ async def reconcile_pending_payment(payment: dict) -> str:
     if not payment_id or _throttled(payment_id):
         return ""
 
+    if provider == "payred":
+        from services.payments.payred.service import reconcile_payment
+
+        status = await reconcile_payment(payment)
+        return "success" if status == "success" else "canceled" if status == "cancelled" else ""
+
     if provider == "2328":
         status = str(await reconcile_kassa2328_payment(payment_id) or "").lower()
         if status in {"paid", "overpaid"}:
@@ -45,6 +51,17 @@ async def reconcile_pending_payment(payment: dict) -> str:
         status = await reconcile_payment(payment_id)
         return "success" if status == "success" else "canceled" if status in {"cancelled", "failed", "refunded"} else ""
 
+    if provider == "payhot_autopay":
+        from services.payments.payhot.autopay import reconcile_payment
+
+        result = await reconcile_payment(payment_id)
+        if not result.ok:
+            return ""
+        async with async_session_maker() as session:
+            current = await get_payment_from_db_by_payment_id(session, payment_id)
+        status = str((current or {}).get("status") or "").lower()
+        return "success" if status == "success" else "canceled" if status in {"canceled", "cancelled"} else ""
+
     if provider in {"yookassa_autopay", "yookassa_autopay_web"}:
         from services.payments.yookassa_autopay.service import reconcile_payment
 
@@ -56,8 +73,10 @@ async def reconcile_pending_payment(payment: dict) -> str:
         status = str((current or {}).get("status") or "").lower()
         return "success" if status == "success" else "canceled" if status in {"canceled", "cancelled"} else ""
 
-    if provider not in {"yookassa", "yookassa_sbp"}:
-        return ""
+    if provider not in {"yookassa", "yookassa_sbp", "yookassa_smart"}:
+        from services.payments.web_methods import reconcile_web_payment
+
+        return await reconcile_web_payment(payment)
 
     try:
         from yookassa import Payment as YooPayment

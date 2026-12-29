@@ -1,5 +1,12 @@
+from math import ceil
+
 from database.servers import get_servers
+from database.users import get_balance, get_trial
 from services.cluster_access import is_server_configured, resolve_tariff_servers
+from services.hwid_limits import sync_user_limits
+from services.payments import record_paid_purchase
+from settings.config import SUPERNODE, TRIAL_TIME_DISABLE
+from settings.texts import INSUFFICIENT_FUNDS_MSG, TRIAL_ALREADY_USED_MSG, TRIAL_UNAVAILABLE_MSG
 
 from ._common import *
 
@@ -13,7 +20,11 @@ async def finalize_key_creation(
     callback_query: CallbackQuery,
     old_key_name: str | None = None,
     tariff_id: int | None = None,
+    gift=None,
+    reserved_gift: bool = False,
 ):
+    from services.tariffs.traffic_reset import traffic_strategy
+
     from_user = callback_query.from_user
 
     if not await check_user_exists(session, tg_id):
@@ -65,6 +76,8 @@ async def finalize_key_creation(
         expiry_timestamp = int(expiry_time.timestamp() * 1000)
 
     data = await state.get_data() if state else {}
+    if old_key_details:
+        data = {}
     is_trial = data.get("is_trial", False)
     skip_balance_charge = bool(data.get("skip_balance_charge", False))
 
@@ -78,11 +91,15 @@ async def finalize_key_creation(
 
     if old_key_details:
         if selected_traffic_gb is None:
-            stored_traffic = old_key_details.get("selected_traffic_limit")
+            stored_traffic = old_key_details.get("current_traffic_limit")
+            if stored_traffic is None:
+                stored_traffic = old_key_details.get("selected_traffic_limit")
             if stored_traffic is not None:
                 selected_traffic_gb = int(stored_traffic)
         if selected_device_limit is None:
-            stored_devices = old_key_details.get("selected_device_limit")
+            stored_devices = old_key_details.get("current_device_limit")
+            if stored_devices is None:
+                stored_devices = old_key_details.get("selected_device_limit")
             if stored_devices is not None:
                 selected_device_limit = int(stored_devices)
 
@@ -93,6 +110,17 @@ async def finalize_key_creation(
     if effective_tariff_id:
         tariff_id = int(effective_tariff_id)
         tariff = await get_tariff_by_id(session, tariff_id)
+
+    if tariff and not old_key_name:
+        is_trial = tariff.get("group_code") == "trial"
+    if is_trial and not old_key_name and not skip_balance_charge:
+        trial_disabled = bool(MODES_CONFIG.get("TRIAL_TIME_DISABLED", TRIAL_TIME_DISABLE))
+        if trial_disabled or not tariff or not tariff.get("is_active", True):
+            await callback_query.message.answer(TRIAL_UNAVAILABLE_MSG)
+            return
+    if is_trial and not old_key_name and await get_trial(session, billing_user_id) not in (0, -1):
+        await callback_query.message.answer(TRIAL_ALREADY_USED_MSG)
+        return
 
     device_limit, traffic_limit_bytes = await get_effective_limits_for_key(
         session=session,
@@ -108,6 +136,13 @@ async def finalize_key_creation(
 
     if price_to_charge is None and tariff and not old_key_name:
         price_to_charge = tariff.get("price_rub")
+    if is_trial and not old_key_name and price_to_charge and not skip_balance_charge:
+        balance = await get_balance(session, billing_user_id)
+        if balance < int(price_to_charge):
+            await callback_query.message.answer(
+                INSUFFICIENT_FUNDS_MSG.format(required_amount=f"{ceil(int(price_to_charge) - balance)} ₽")
+            )
+            return
 
     need_vless_key = bool(tariff.get("vless")) if tariff else False
 
@@ -116,6 +151,8 @@ async def finalize_key_creation(
     created_at = int(datetime.now(moscow_tz).timestamp() * 1000)
 
     try:
+        if old_key_details and old_key_details.get("is_frozen"):
+            raise ValueError("Сначала разморозьте подписку для смены локации")
         result = await session.execute(select(Server).where(Server.server_name == selected_country))
         server_info = result.scalar_one_or_none()
         if not server_info:
@@ -137,6 +174,10 @@ async def finalize_key_creation(
         )
         if not allowed_servers or not all(is_server_configured(server) for server in allowed_servers):
             raise ValueError("Выбранный сервер недоступен для тарифа подписки")
+        if not old_key_name and price_to_charge and not skip_balance_charge:
+            debited = await update_balance(session, billing_user_id, -int(price_to_charge))
+            if debited is None:
+                raise InsufficientFundsError("Недостаточно средств на балансе")
         is_full_remnawave = await is_full_remnawave_cluster(cluster_name, session)
 
         old_server_info = None
@@ -155,7 +196,8 @@ async def finalize_key_creation(
             same_api
             and old_panel_type == panel_type
             and (
-                panel_type == "remnawave" or str(old_server_info.inbound_id or "") == str(server_info.inbound_id or "")
+                panel_type == "remnawave"
+                or (not SUPERNODE and str(old_server_info.inbound_id or "") == str(server_info.inbound_id or ""))
             )
         )
 
@@ -167,7 +209,7 @@ async def finalize_key_creation(
             expire_at = datetime.utcfromtimestamp(expiry_timestamp / 1000).isoformat() + "Z"
             user_data: dict[str, Any] = {
                 "username": email,
-                "trafficLimitStrategy": "NO_RESET",
+                "trafficLimitStrategy": traffic_strategy(tariff),
                 "expireAt": expire_at,
                 "activeInternalSquads": [server_info.inbound_id],
                 "uuid": client_id,
@@ -184,13 +226,17 @@ async def finalize_key_creation(
                 user_data["trafficLimitBytes"] = traffic_limit_bytes
             if device_limit:
                 user_data["hwidDeviceLimit"] = device_limit
+            if not old_key_name and tariff and tariff.get("external_squad"):
+                user_data["externalSquadUuid"] = tariff["external_squad"]
 
             if same_api and old_panel_type == "remnawave":
-                updated = await remna.update_user(
+                updated = await sync_user_limits(
+                    remna,
                     uuid=client_id,
                     lookup_username=email,
                     expire_at=expire_at,
                     active_user_inbounds=user_data["activeInternalSquads"],
+                    traffic_limit_strategy=traffic_strategy(tariff),
                     traffic_limit_bytes=traffic_limit_bytes,
                     hwid_device_limit=device_limit,
                 )
@@ -252,7 +298,6 @@ async def finalize_key_creation(
                 is_trial=is_trial,
                 total_traffic_limit_bytes=traffic_limit_bytes,
                 device_limit_value=device_limit,
-                reuse_existing=bool(old_key_name),
             )
             if confirmed is not True:
                 raise ValueError("Создание подписки не подтверждено в выбранной локации")
@@ -299,6 +344,7 @@ async def finalize_key_creation(
         if old_key_name:
             update_data: dict[str, Any] = {
                 "server_id": selected_country,
+                "location_revision": str(uuid.uuid4()),
                 "key": None,
                 "remnawave_link": None,
             }
@@ -325,15 +371,25 @@ async def finalize_key_creation(
                 selected_price_rub=int(price_to_charge) if price_to_charge is not None else None,
             )
             session.add(new_key)
+            if gift is not None:
+                from services.gifts import complete_gift_activation, mark_gift_redeemed_if_complete
+
+                if reserved_gift:
+                    await mark_gift_redeemed_if_complete(session, gift, uid, from_user.id)
+                else:
+                    await complete_gift_activation(session, gift, uid, from_user.id)
+            await record_paid_purchase(
+                session,
+                billing_user_id,
+                0 if skip_balance_charge else int(price_to_charge or 0),
+                "tariff_purchase",
+                client_id,
+                carried_credit_rub=int(getattr(gift, "selected_price_rub", None) or 0) if skip_balance_charge else 0,
+            )
             if is_trial:
                 trial_status = await get_trial(session, billing_user_id)
                 if trial_status in [0, -1]:
                     await update_trial(session, billing_user_id, 1)
-            if not is_trial and price_to_charge and not skip_balance_charge:
-                debited = await update_balance(session, billing_user_id, -int(price_to_charge))
-                if debited is None:
-                    raise InsufficientFundsError("Недостаточно средств на балансе")
-
             if state:
                 await state.update_data(skip_balance_charge=False)
 
@@ -448,7 +504,7 @@ async def finalize_key_creation(
     elif tg_notify is not None:
         await bot.send_message(chat_id=tg_notify, text=message_text, reply_markup=builder.as_markup())
 
-    if state:
+    if state and not old_key_name:
         await state.clear()
 
 

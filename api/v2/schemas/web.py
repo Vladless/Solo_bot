@@ -2,7 +2,9 @@ import json
 
 from typing import Any
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+from services.web.user_forms import validate_form_blocks
 
 
 _MAX_BLOCK_DATA_SIZE = 4 * 1024 * 1024
@@ -23,8 +25,7 @@ class WebBlockBase(BaseModel):
 class WebBlockResponse(WebBlockBase):
     id: str
 
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
 
 
 class WebTheme(BaseModel):
@@ -63,8 +64,24 @@ class WebPageResponse(BaseModel):
     variants: list[WebPageVariantSummary] = Field(default_factory=list)
 
 
+class WebBlockUpdate(WebBlockBase):
+    id: str | None = None
+
+    @model_validator(mode="after")
+    def check_form(self) -> "WebBlockUpdate":
+        """Проверяет пользовательские формы при изменении дизайна."""
+        validate_form_blocks({"type": self.type, "data": self.data})
+        return self
+
+    @field_validator("id", mode="before")
+    @classmethod
+    def optional_id(cls, value: Any) -> str | None:
+        """Пропускает старые временные идентификаторы без отказа в сохранении."""
+        return value if isinstance(value, str) and len(value) <= 36 else None
+
+
 class WebPageUpdate(BaseModel):
-    blocks: list[WebBlockBase]
+    blocks: list[WebBlockUpdate]
     theme: WebTheme | None = None
 
 
@@ -84,6 +101,10 @@ class WebPageVariantsResponse(BaseModel):
     active_variant_key: str = "default"
     current_variant_key: str = "default"
     variants: list[WebPageVariantSummary] = Field(default_factory=list)
+
+
+class WebPageVariantCreated(WebPageVariantsResponse):
+    block_ids: dict[str, str] | None = None
 
 
 class WebUploadResponse(BaseModel):

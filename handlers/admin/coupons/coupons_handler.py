@@ -1,3 +1,6 @@
+import re
+
+from html import escape
 from typing import Any
 
 from aiogram import F, Router
@@ -15,8 +18,10 @@ from aiogram.utils.keyboard import InlineKeyboardBuilder
 
 from core.bootstrap import MODES_CONFIG
 from database import create_coupon, delete_coupon, get_all_coupons
+from database.tariffs import get_tariffs
 from filters.admin import HasPermission, IsAdminFilter
 from filters.permissions import PERM_COUPONS
+from handlers.menu_dialog import menu_response, remember_menu
 from handlers.utils import safe_answer_inline_query
 from logger import logger
 from services.formatting import format_days
@@ -43,6 +48,7 @@ class AdminCouponsState(StatesGroup):
     waiting_for_coupon_audience = State()
     waiting_for_balance_data = State()
     waiting_for_days_data = State()
+    choosing_coupon_tariffs = State()
     waiting_for_percent_data = State()
 
 
@@ -50,7 +56,8 @@ class AdminCouponsState(StatesGroup):
     AdminPanelCallback.filter(F.action == "coupons"),
     IsAdminFilter(),
 )
-async def handle_coupons(callback_query: CallbackQuery):
+async def handle_coupons(callback_query: CallbackQuery, state: FSMContext):
+    await state.clear()
     text = menu_text(
         "Купоны",
         "Промокоды для клиентов.",
@@ -116,29 +123,90 @@ async def handle_days_coupon_selection(callback_query: CallbackQuery, state: FSM
         quote("Формат: код, дни, лимит.\nНапример: <code>DAYS10 10 50</code>"),
     )
     await callback_query.message.edit_text(text=text, reply_markup=kb.as_markup())
+    await remember_menu(callback_query.message, state)
     await state.set_state(AdminCouponsState.waiting_for_days_data)
 
 
 @router.callback_query(F.data == "coupon_type_percent", IsAdminFilter())
 async def handle_percent_coupon_selection(callback_query: CallbackQuery, state: FSMContext):
-    await state.update_data(coupon_type="percent", new_users_only=False)
+    await state.update_data(coupon_type="percent", new_users_only=False, coupon_tariffs=[])
+    await state.set_state(AdminCouponsState.choosing_coupon_tariffs)
+    kb = InlineKeyboardBuilder()
+    kb.button(text="Все тарифы", callback_data="pct_scope:all")
+    kb.button(text="Выбрать тарифы", callback_data="pct_scope:list:0")
+    kb.button(text=BACK, callback_data=AdminPanelCallback(action="coupons").pack())
+    kb.adjust(1)
+    await callback_query.message.edit_text(
+        menu_text("Купон на скидку", "На какие тарифы действует скидка?"), reply_markup=kb.as_markup()
+    )
 
+
+@router.callback_query(AdminCouponsState.choosing_coupon_tariffs, F.data.startswith("pct_scope:"), IsAdminFilter())
+async def select_coupon_tariffs(callback_query: CallbackQuery, state: FSMContext, session: Any):
+    """Выбирает область действия процентного купона."""
+    parts = callback_query.data.split(":")
+    if parts == ["pct_scope", "all"]:
+        await show_percent_input(callback_query, state, None)
+        return
+    tariffs = [item for item in await get_tariffs(session) if item.get("is_active")]
+    available = {item["id"] for item in tariffs}
+    selected = set((await state.get_data()).get("coupon_tariffs") or [])
+    if parts[1] == "done":
+        if not selected or not selected <= available:
+            await callback_query.answer("Выберите действующие тарифы.", show_alert=True)
+            return
+        await show_percent_input(callback_query, state, sorted(selected))
+        return
+    if not tariffs:
+        await callback_query.answer("Нет активных тарифов.", show_alert=True)
+        return
+    selected &= available
+    if len(parts) == 4 and parts[1] == "toggle" and parts[3].isdigit() and int(parts[3]) in available:
+        selected.symmetric_difference_update({int(parts[3])})
+    await state.update_data(coupon_tariffs=sorted(selected))
+    size = 8
+    last = (len(tariffs) - 1) // size
+    page = min(int(parts[2]), last) if len(parts) >= 3 and parts[2].isdigit() else 0
+    kb = InlineKeyboardBuilder()
+    for item in tariffs[page * size : (page + 1) * size]:
+        tid = item["id"]
+        label = f"{'✅' if tid in selected else '▫️'} #{tid} · {item['name']} · {item['duration_days']} дн."
+        kb.button(text=label, callback_data=f"pct_scope:toggle:{page}:{tid}")
+    if page:
+        kb.button(text="← Назад", callback_data=f"pct_scope:list:{page - 1}")
+    if page < last:
+        kb.button(text="Далее →", callback_data=f"pct_scope:list:{page + 1}")
+    if selected:
+        kb.button(text=f"Готово ({len(selected)})", callback_data="pct_scope:done")
+    kb.button(text=BACK, callback_data="coupon_type_percent")
+    kb.adjust(1)
+    await callback_query.message.edit_text(
+        menu_text("Тарифы купона", f"Выберите один или несколько тарифов. Страница {page + 1}/{last + 1}."),
+        reply_markup=kb.as_markup(),
+    )
+
+
+async def show_percent_input(callback_query: CallbackQuery, state: FSMContext, tariff_ids: list[int] | None):
+    """Запрашивает код и условия скидки после выбора тарифов."""
+    await state.update_data(coupon_tariffs=tariff_ids)
+    scope = ", ".join(map(str, tariff_ids)) if tariff_ids else "все"
     kb = InlineKeyboardBuilder()
     kb.button(text=BACK, callback_data=AdminPanelCallback(action="coupons").pack())
     kb.adjust(1)
 
     text = menu_text(
         "Купон на скидку",
-        "Пришлите данные одной строкой.",
+        f"Тарифы: {scope}\nПришлите данные одной строкой.",
         quote(
             "Формат: код, процент, лимит, минимальная сумма, максимальная скидка.\n"
-            "Последние два не обязательны.\n"
+            "Последние два не обязательны. Код до 40 символов из латинских букв, цифр, дефиса и подчёркивания.\n"
             "Например: <code>SALE20 20 10</code> — скидка 20%.\n"
             "<code>SALE20 20 10 1000 300</code> — та же скидка от 1000 ₽ и не больше 300 ₽."
         ),
     )
     await callback_query.message.edit_text(text=text, reply_markup=kb.as_markup())
     await state.set_state(AdminCouponsState.waiting_for_percent_data)
+    await remember_menu(callback_query.message, state)
 
 
 @router.callback_query(
@@ -163,12 +231,14 @@ async def handle_coupon_audience(callback_query: CallbackQuery, state: FSMContex
         quote("Формат: код, сумма, лимит.\nНапример: <code>COUPON1 50 5</code>"),
     )
     await callback_query.message.edit_text(text=text, reply_markup=kb.as_markup())
+    await remember_menu(callback_query.message, state)
     await state.set_state(AdminCouponsState.waiting_for_balance_data)
 
 
 @router.message(AdminCouponsState.waiting_for_balance_data, IsAdminFilter())
 async def handle_balance_coupon_input(message: Message, state: FSMContext, session: Any):
-    text = message.text.strip()
+    respond = await menu_response(message, state)
+    text = (message.text or "").strip()
     parts = text.split()
 
     kb = InlineKeyboardBuilder()
@@ -181,7 +251,7 @@ async def handle_balance_coupon_input(message: Message, state: FSMContext, sessi
             "Нужны три значения через пробел.",
             quote("Код, сумма, лимит.\nНапример: <code>COUPON1 50 5</code>"),
         )
-        await message.answer(text=text, reply_markup=kb.as_markup())
+        await respond(text=text, reply_markup=kb.as_markup())
         return
 
     try:
@@ -194,7 +264,7 @@ async def handle_balance_coupon_input(message: Message, state: FSMContext, sessi
             raise ValueError
     except ValueError:
         text = menu_text("Купоны", "❌ Сумма и лимит — целые числа больше нуля.")
-        await message.answer(text=text, reply_markup=kb.as_markup())
+        await respond(text=text, reply_markup=kb.as_markup())
         return
 
     try:
@@ -211,7 +281,7 @@ async def handle_balance_coupon_input(message: Message, state: FSMContext, sessi
             percent=None,
         )
         if not ok:
-            await message.answer(
+            await respond(
                 menu_text("Купоны", "❌ Купон с таким кодом уже существует."),
                 reply_markup=kb.as_markup(),
             )
@@ -233,11 +303,11 @@ async def handle_balance_coupon_input(message: Message, state: FSMContext, sessi
         kb.button(text=BACK, callback_data=AdminPanelCallback(action="coupons").pack())
         kb.adjust(1)
 
-        await message.answer(text=text, reply_markup=kb.as_markup())
+        await respond(text=text, reply_markup=kb.as_markup())
         await state.clear()
     except Exception as e:
         logger.error(f"Ошибка при создании купона: {e}")
-        await message.answer(
+        await respond(
             menu_text("Купоны", "❌ Не удалось создать купон."),
             reply_markup=kb.as_markup(),
         )
@@ -245,7 +315,8 @@ async def handle_balance_coupon_input(message: Message, state: FSMContext, sessi
 
 @router.message(AdminCouponsState.waiting_for_days_data, IsAdminFilter())
 async def handle_days_coupon_input(message: Message, state: FSMContext, session: Any):
-    text = message.text.strip()
+    respond = await menu_response(message, state)
+    text = (message.text or "").strip()
     parts = text.split()
 
     kb = InlineKeyboardBuilder()
@@ -257,7 +328,7 @@ async def handle_days_coupon_input(message: Message, state: FSMContext, session:
             "Купоны",
             "❌ Нужны три значения через пробел.",
         )
-        await message.answer(text=text, reply_markup=kb.as_markup())
+        await respond(text=text, reply_markup=kb.as_markup())
         return
 
     try:
@@ -270,7 +341,7 @@ async def handle_days_coupon_input(message: Message, state: FSMContext, session:
             raise ValueError
     except ValueError:
         text = menu_text("Купоны", "❌ Дни и лимит — целые числа больше нуля.")
-        await message.answer(text=text, reply_markup=kb.as_markup())
+        await respond(text=text, reply_markup=kb.as_markup())
         return
 
     try:
@@ -284,7 +355,7 @@ async def handle_days_coupon_input(message: Message, state: FSMContext, session:
             percent=None,
         )
         if not ok:
-            await message.answer(
+            await respond(
                 menu_text("Купоны", "❌ Купон с таким кодом уже существует."),
                 reply_markup=kb.as_markup(),
             )
@@ -305,11 +376,11 @@ async def handle_days_coupon_input(message: Message, state: FSMContext, session:
         kb.button(text=BACK, callback_data=AdminPanelCallback(action="coupons").pack())
         kb.adjust(1)
 
-        await message.answer(text=text, reply_markup=kb.as_markup())
+        await respond(text=text, reply_markup=kb.as_markup())
         await state.clear()
     except Exception as e:
         logger.error(f"Ошибка при создании купона: {e}")
-        await message.answer(
+        await respond(
             menu_text("Купоны", "❌ Не удалось создать купон."),
             reply_markup=kb.as_markup(),
         )
@@ -317,7 +388,8 @@ async def handle_days_coupon_input(message: Message, state: FSMContext, session:
 
 @router.message(AdminCouponsState.waiting_for_percent_data, IsAdminFilter())
 async def handle_percent_coupon_input(message: Message, state: FSMContext, session: Any):
-    text = message.text.strip()
+    respond = await menu_response(message, state)
+    text = (message.text or "").strip()
     parts = text.split()
 
     kb = InlineKeyboardBuilder()
@@ -329,7 +401,7 @@ async def handle_percent_coupon_input(message: Message, state: FSMContext, sessi
             "Купоны",
             "❌ Нужны три значения через пробел, ещё два — по желанию.",
         )
-        await message.answer(text=text, reply_markup=kb.as_markup())
+        await respond(text=text, reply_markup=kb.as_markup())
         return
 
     try:
@@ -351,9 +423,21 @@ async def handle_percent_coupon_input(message: Message, state: FSMContext, sessi
             "Купоны",
             "❌ Процент от 1 до 100, лимит больше нуля, минимальная сумма от нуля, максимальная скидка больше нуля.",
         )
-        await message.answer(text=text, reply_markup=kb.as_markup())
+        await respond(text=text, reply_markup=kb.as_markup())
         return
 
+    if not re.fullmatch(r"[a-zA-Z0-9_-]{1,40}", coupon_code) or re.search(
+        r"-(?:coupons|gift|referral|utm|partner)", coupon_code, re.IGNORECASE
+    ):
+        await respond("Этот код нельзя использовать в ссылке. Выберите другой код, например SALE20.")
+        return
+    tariff_ids = (await state.get_data())["coupon_tariffs"]
+    if tariff_ids is not None:
+        active = {item["id"] for item in await get_tariffs(session) if item.get("is_active")}
+        if not tariff_ids or not set(tariff_ids) <= active:
+            await respond("Список тарифов изменился. Создайте купон заново.", reply_markup=kb.as_markup())
+            await state.clear()
+            return
     try:
         ok = await create_coupon(
             session,
@@ -363,11 +447,12 @@ async def handle_percent_coupon_input(message: Message, state: FSMContext, sessi
             days=None,
             new_users_only=False,
             percent=percent,
+            tariff_ids=tariff_ids,
             min_order_amount=min_order_amount,
             max_discount_amount=max_discount_amount,
         )
         if not ok:
-            await message.answer(
+            await respond(
                 menu_text("Купоны", "❌ Купон с таким кодом уже существует."),
                 reply_markup=kb.as_markup(),
             )
@@ -377,21 +462,23 @@ async def handle_percent_coupon_input(message: Message, state: FSMContext, sessi
             "Купоны",
             f"✅ Купон <b>{coupon_code}</b> создан.",
             quote(
-                f"Скидка: {percent}%\nЛимит: {usage_limit} раз"
+                ("Тарифы: " + (", ".join(map(str, tariff_ids)) if tariff_ids else "все"))
+                + f"\nСкидка: {percent}%\nЛимит: {usage_limit} раз"
                 + (f"\nОт суммы: {min_order_amount} ₽" if min_order_amount else "")
                 + (f"\nНе больше: {max_discount_amount} ₽" if max_discount_amount else "")
             ),
+            f"https://t.me/{USERNAME_BOT}?start=coupons_{coupon_code}",
         )
 
         kb = InlineKeyboardBuilder()
         kb.button(text=BACK, callback_data=AdminPanelCallback(action="coupons").pack())
         kb.adjust(1)
 
-        await message.answer(text=text, reply_markup=kb.as_markup())
+        await respond(text=text, reply_markup=kb.as_markup())
         await state.clear()
     except Exception as e:
         logger.error(f"Ошибка при создании купона: {e}")
-        await message.answer(
+        await respond(
             menu_text("Купоны", "❌ Не удалось создать купон."),
             reply_markup=kb.as_markup(),
         )
@@ -430,7 +517,7 @@ async def handle_coupon_delete(
     kb.adjust(1)
 
     await callback_query.message.edit_text(
-        menu_text("Купоны", f"Удалить купон <b>{coupon_code}</b>?"),
+        menu_text("Купоны", f"Удалить купон <b>{escape(coupon_code)}</b>?", "История активаций у клиентов сохранится."),
         reply_markup=kb.as_markup(),
     )
 
@@ -513,6 +600,8 @@ async def inline_coupon_handler(inline_query: InlineQuery, session: Any):
         min_order = coupon.get("min_order_amount")
         max_discount = coupon.get("max_discount_amount")
         conditions = []
+        if coupon.get("tariff_ids"):
+            conditions.append("тарифы № " + ", ".join(map(str, coupon["tariff_ids"])))
         if min_order:
             conditions.append(f"от {int(min_order)} рублей")
         if max_discount:

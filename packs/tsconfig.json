@@ -1,0 +1,40 @@
+{
+  "compilerOptions": {
+    "target": "ES2017",
+    "lib": [
+      "dom",
+      "dom.iterable",
+      "esnext"
+    ],
+    "skipLibCheck": true,
+    "strict": true,
+    "noEmit": true,
+    "esModuleInterop": true,
+    "module": "esnext",
+    "moduleResolution": "bundler",
+    "resolveJsonModule": true,
+    "jsx": "react-jsx",
+    "typeRoots": ["../web-app/node_modules/@types"],
+    "types": [
+      "react",
+      "node"
+    ],
+    "baseUrl": "..",
+    "paths": {
+      "@/*": [
+        "web-app/*"
+      ],
+      "next/*": ["web-app/node_modules/next/*"],
+      "swr": ["web-app/node_modules/swr"]
+    }
+  },
+  "include": [
+    "*/src/**/*.ts",
+    "*/src/**/*.tsx",
+    "_shared/*.ts",
+    "../web-app/node_modules/next/types/global.d.ts"
+  ],
+  "exclude": [
+    "*/dist"
+  ]
+}

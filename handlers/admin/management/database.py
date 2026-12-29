@@ -44,6 +44,13 @@ from .keyboard import AdminPanelCallback, build_back_to_db_menu, build_database_
 TELEGRAM_DOWNLOAD_LIMIT = 20 * 1024 * 1024
 
 
+def disable_mcp_for_restore():
+    """Закрывает доступ и сбрасывает согласования до замены БД."""
+    from api.mcp.tokens import set_enabled
+
+    set_enabled(False)
+
+
 def sync_restore_database(
     tmp_path: str,
     db_name: str,
@@ -51,6 +58,7 @@ def sync_restore_database(
     db_password: str,
     pg_host: str,
     pg_port: str,
+    before_swap=None,
 ) -> tuple[bool, str]:
     """Восстанавливает БД из обычного или бинарного дампа."""
     is_custom_dump = False
@@ -285,6 +293,8 @@ def sync_restore_database(
         target_exists = (
             _run_admin_psql(f"SELECT EXISTS(SELECT 1 FROM pg_database WHERE datname = '{safe_name}');") == "t"
         )
+        if before_swap:
+            before_swap()
         swap = []
         if target_exists:
             swap.extend([
@@ -362,6 +372,7 @@ def sync_restore_from_path(
     db_password: str,
     pg_host: str,
     pg_port: str,
+    before_swap=None,
 ) -> tuple[bool, str]:
     """Восстанавливает базу и файлы из локального архива или дампа."""
     src = Path(source_path)
@@ -403,7 +414,7 @@ def sync_restore_from_path(
         else:
             dump_path = str(src)
 
-        success, err = sync_restore_database(dump_path, db_name, db_user, db_password, pg_host, pg_port)
+        success, err = sync_restore_database(dump_path, db_name, db_user, db_password, pg_host, pg_port, before_swap)
         if not success:
             return False, err
         if media_root is not None:
@@ -482,6 +493,7 @@ async def restore_database(message: Message, state: FSMContext, bot: Bot):
             DB_PASSWORD,
             PG_HOST,
             PG_PORT,
+            disable_mcp_for_restore,
         )
 
         if not success:
@@ -587,6 +599,7 @@ async def restore_db_local(callback: CallbackQuery):
         DB_PASSWORD,
         PG_HOST,
         PG_PORT,
+        disable_mcp_for_restore,
     )
 
     if not success:

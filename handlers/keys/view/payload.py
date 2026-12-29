@@ -1,4 +1,3 @@
-import asyncio
 import html
 
 from datetime import datetime, timezone
@@ -10,10 +9,10 @@ from aiogram.utils.keyboard import InlineKeyboardBuilder
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.bootstrap import BUTTONS_CONFIG, MODES_CONFIG
-from database import get_key_by_email, get_key_details, get_keys, get_vless_enabled_batch
-from database.access.resolution import UserId, notify_telegram_chat_id
+from database import get_key_by_client_id, get_key_by_email, get_key_details, get_keys, get_vless_enabled_batch
+from database.access.resolution import TelegramId, UserId, notify_telegram_chat_id
 from database.models import Key
-from handlers.keys.utils import build_key_callback, build_key_ref, key_owned_by_user, resolve_key
+from handlers.keys.utils import build_key_callback, resolve_key
 from handlers.keys.view.screens import (
     _format_device_block,
     build_key_view_text,
@@ -42,6 +41,8 @@ from panels.remnawave_runtime import (
     with_remnawave_api,
 )
 from services.formatting import format_days, format_hours, format_minutes
+from services.renewal_access import key_panel_placement
+from services.subscription_links import key_panel_subscription_url
 from services.tariffs.tariff_display import GB, get_key_tariff_addons_state, get_key_tariff_display
 from settings.buttons import (
     ADDONS_BUTTON_DEVICES,
@@ -88,7 +89,9 @@ moscow_tz = pytz.timezone("Europe/Moscow")
 DEVICES_PER_PAGE = 3
 
 
-async def build_keys_response(records: list[Key] | None, session: AsyncSession, page: int = 0):
+async def build_keys_response(
+    records: list[Key] | None, session: AsyncSession, page: int = 0, *, user_id: UserId | None = None
+):
     builder = InlineKeyboardBuilder()
 
     page_size = 5
@@ -181,34 +184,49 @@ async def build_keys_response(records: list[Key] | None, session: AsyncSession, 
     else:
         response_message = NO_SUBSCRIPTIONS_MSG
 
+    if user_id is not None:
+        from handlers.payments.autopay_management import subscription_management_button
+
+        button = await subscription_management_button(session, user_id)
+        if button is not None:
+            builder.row(button)
     builder.row(InlineKeyboardButton(text=MAIN_MENU, callback_data="profile"))
 
     return builder.as_markup(), response_message
 
 
-async def build_key_view_payload(session: AsyncSession, tg_id: int, key_ref_or_email: str):
-    key_obj = await resolve_key(session, tg_id, key_ref_or_email)
-    key_name = key_obj.email if key_obj else key_ref_or_email
-    record = await get_key_details(session, key_name)
-    if (
-        key_obj is None
-        or not record
-        or record.get("user_id") != key_obj.user_id
-        or record.get("client_id") != key_obj.client_id
-    ):
-        builder = InlineKeyboardBuilder()
-        builder.row(InlineKeyboardButton(text=MAIN_MENU, callback_data="profile"))
-        return "<b>Информация о подписке не найдена.</b>", builder.as_markup(), False
+async def build_key_view_payload(
+    session: AsyncSession, tg_id: int, key_ref_or_email: str, *, include_panel_usage: bool = True
+):
+    key = await resolve_key(session, tg_id, key_ref_or_email)
+    if key is not None:
+        record = await get_key_details(session, key.email)
+        card = await _build_key_card(session, key, record, include_panel_usage=include_panel_usage)
+        if card is not None:
+            return card
+    builder = InlineKeyboardBuilder()
+    builder.row(InlineKeyboardButton(text=MAIN_MENU, callback_data="profile"))
+    return "<b>Информация о подписке не найдена.</b>", builder.as_markup(), False
 
-    db_key = key_obj
+
+async def _build_key_card(session: AsyncSession, db_key: Key, record: dict | None, *, include_panel_usage: bool):
+    """Собирает карточку по данным проверенной подписки."""
+    if not record or record.get("user_id") != db_key.user_id or record.get("client_id") != db_key.client_id:
+        return None
+    key_name = db_key.email
 
     is_frozen = record["is_frozen"]
     client_id = record.get("client_id")
     final_link = record.get("link")
 
     builder = InlineKeyboardBuilder()
+    from handlers.payments.autopay_management import subscription_management_button
+
+    autopay_button = await subscription_management_button(session, UserId(db_key.user_id), client_id, key_name)
 
     if is_frozen:
+        if autopay_button is not None:
+            builder.row(autopay_button)
         builder.row(InlineKeyboardButton(text=BACK, callback_data="view_keys"))
         builder.row(InlineKeyboardButton(text=MAIN_MENU, callback_data="profile"))
         return FROZEN_SUBSCRIPTION_MSG, builder.as_markup(), True
@@ -234,9 +252,8 @@ async def build_key_view_payload(session: AsyncSession, tg_id: int, key_ref_or_e
         f"{expiry_date.strftime('%d')} {get_russian_month(expiry_date)} {expiry_date.strftime('%Y')} года"
     )
 
-    is_full_task = asyncio.create_task(is_full_remnawave_cluster(server_name, session))
-
     tariff_name = ""
+    monthly_traffic_reset = False
     traffic_limit_gb = 0
     device_limit = 0
     vless_enabled = False
@@ -254,23 +271,28 @@ async def build_key_view_payload(session: AsyncSession, tg_id: int, key_ref_or_e
             is_tariff_configurable,
             addons_devices_enabled,
             addons_traffic_enabled,
+            monthly_traffic_reset,
         ) = await get_key_tariff_addons_state(
             session=session,
             key_record=record,
             db_key=db_key,
         )
 
-    is_full_remnawave = await is_full_task
+    is_full_remnawave = await is_full_remnawave_cluster(server_name, session)
 
     hwid_count = None
     remna_used_gb = None
-    if is_full_remnawave and client_id:
+    api_url = None
+    if include_panel_usage and is_full_remnawave and client_id:
+        _, _, api_url = await key_panel_placement(session, db_key)
+    if api_url:
         profile = await get_remnawave_profile(
             session,
             str(server_name),
             client_id,
+            api_url=api_url,
             username=str(record.get("email") or "") or None,
-            subscription_url=record.get("remnawave_link") or record.get("link"),
+            subscription_url=key_panel_subscription_url(record),
         )
         if profile:
             hwid_count = profile.get("hwid_count")
@@ -302,6 +324,7 @@ async def build_key_view_payload(session: AsyncSession, tg_id: int, key_ref_or_e
         hwid_count=hwid_count,
         tariff_name=tariff_name,
         traffic_limit=traffic_limit_gb,
+        monthly_traffic_reset=monthly_traffic_reset,
         device_limit=device_limit,
         is_remnawave=is_full_remnawave,
         remna_used_gb=remna_used_gb,
@@ -397,6 +420,14 @@ async def build_key_view_payload(session: AsyncSession, tg_id: int, key_ref_or_e
         builder.row(*row)
 
     builder = insert_hook_buttons(builder, module_directives)
+    if autopay_button is not None:
+        rows = builder.export()
+        insert_at = next(
+            (index for index, row in enumerate(rows) if any(button.callback_data == "profile" for button in row)),
+            len(rows),
+        )
+        rows.insert(insert_at, [autopay_button])
+        builder = InlineKeyboardBuilder(markup=rows)
 
     return response_message, builder.as_markup(), False
 
@@ -468,6 +499,7 @@ async def _build_single_subscription_text(
     session: AsyncSession,
     tg_id: int,
     key,
+    key_record: dict,
     username: str,
     balance_text: str,
 ) -> str:
@@ -475,12 +507,11 @@ async def _build_single_subscription_text(
     traffic_limit = 0
     device_limit = 0
     base_device_limit = 0
+    tariff = None
     used_traffic_gb = None
     hwid_count = None
 
-    key_record = await get_key_details(session, key.email)
-
-    if getattr(key, "tariff_id", None) and key_record:
+    if getattr(key, "tariff_id", None):
         try:
             tariff_name, _subgroup_title, traffic_limit, device_limit, _, tariff = await get_key_tariff_display(
                 session=session,
@@ -509,13 +540,17 @@ async def _build_single_subscription_text(
 
     if getattr(key, "client_id", None):
         try:
+            api_url = None
             if await is_full_remnawave_cluster(key.server_id, session):
+                _, _, api_url = await key_panel_placement(session, key)
+            if api_url:
                 profile = await get_remnawave_profile(
                     session,
                     str(key.server_id),
                     key.client_id,
+                    api_url=api_url,
                     username=key.email,
-                    subscription_url=key.remnawave_link or key.key,
+                    subscription_url=key_panel_subscription_url(key),
                 )
                 if isinstance(profile, dict):
                     hwid_count = profile.get("hwid_count")
@@ -535,10 +570,7 @@ async def _build_single_subscription_text(
             expiry_date = exp.strftime(f"%d {get_russian_month(exp)} %Y года, %H:%M (МСК)")
 
     key_link = (
-        getattr(key, "key", None)
-        or getattr(key, "remnawave_link", None)
-        or (key_record.get("link") if key_record else None)
-        or "Неизвестно"
+        getattr(key, "key", None) or getattr(key, "remnawave_link", None) or key_record.get("link") or "Неизвестно"
     )
 
     return build_single_subscription_text(
@@ -548,6 +580,7 @@ async def _build_single_subscription_text(
         key=key_link,
         tariff_name=tariff_name,
         traffic_limit=traffic_limit,
+        monthly_traffic_reset=bool((tariff or {}).get("monthly_traffic_reset")),
         used_traffic_gb=used_traffic_gb,
         device_limit=device_limit,
         base_device_limit=base_device_limit,
@@ -558,13 +591,19 @@ async def _build_single_subscription_text(
 
 
 async def build_single_subscription_profile(session: AsyncSession, tg_id: int, username: str, balance_text: str):
-    records = await get_keys(session, tg_id)
+    user_ref = TelegramId(tg_id)
+    records = await get_keys(session, user_ref)
     if len(records) != 1:
         return None
 
-    key = records[0]
-    key_ref = build_key_ref(key.client_id, key.email)
-    _, markup, _ = await build_key_view_payload(session, tg_id, key_ref)
+    key = await get_key_by_client_id(session, records[0].client_id, user_ref)
+    if key is None:
+        return None
+    record = await get_key_details(session, key.email)
+    card = await _build_key_card(session, key, record, include_panel_usage=False)
+    if card is None:
+        return None
+    _, markup, _ = card
 
     rows: list[list[InlineKeyboardButton]] = []
     for row in markup.inline_keyboard:
@@ -572,7 +611,7 @@ async def build_single_subscription_profile(session: AsyncSession, tg_id: int, u
         if filtered:
             rows.append(filtered)
 
-    text = await _build_single_subscription_text(session, tg_id, key, username, balance_text)
+    text = await _build_single_subscription_text(session, tg_id, key, record, username, balance_text)
     return text, rows
 
 
@@ -618,67 +657,50 @@ async def _render_my_devices(
     notice: str | None = None,
 ) -> None:
     key_obj = await resolve_key(session, callback_query.from_user.id, key_ref)
-    key_name = key_obj.email if key_obj else key_ref
-    record = await get_key_details(session, key_name)
-    if (
-        key_obj is None
-        or not key_owned_by_user(record, callback_query.from_user.id)
-        or record.get("user_id") != key_obj.user_id
-        or record.get("client_id") != key_obj.client_id
-    ):
+    if key_obj is None:
         await safe_answer_callback(callback_query, "❌ Ключ не найден.", show_alert=True)
         return
 
-    client_id = record.get("client_id")
+    client_id = key_obj.client_id
     if not client_id:
         await safe_answer_callback(callback_query, "❌ У ключа отсутствует client_id.", show_alert=True)
         return
 
-    server_id = str(record.get("server_id") or "")
-    key_email = str(record.get("email") or "") or None
+    server_id = key_obj.server_id
+    key_email = key_obj.email
 
     async def _fetch(api):
         return await api.get_user_hwid_devices(client_id, username=key_email)
 
-    devices = await with_remnawave_api(
-        session,
-        server_id,
-        _fetch,
-        timeout_sec=10.0,
-        client_id=client_id,
-        username=key_email,
-        subscription_url=record.get("remnawave_link") or record.get("link"),
-    )
+    _, _, api_url = await key_panel_placement(session, key_obj)
+    devices = None
+    if api_url:
+        devices = await with_remnawave_api(
+            session,
+            server_id,
+            _fetch,
+            api_url=api_url,
+            timeout_sec=10.0,
+            client_id=client_id,
+            username=key_email,
+            subscription_url=key_panel_subscription_url(key_obj),
+        )
     if devices is None:
         await safe_answer_callback(callback_query, MY_DEVICES_UNAVAILABLE_TEXT, show_alert=True)
         return
 
     total = len(devices)
-    if total == 0:
-        text = MY_DEVICES_EMPTY_TEXT
-        builder = InlineKeyboardBuilder()
-        empty_back_cb = (
-            "profile" if bool(MODES_CONFIG.get("SINGLE_SUBSCRIPTION_MODE", False)) else f"view_key|{key_ref}"
-        )
-        builder.row(InlineKeyboardButton(text=BACK, callback_data=empty_back_cb))
-        await edit_or_send_message(
-            target_message=callback_query.message,
-            text=text,
-            reply_markup=builder.as_markup(),
-            media_path=None,
-        )
-        return
-
     total_pages = (total + DEVICES_PER_PAGE - 1) // DEVICES_PER_PAGE
     page = max(0, min(page, total_pages - 1))
     start = page * DEVICES_PER_PAGE
     page_devices = devices[start : start + DEVICES_PER_PAGE]
 
-    header = fill_text(MY_DEVICES_TEXT, total=total, page=page + 1, pages=total_pages)
-
-    blocks = [header, notice or ""]
-    blocks += [_format_device_block(start + i + 1, dev) for i, dev in enumerate(page_devices)]
-    text = render_screen(*blocks, MY_DEVICES_HINT)
+    if page_devices:
+        header = fill_text(MY_DEVICES_TEXT, total=total, page=page + 1, pages=total_pages)
+        blocks = [_format_device_block(i, device) for i, device in enumerate(page_devices, start + 1)]
+        text = render_screen(header, notice or "", *blocks, MY_DEVICES_HINT)
+    else:
+        text = MY_DEVICES_EMPTY_TEXT
 
     builder = _build_devices_keyboard(key_ref, page, total_pages, len(page_devices))
     await edit_or_send_message(

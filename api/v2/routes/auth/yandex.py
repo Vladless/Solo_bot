@@ -18,7 +18,7 @@ from api.depends import (
     set_is_admin_cookie,
 )
 from api.shared.oauth_state import STATE_TTL_SECONDS, make_state, verify_state
-from api.v2.routes.auth._common import _client_ip, safe_return_path, with_login_marker
+from api.v2.routes.auth._common import _client_ip, safe_return_path, site_callback_url, with_login_marker
 
 
 _YANDEX_NONCE_COOKIE = "y_oauth_nonce"
@@ -66,6 +66,7 @@ def yandex_configured() -> bool:
 async def yandex_authorize(
     request: Request,
     return_to: str = Query(default=""),
+    session: AsyncSession = Depends(get_session),
 ):
     """Начинает OAuth-флоу Яндекс ID: редиректит юзера на consent screen."""
     if not yandex_configured():
@@ -74,7 +75,7 @@ async def yandex_authorize(
     state, nonce = make_state(_YANDEX_STATE_SECRET, safe_return)
     params = {
         "client_id": _YANDEX_CLIENT_ID,
-        "redirect_uri": _YANDEX_REDIRECT_URI,
+        "redirect_uri": site_callback_url(session, _YANDEX_REDIRECT_URI),
         "response_type": "code",
         "state": state,
         "force_confirm": "yes",

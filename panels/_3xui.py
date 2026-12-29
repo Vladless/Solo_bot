@@ -1,10 +1,11 @@
+import asyncio
 import ipaddress
 import json
 import time
 
 from dataclasses import dataclass
 from typing import Any
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit, urlunsplit
 
 import httpx
 import py3xui
@@ -32,6 +33,7 @@ class ClientConfig:
 
 
 _xui_instance_cache: dict[tuple[str, str, str | None], tuple[AsyncApi, float]] = {}
+_xui_auth_locks: dict[tuple[str, str, str | None], asyncio.Lock] = {}
 SESSION_TTL = 1800
 
 
@@ -81,15 +83,39 @@ def _telegram_id(value: int | str | None) -> int:
     return tg_id if 0 < tg_id <= 2**63 - 1 else 0
 
 
-async def _panel_request(xui: AsyncApi, endpoint: str, *, method: str = "GET", data: dict | None = None) -> Any:
+async def _panel_request(
+    xui: AsyncApi,
+    endpoint: str,
+    *,
+    method: str = "GET",
+    data: dict | None = None,
+    expect_json: bool = True,
+) -> Any:
     """Выполняет запрос к API панели с настроенной авторизацией."""
     api = xui.client
     kwargs: dict[str, Any] = {"timeout": 10.0}
     if data is not None:
         kwargs["json"] = data
-    response = await api._request_with_retry(
-        method, api._url(endpoint), {"Accept": "application/json", "X-Requested-With": "XMLHttpRequest"}, **kwargs
-    )
+    if not expect_json:
+        kwargs["skip_check"] = True
+    for attempt in range(2):
+        auth = (getattr(api, "session", None), getattr(api, "csrf_token", None))
+        try:
+            response = await api._request_with_retry(
+                method,
+                api._url(endpoint),
+                {"Accept": "application/json", "X-Requested-With": "XMLHttpRequest"},
+                **kwargs,
+            )
+            break
+        except httpx.HTTPStatusError as error:
+            if attempt or error.response.status_code not in {401, 403} or api.token is not None:
+                raise
+            logger.info("[XUI] Обновление авторизации после HTTP {}", error.response.status_code)
+            xui = await get_xui_instance(api.host, failed_auth=auth)
+            api = xui.client
+    if not expect_json:
+        return None
     payload = response.json()
     if not isinstance(payload, dict) or payload.get("success") is not True:
         raise ValueError(f"3x-ui: {payload.get('msg') if isinstance(payload, dict) else 'invalid response'}")
@@ -198,7 +224,7 @@ async def reset_client_traffic(xui: AsyncApi, inbound_id: int, email: str, clien
     except httpx.HTTPStatusError as error:
         if error.response.status_code != 404:
             raise
-        inbound = await xui.inbound.get_by_id(int(inbound_id))
+        inbound = await _get_inbound_cached(xui, int(inbound_id), refresh=True)
         clients = getattr(getattr(inbound, "settings", None), "clients", None)
         matches = [client for client in clients or [] if getattr(client, "email", None) == email]
         if len(matches) != 1 or _client_identity(matches[0]) != client_id:
@@ -220,14 +246,14 @@ async def reset_client_traffic(xui: AsyncApi, inbound_id: int, email: str, clien
     return True
 
 
-async def _get_inbound_cached(xui: AsyncApi, inbound_id: int) -> Inbound:
+async def _get_inbound_cached(xui: AsyncApi, inbound_id: int, *, refresh: bool = False) -> Inbound:
     """Возвращает inbound из кэша или запрашивает его в панели."""
     key = f"{id(xui)}|{inbound_id}"
     now = time.time()
     cached = _inbound_cache.get(key)
-    if cached and (now - cached[1] < INBOUND_CACHE_TTL):
+    if not refresh and cached and (now - cached[1] < INBOUND_CACHE_TTL):
         return cached[0]
-    inbound = await xui.inbound.get_by_id(int(inbound_id))
+    inbound = Inbound.model_validate(await _panel_request(xui, f"panel/api/inbounds/get/{int(inbound_id)}"))
     _inbound_cache[key] = (inbound, now)
     return inbound
 
@@ -323,35 +349,43 @@ async def resolve_inbound_host(xui: AsyncApi, api_url: str, inbound_id: int, fal
     return fallback_host
 
 
-async def get_xui_instance(api_url: str) -> AsyncApi:
+async def get_xui_instance(api_url: str, *, failed_auth: tuple[str | None, str | None] | None = None) -> AsyncApi:
+    """Возвращает клиент с согласованной авторизацией панели."""
+    api_url = api_url.rstrip("/")
     token = XUI_TOKEN if USE_XUI_TOKEN else None
     if USE_XUI_TOKEN and not token:
         raise ValueError("USE_XUI_TOKEN включён, но XUI_TOKEN не задан")
     key = (api_url, ADMIN_USERNAME, token)
-    current_time = time.time()
+    async with _xui_auth_locks.setdefault(key, asyncio.Lock()):
+        xui_entry = _xui_instance_cache.get(key)
+        if xui_entry:
+            xui, last_login = xui_entry
+            if token is not None:
+                return xui
+            if failed_auth is not None:
+                if failed_auth != (xui.session, xui.csrf_token):
+                    return xui
+            elif time.time() - last_login < SESSION_TTL:
+                return xui
+            logger.info("[XUI Cache] Обновление сессии панели")
 
-    xui_entry = _xui_instance_cache.get(key)
-    if xui_entry:
-        xui, last_login = xui_entry
-        if token is not None or current_time - last_login < SESSION_TTL:
-            return xui
+        authenticated = AsyncApi(
+            api_url,
+            ADMIN_USERNAME,
+            ADMIN_PASSWORD,
+            token=token,
+            logger=logger,
+        )
+        if token is None:
+            await authenticated.login()
+        if xui_entry:
+            xui.session = authenticated.session
+            xui.csrf_token = authenticated.csrf_token
+            xui.cookie_name = authenticated.cookie_name
         else:
-            logger.info("[XUI Cache] Сессия устарела (>30 минут), переподключение...")
-            await xui.login()
-            _xui_instance_cache[key] = (xui, current_time)
-            return xui
-
-    xui = AsyncApi(
-        api_url,
-        ADMIN_USERNAME,
-        ADMIN_PASSWORD,
-        token=token,
-        logger=logger,
-    )
-    if token is None:
-        await xui.login()
-    _xui_instance_cache[key] = (xui, current_time)
-    return xui
+            xui = authenticated
+        _xui_instance_cache[key] = (xui, time.time())
+        return xui
 
 
 async def check_xui_connection(api_url: str) -> None:
@@ -407,18 +441,23 @@ async def extend_client_key(
     sub_id: str,
     tg_id: int,
     limit_ip: int = 0,
+    *,
+    reset_traffic: bool = True,
+    expiry_only: bool = False,
 ) -> bool | None:
     try:
-        await reset_client_traffic(xui, inbound_id, email, client_id)
         client, _ = await _client_snapshot(xui, inbound_id, email, client_id)
-        client.update(
-            expiryTime=new_expiry_time,
-            subId=sub_id,
-            totalGB=total_gb,
-            enable=True,
-            limitIp=limit_ip,
-            tgId=_telegram_id(tg_id),
-        )
+        if reset_traffic and not expiry_only:
+            await reset_client_traffic(xui, inbound_id, email, client_id)
+        client["expiryTime"] = new_expiry_time
+        if not expiry_only:
+            client.update(
+                subId=sub_id,
+                totalGB=total_gb,
+                enable=True,
+                limitIp=limit_ip,
+                tgId=_telegram_id(tg_id),
+            )
         await _update_client(xui, email, client)
         logger.info(f"Ключ клиента {email} успешно продлён до {new_expiry_time}")
         return True
@@ -432,8 +471,8 @@ async def extend_client_key(
         return False
 
 
-async def _client_is_detached(xui: AsyncApi, inbound_id: int, email: str, client_id: str) -> bool:
-    """Подтверждает отсутствие клиента или его связи с входящим подключением."""
+async def _client_is_absent(xui: AsyncApi, email: str, client_id: str) -> bool:
+    """Подтверждает отсутствие клиента по полной выдаче панели."""
     rows = await _panel_request(xui, "panel/api/clients/list")
     if not isinstance(rows, list):
         return False
@@ -452,7 +491,7 @@ async def _client_is_detached(xui: AsyncApi, inbound_id: int, email: str, client
             if row["email"] != email or row["uuid"] != client_id or match is not None:
                 return False
             match = row
-    return match is None or int(inbound_id) not in (match.get("inboundIds") or [])
+    return match is None
 
 
 async def delete_client(
@@ -461,42 +500,53 @@ async def delete_client(
     email: str,
     client_id: str,
 ) -> bool:
-    """Отсоединяет клиента и подтверждает отсутствие его связи."""
-    try:
+    """Отсоединяет клиента и удаляет запись без оставшихся подключений."""
+
+    async def read_inbounds() -> list[int] | None:
         try:
             obj = await _panel_request(xui, f"panel/api/clients/get/{quote(email, safe='')}")
         except httpx.HTTPStatusError as error:
-            if error.response.status_code != 404 or not await _client_is_detached(xui, inbound_id, email, client_id):
-                return False
-            _inbound_cache.pop(f"{id(xui)}|{inbound_id}", None)
-            return True
+            if error.response.status_code != 404:
+                raise
+            if await _client_is_absent(xui, email, client_id):
+                return None
+            raise
         except json.JSONDecodeError:
-            return False
+            raise
         except ValueError:
-            if not await _client_is_detached(xui, inbound_id, email, client_id):
-                return False
-            _inbound_cache.pop(f"{id(xui)}|{inbound_id}", None)
-            return True
+            if await _client_is_absent(xui, email, client_id):
+                return None
+            raise
         if not isinstance(obj, dict) or not isinstance(obj.get("client"), dict):
-            return False
+            raise ValueError("3x-ui: некорректные данные клиента")
         if "inboundIds" not in obj:
-            return False
+            raise ValueError("3x-ui: не получены входящие подключения клиента")
         record, inbound_ids = obj["client"], obj.get("inboundIds")
         if record.get("email") != email or record.get("uuid") != client_id:
-            return False
+            raise ValueError("3x-ui: идентификаторы клиента не совпадают")
         if inbound_ids is not None and (
             not isinstance(inbound_ids, list) or any(type(value) is not int or value <= 0 for value in inbound_ids)
         ):
-            return False
-        if int(inbound_id) not in (inbound_ids or []):
+            raise ValueError("3x-ui: некорректные входящие подключения клиента")
+        return inbound_ids or []
+
+    try:
+        inbound_ids = await read_inbounds()
+        if inbound_ids is not None and int(inbound_id) in inbound_ids:
+            await _panel_request(
+                xui,
+                f"panel/api/clients/{quote(email, safe='')}/detach",
+                method="POST",
+                data={"inboundIds": [int(inbound_id)]},
+            )
             _inbound_cache.pop(f"{id(xui)}|{inbound_id}", None)
-            return True
-        await _panel_request(
-            xui,
-            f"panel/api/clients/{quote(email, safe='')}/detach",
-            method="POST",
-            data={"inboundIds": [int(inbound_id)]},
-        )
+            inbound_ids = await read_inbounds()
+            if inbound_ids is not None and int(inbound_id) in inbound_ids:
+                raise ValueError("3x-ui: панель не подтвердила отсоединение клиента")
+        if inbound_ids == []:
+            await _panel_request(xui, f"panel/api/clients/del/{quote(email, safe='')}", method="POST")
+            if not await _client_is_absent(xui, email, client_id):
+                raise ValueError("3x-ui: панель не подтвердила удаление клиента")
         _inbound_cache.pop(f"{id(xui)}|{inbound_id}", None)
         logger.info(f"Клиент с ID {client_id} удалён из inbound {inbound_id}")
         return True
@@ -519,7 +569,14 @@ async def _fetch_traffic(xui: py3xui.AsyncApi, endpoint: str, key: str) -> list[
     """Получает трафик; при HTTP 404 возвращает None."""
     try:
         obj = await _panel_request(xui, endpoint.format(key=quote(key, safe="")))
-        return _traffic_rows(obj)
+        if obj is not None and not isinstance(obj, dict | list):
+            raise ValueError("3x-ui: некорректная статистика трафика")
+        if isinstance(obj, list) and any(not isinstance(row, dict) for row in obj):
+            raise ValueError("3x-ui: неполная статистика трафика")
+        rows = _traffic_rows(obj)
+        if any(type(row.get(field)) is not int or row[field] < 0 for row in rows for field in ("up", "down")):
+            raise ValueError("3x-ui: некорректные счётчики трафика")
+        return rows
     except httpx.HTTPStatusError as error:
         if error.response.status_code == 404:
             return None
@@ -539,12 +596,16 @@ async def get_client_traffic(xui: py3xui.AsyncApi, client_id: str, email: str | 
             if len(matching) == 1:
                 email = matching[0].get("email")
         rows = await _fetch_traffic(xui, _MODERN_TRAFFIC_ENDPOINT, email) if email else None
+        scope = "client"
         if rows is None:
             rows = await _fetch_traffic(xui, _LEGACY_TRAFFIC_ENDPOINT, client_id)
+            scope = "inbound"
         if rows is None:
             raise ValueError("Маршруты получения трафика недоступны")
         if any(row.get("uuid") and row["uuid"] != client_id for row in rows):
             raise ValueError("UUID в статистике клиента не совпадает с ожидаемым")
+        if email and any(row.get("email") and row["email"] != email for row in rows):
+            raise ValueError("Email в статистике клиента не совпадает с ожидаемым")
 
         if not rows:
             logger.warning(f"Трафик для клиента {client_id} не найден.")
@@ -552,7 +613,7 @@ async def get_client_traffic(xui: py3xui.AsyncApi, client_id: str, email: str | 
 
         used_bytes = sum(int(row.get("up") or 0) + int(row.get("down") or 0) for row in rows)
         logger.info(f"Трафик для клиента {client_id} успешно получен: {used_bytes} байт.")
-        return {"status": "success", "client_id": client_id, "used_bytes": used_bytes, "traffic": rows}
+        return {"status": "success", "client_id": client_id, "used_bytes": used_bytes, "traffic": rows, "scope": scope}
 
     except httpx.ConnectTimeout as e:
         logger.error(f"Ошибка при получении трафика клиента {client_id}: {e}")
@@ -616,71 +677,6 @@ async def change_client_email(
         return False
 
 
-def build_vless_link_from_inbound(
-    inbound: py3xui.Inbound,
-    user_uuid: str,
-    email: str,
-    external_host: str,
-    port: int,
-    remark: str | None = None,
-    client_flow: str | None = None,
-) -> str:
-    name = remark or email
-    stream = _stream_settings_dict(inbound)
-    security = (stream.get("security") or "").lower()
-    network = (stream.get("network") or "").lower()
-
-    def _first(val):
-        if isinstance(val, list) and val:
-            return val[0]
-        return val or ""
-
-    rs = stream.get("realitySettings") or {}
-    rs_settings = rs.get("settings") or {}
-
-    pbk = rs_settings.get("publicKey") or rs.get("publicKey") or ""
-    sni = _first(
-        rs.get("serverNames") or rs_settings.get("serverNames") or rs.get("serverName") or rs_settings.get("serverName")
-    )
-    sid = _first(rs.get("shortIds") or rs_settings.get("shortIds") or rs.get("shortId") or rs_settings.get("shortId"))
-    fp = rs.get("fingerprint") or rs_settings.get("fingerprint") or ""
-
-    if security == "reality" and network in ("tcp", "raw"):
-        parts = [
-            f"vless://{user_uuid}@{external_host}:{port}",
-            "?type=tcp&security=reality",
-            f"&pbk={pbk}" if pbk else "",
-            f"&fp={fp}" if fp else "",
-            f"&sni={sni}" if sni else "",
-            f"&sid={sid}" if sid else "",
-            "&spx=%2F",
-            f"&flow={client_flow}" if client_flow else "",
-            f"#{name}",
-        ]
-        return "".join(parts)
-
-    if network == "ws":
-        ws = stream.get("wsSettings") or {}
-        path = (ws.get("path") or "/").strip() or "/"
-        host_hdr = external_host
-        if security == "tls":
-            parts = [
-                f"vless://{user_uuid}@{external_host}:{port}",
-                "?type=ws&security=tls",
-                f"&host={host_hdr}",
-                f"&sni={external_host}",
-                f"&path={path}",
-                f"#{name}",
-            ]
-            return "".join(parts)
-        return f"vless://{user_uuid}@{external_host}:{port}?type=ws&path={path}#{name}"
-
-    if security == "tls":
-        return f"vless://{user_uuid}@{external_host}:{port}?type=tcp&security=tls&sni={external_host}#{name}"
-
-    return f"vless://{user_uuid}@{external_host}:{port}?type=tcp#{name}"
-
-
 async def get_vless_link_for_client(
     xui: py3xui.AsyncApi,
     inbound_id: int,
@@ -688,35 +684,45 @@ async def get_vless_link_for_client(
     external_host: str,
     port: int,
     remark: str | None = None,
+    *,
+    client_id: str,
 ) -> str | None:
+    """Получает готовую VLESS-ссылку панели для проверенной привязки клиента."""
     try:
-        inbound = await xui.inbound.get_by_id(inbound_id)
-        if not inbound:
-            logger.warning(f"Не удалось собрать VLESS ссылку: inbound_id={inbound_id}, email={email}")
+        obj = await _panel_request(xui, f"panel/api/clients/get/{quote(email, safe='')}")
+        if not isinstance(obj, dict) or not isinstance(obj.get("client"), dict):
+            raise ValueError("Некорректный ответ клиента")
+        client, inbound_ids = obj["client"], obj.get("inboundIds")
+        if (
+            client.get("email") != email
+            or client.get("uuid") != client_id
+            or not client_id
+            or not isinstance(inbound_ids, list)
+            or any(type(value) is not int or value <= 0 for value in inbound_ids)
+            or int(inbound_id) not in inbound_ids
+        ):
+            raise ValueError("Клиент не привязан к запрошенному inbound")
+        links = await _panel_request(xui, f"panel/api/clients/links/{quote(email, safe='')}")
+        if not isinstance(links, list) or any(not isinstance(link, str) for link in links):
+            raise ValueError("Некорректный список ссылок клиента")
+        candidates = []
+        for link in links:
+            parsed = urlsplit(link)
+            if parsed.scheme.lower() != "vless" or parsed.username != client["uuid"]:
+                continue
+            if not parsed.hostname or not parsed.port:
+                raise ValueError("Некорректный адрес VLESS-ссылки")
+            if len(set(inbound_ids)) == 1:
+                candidates = [link]
+                break
+            if parsed.hostname.lower() == external_host.strip("[]").lower() and parsed.port == port:
+                if link not in candidates:
+                    candidates.append(link)
+        if len(candidates) != 1:
+            logger.warning(f"Не найдена однозначная VLESS-ссылка: inbound_id={inbound_id}, email={email}")
             return None
-
-        true_uuid = None
-        client_flow = None
-        if getattr(inbound, "settings", None) and getattr(inbound.settings, "clients", None):
-            for c in inbound.settings.clients:
-                if getattr(c, "email", None) == email:
-                    true_uuid = _client_identity(c)
-                    client_flow = getattr(c, "flow", None)
-                    break
-
-        if not true_uuid:
-            logger.warning(f"Не удалось получить UUID клиента: inbound_id={inbound_id}, email={email}")
-            return None
-
-        return build_vless_link_from_inbound(
-            inbound,
-            true_uuid,
-            email,
-            external_host,
-            port,
-            remark,
-            client_flow,
-        )
+        parsed = urlsplit(candidates[0])
+        return urlunsplit(parsed._replace(fragment=quote(remark, safe="") if remark else parsed.fragment))
     except Exception as e:
-        logger.error(f"Ошибка при сборке VLESS ссылки: {e}")
+        logger.error(f"Ошибка получения VLESS-ссылки: {e}")
         return None

@@ -1,13 +1,14 @@
 import hashlib
 
 from collections import defaultdict
-from datetime import datetime
+from datetime import UTC, datetime
 
 from sqlalchemy import delete, func, insert, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.redis_cache import cache_delete, cache_delete_pattern, cache_get, cache_key, cache_set
-from database.models import Server, Tariff, TariffSubgroupSetting
+from database.cache_purge import defer_purge, defer_purge_patterns, is_purge_pending
+from database.models import Key, Server, SubscriptionEvent, Tariff, TariffSubgroupSetting
 from logger import logger
 from settings.cache_config import TARIFFS_FOR_CLUSTER_CACHE_TTL_SEC, TARIFF_BY_ID_CACHE_TTL_SEC
 
@@ -31,6 +32,26 @@ async def _invalidate_tariff_cache(tariff_id: int | None = None) -> None:
         await cache_delete(cache_key("tariff", tariff_id))
     await cache_delete_pattern("tariffs_cluster:*")
     await cache_delete_pattern("tariffs_public:*")
+
+
+async def set_monthly_traffic_reset(session: AsyncSession, tariff: Tariff, enabled: bool) -> None:
+    """Ставит смену режима в очередь без обнуления расхода посреди месяца."""
+    if tariff.monthly_traffic_reset == enabled:
+        return
+    tariff.monthly_traffic_reset = enabled
+    await session.execute(
+        update(Key)
+        .where(Key.tariff_id == tariff.id)
+        .values(traffic_reset_state={"pending": True, "completed": datetime.now(UTC).strftime("%Y-%m")})
+    )
+
+
+async def invalidate_tariff_cache(session: AsyncSession, tariff_id: int) -> None:
+    """Сбрасывает кеш изменённого тарифа после коммита."""
+    if not defer_purge(session, cache_key("tariff", tariff_id)):
+        await _invalidate_tariff_cache(tariff_id)
+        return
+    defer_purge_patterns(session, "tariffs_cluster:*", "tariffs_public:*")
 
 
 def create_subgroup_hash(subgroup_title: str, group_code: str) -> str:
@@ -124,7 +145,8 @@ async def get_tariff_names_groups_subgroups_durations(
 
 async def get_tariff_by_id(session: AsyncSession, tariff_id: int):
     key = cache_key("tariff", tariff_id)
-    cached = await cache_get(key)
+    pending = is_purge_pending(session, key)
+    cached = None if pending else await cache_get(key)
     if isinstance(cached, dict):
         return cached
     result = await session.execute(select(Tariff).where(Tariff.id == tariff_id))
@@ -132,7 +154,8 @@ async def get_tariff_by_id(session: AsyncSession, tariff_id: int):
     if not tariff:
         return None
     row = _row_to_cache_dict(dict(tariff.__dict__))
-    await cache_set(key, row, TARIFF_BY_ID_CACHE_TTL_SEC)
+    if not pending:
+        await cache_set(key, row, TARIFF_BY_ID_CACHE_TTL_SEC)
     return row
 
 
@@ -156,7 +179,8 @@ async def get_active_tariffs_by_group_code(session: AsyncSession, group_code: st
 
 async def get_tariffs_for_cluster(session: AsyncSession, cluster_name: str):
     key = cache_key("tariffs_cluster", cluster_name)
-    cached = await cache_get(key)
+    pending = is_purge_pending(session, key)
+    cached = None if pending else await cache_get(key)
     if isinstance(cached, list):
         return cached
     server_row = await session.execute(select(Server.tariff_group).where(Server.cluster_name == cluster_name).limit(1))
@@ -178,7 +202,8 @@ async def get_tariffs_for_cluster(session: AsyncSession, cluster_name: str):
         .order_by(Tariff.sort_order, Tariff.id)
     )
     rows = [_row_to_cache_dict(dict(r.__dict__)) for r in result.scalars().all()]
-    await cache_set(key, rows, TARIFFS_FOR_CLUSTER_CACHE_TTL_SEC)
+    if not pending:
+        await cache_set(key, rows, TARIFFS_FOR_CLUSTER_CACHE_TTL_SEC)
     return rows
 
 
@@ -207,9 +232,87 @@ async def create_tariff(session: AsyncSession, data: dict):
     return result.scalar_one()
 
 
+async def remove_admin_tariff(session: AsyncSession, tariff_id: int, replacement_id: int | None = None) -> bool:
+    """Проверяет замену тарифа подарков и отвязывает пустую группу."""
+    from database.models import Gift
+    from database.servers import _invalidate_servers_cache
+
+    tariff = await session.scalar(select(Tariff).where(Tariff.id == tariff_id).with_for_update())
+    if tariff is None:
+        return False
+    group = tariff.group_code
+    if await session.scalar(select(Gift.gift_id).where(Gift.tariff_id == tariff_id).limit(1)):
+        if not replacement_id or replacement_id == tariff_id or group != "gifts":
+            return False
+        if not await session.scalar(
+            select(Tariff.id).where(Tariff.id == replacement_id, Tariff.group_code == "gifts").with_for_update()
+        ):
+            return False
+        await session.execute(update(Gift).where(Gift.tariff_id == tariff_id).values(tariff_id=replacement_id))
+    if not await delete_tariff(session, tariff_id):
+        return False
+    if group and not await session.scalar(select(Tariff.id).where(Tariff.group_code == group).limit(1)):
+        await session.execute(update(Server).where(Server.tariff_group == group).values(tariff_group=None))
+        await _invalidate_servers_cache(session)
+    return True
+
+
 async def delete_tariff(session: AsyncSession, tariff_id: int):
+    """Сохраняет условия подписок перед удалением тарифа."""
+    from database.access.resolution import UserId
+    from database.keys import invalidate_keys_list
+
+    tariff = await session.scalar(
+        select(Tariff)
+        .where(Tariff.id == tariff_id)
+        .with_for_update(key_share=True)
+        .execution_options(populate_existing=True)
+    )
+    if tariff is None:
+        return False
+    keys = (
+        await session.scalars(
+            select(Key)
+            .where(Key.tariff_id == tariff_id)
+            .order_by(Key.user_id, Key.client_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+    ).all()
+    snapshot = _row_to_cache_dict({
+        column.key: getattr(tariff, column.key)
+        for column in Tariff.__table__.columns
+        if column.key not in {"created_at", "updated_at"}
+    })
+    for key in keys:
+        session.add(
+            SubscriptionEvent(
+                event_type="tariff_deleted",
+                user_id=key.user_id,
+                tg_id=key.tg_id,
+                client_id=key.client_id,
+                tariff_id=tariff_id,
+                server_id=key.server_id,
+                price_rub=key.selected_price_rub,
+                duration_days=tariff.duration_days,
+                expiry_time=key.expiry_time,
+                source="admin",
+                metadata_={"tariff_snapshot": snapshot},
+            )
+        )
+        pending_keys = (
+            cache_key("key_details", key.email),
+            cache_key("key_email", key.client_id),
+            cache_key("key_actions", key.client_id),
+        )
+        if not defer_purge(session, *pending_keys):
+            for pending_key in pending_keys:
+                await cache_delete(pending_key)
+    await session.flush()
     await session.execute(delete(Tariff).where(Tariff.id == tariff_id))
-    await _invalidate_tariff_cache(tariff_id)
+    await invalidate_tariff_cache(session, tariff_id)
+    for user_id in sorted({key.user_id for key in keys}):
+        await invalidate_keys_list(session, UserId(user_id))
     return True
 
 

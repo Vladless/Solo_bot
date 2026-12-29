@@ -1,5 +1,3 @@
-from datetime import datetime
-
 from sqlalchemy import and_, delete, func, not_, or_, select, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -15,6 +13,8 @@ from database.access.resolution import (
     user_ref_cache_keys,
 )
 from database.cache_purge import defer_purge, is_purge_pending
+from database.invite_attribution import record_source_invitation, telegram_signup_invites
+from database.kassai_autopay import delete_recurring_user_data as delete_kassai_recurring_user_data
 from database.models import (
     BlockedUser,
     CouponUsage,
@@ -32,9 +32,13 @@ from database.models import (
     WebNotification,
     WebPushSubscription,
 )
+from database.overpay_autopay import delete_recurring_user_data as delete_overpay_recurring_user_data
 from database.partners import delete_partner_user_data
+from database.payhot_autopay import delete_recurring_user_data as delete_payhot_recurring_user_data
+from database.timestamps import utc_now_naive
 from database.yookassa_autopay import delete_recurring_user_data
 from logger import logger
+from services.resource_events import defer_resource_change, write_resource_rows
 from settings.cache_config import (
     BALANCE_CACHE_TTL_SEC,
     PREFERRED_CURRENCY_CACHE_TTL_SEC,
@@ -74,6 +78,8 @@ async def add_user(
     is_bot: bool = False,
     source_code: str = None,
 ) -> int | None:
+    registration = await telegram_signup_invites(session, tg_id)
+    new_for_source = source_code in (registration or {}).get("utm", ()) if source_code else None
     stmt = (
         insert(User)
         .values(
@@ -84,6 +90,9 @@ async def add_user(
             language_code=language_code,
             is_bot=is_bot,
             source_code=source_code,
+            source_assigned_at=utc_now_naive() if source_code else None,
+            source_on_signup=new_for_source,
+            signup_invites=registration,
         )
         .on_conflict_do_nothing(index_elements=["tg_id"])
         .returning(User.id)
@@ -94,6 +103,8 @@ async def add_user(
         return None
     from database.access.resolution import invalidate_uid_cache
 
+    if source_code:
+        await record_source_invitation(session, inserted_id, source_code, on_signup=bool(new_for_source))
     await invalidate_uid_cache(tg_id, inserted_id)
     await cache_set(user_ref_cache_key("user_exists", tg_id), True, USER_EXISTS_CACHE_TTL_SEC)
     logger.info(f"[DB] Новый пользователь добавлен: tg_id={tg_id} id={inserted_id} (source: {source_code})")
@@ -143,6 +154,7 @@ async def update_balance(
             logger.info(f"[DB] Баланс пользователя id={uid} не изменён: пользователь не найден")
         return None
     logger.info(f"[DB] Баланс пользователя id={uid} обновлён: {new_balance - amount} → {new_balance}")
+    defer_resource_change(session, "core.balance", user_id=uid)
     refs = {uid, u.tg_id} - {None}
     defer_purge(
         session,
@@ -194,14 +206,18 @@ async def get_balance(session: AsyncSession, legacy_user_ref: int) -> float:
     return value
 
 
-async def get_locked_balance(session: AsyncSession, user_id: UserId) -> float | None:
-    """Читает актуальный баланс под блокировкой клиента."""
+async def get_checkout_balance(session: AsyncSession, user_id: UserId, *, lock: bool = False) -> float | None:
+    """Читает остаток для расчёта без округления и кеша."""
     if not isinstance(user_id, UserId):
         raise TypeError("Expected UserId")
-    value = await session.scalar(
-        select(func.coalesce(User.balance, 0.0)).where(User.id == int(user_id)).with_for_update()
-    )
+    statement = select(func.coalesce(User.balance, 0.0)).where(User.id == int(user_id))
+    value = await session.scalar(statement.with_for_update() if lock else statement)
     return float(value) if value is not None else None
+
+
+async def get_locked_balance(session: AsyncSession, user_id: UserId) -> float | None:
+    """Читает актуальный баланс под блокировкой клиента."""
+    return await get_checkout_balance(session, user_id, lock=True)
 
 
 async def set_user_balance(
@@ -215,6 +231,7 @@ async def set_user_balance(
     uid = u.id
     balance = float(balance)
     await session.execute(update(User).where(User.id == uid).values(balance=balance))
+    defer_resource_change(session, "core.balance", user_id=uid)
     defer_purge(
         session,
         *(
@@ -246,15 +263,23 @@ async def get_user_preferred_currency(session: AsyncSession, tg_id: int) -> str 
 async def mark_trial_started_if_eligible(session: AsyncSession, tg_id: int) -> None:
     """Отмечает начало ещё не использованного пробного периода."""
     field = User.id if isinstance(tg_id, UserId) else User.tg_id
-    await session.execute(update(User).where(field == tg_id, User.trial.in_([0, -1])).values(trial=1))
+    stmt = update(User).where(field == tg_id, User.trial.in_([0, -1])).values(trial=1)
+    await write_resource_rows(session, stmt, User.id, "core.summary")
 
 
-async def update_trial(session: AsyncSession, legacy_user_ref: int, status: int):
+async def update_trial(session: AsyncSession, legacy_user_ref: int, status: int) -> UserId | None:
+    """Обновляет пробный период, сохраняя уже доступное право при восстановлении."""
     u = await resolve_user_optional(session, legacy_user_ref)
     if u is None:
         return
     uid = u.id
-    await session.execute(update(User).where(User.id == uid).values(trial=status))
+    stmt = update(User).where(User.id == uid)
+    if status == 0:
+        stmt = stmt.where(or_(User.trial.is_(None), User.trial.notin_([0, -1])))
+    result = await session.execute(stmt.values(trial=status))
+    if not result.rowcount:
+        return None
+    defer_resource_change(session, "core.summary", user_id=uid)
     refs = [uid] if u.tg_id is None else [uid, u.tg_id]
     keys = [
         key
@@ -269,6 +294,7 @@ async def update_trial(session: AsyncSession, legacy_user_ref: int, status: int)
             await invalidate_profile_cache(u.tg_id)
             invalidate_user_snapshot(u.tg_id)
     logger.info(f"[DB] Триал статус обновлён для пользователя id={uid}: {status}")
+    return UserId(uid)
 
 
 async def grant_extended_trial_for_users(session: AsyncSession, user_ids: list[int]) -> None:
@@ -283,6 +309,13 @@ async def grant_extended_trial_for_users(session: AsyncSession, user_ids: list[i
             .returning(User.id, User.tg_id)
         )
     ).all()
+    await invalidate_trial_profiles(session, rows)
+
+
+async def invalidate_trial_profiles(session: AsyncSession, rows) -> None:
+    """Обновляет кэш и сводки клиентов после изменения пробного периода."""
+    for uid, _ in rows:
+        defer_resource_change(session, "core.summary", user_id=uid)
     keys = [
         key
         for uid, tg_id in rows
@@ -339,33 +372,41 @@ async def upsert_user(
     only_if_exists: bool = False,
 ) -> dict | None:
     """Создаёт пользователя или обновляет поля профиля."""
-    now = datetime.utcnow()
+    now = utc_now_naive()
     returning_cols = list(User.__table__.c)
 
     if only_if_exists:
-        username_value = username if username else User.username
-        first_name_value = first_name if first_name else User.first_name
-        last_name_value = last_name if last_name else User.last_name
-        language_code_value = language_code if language_code else User.language_code
+        profile_values = {
+            name: value
+            for name, value in {
+                "username": username,
+                "first_name": first_name,
+                "last_name": last_name,
+                "language_code": language_code,
+                "is_bot": is_bot,
+            }.items()
+            if name == "is_bot" or value
+        }
+        current_stmt = select(*returning_cols).where(User.tg_id == tg_id)
+        current = (await session.execute(current_stmt)).mappings().one_or_none()
+        if current is None:
+            return None
+        if all(current[name] == value for name, value in profile_values.items()):
+            return dict(current)
 
         res = await session.execute(
             update(User)
-            .where(User.tg_id == tg_id)
-            .values(
-                username=username_value,
-                first_name=first_name_value,
-                last_name=last_name_value,
-                language_code=language_code_value,
-                is_bot=is_bot,
-                updated_at=now,
+            .where(
+                User.tg_id == tg_id,
+                or_(*(getattr(User, name).is_distinct_from(value) for name, value in profile_values.items())),
             )
+            .values(**profile_values, updated_at=now)
             .returning(*returning_cols)
         )
         row = res.mappings().one_or_none()
         if row is None:
-            return None
-        await cache_set(cache_key("user_exists", tg_id), True, USER_EXISTS_CACHE_TTL_SEC)
-        return dict(row)
+            row = (await session.execute(current_stmt)).mappings().one_or_none()
+        return dict(row) if row is not None else None
 
     res = await session.execute(
         insert(User)
@@ -393,8 +434,15 @@ async def upsert_user(
         .returning(*returning_cols)
     )
     row = res.mappings().one()
-    await cache_set(cache_key("user_exists", tg_id), True, USER_EXISTS_CACHE_TTL_SEC)
     return dict(row)
+
+
+async def stop_user_autopay(session: AsyncSession, uid: int) -> None:
+    """Отзывает согласия на списания при удалении владельца."""
+    await delete_recurring_user_data(session, uid)
+    await delete_kassai_recurring_user_data(session, uid)
+    await delete_overpay_recurring_user_data(session, uid)
+    await delete_payhot_recurring_user_data(session, uid)
 
 
 async def delete_user_data(session: AsyncSession, legacy_user_ref: int):
@@ -450,7 +498,7 @@ async def delete_user_data(session: AsyncSession, legacy_user_ref: int):
     await delete_key(session, UserId(uid))
     await session.execute(delete(TemporaryData).where(TemporaryData.user_id == uid))
     await session.execute(delete(BlockedUser).where(BlockedUser.user_id == uid))
-    await delete_recurring_user_data(session, uid)
+    await stop_user_autopay(session, uid)
     await delete_partner_user_data(session, uid)
 
     for model in (WebPushSubscription, WebNotification):
@@ -525,19 +573,33 @@ async def upsert_source_if_empty(
 ) -> bool:
     if not source_code:
         return False
+    registration = await telegram_signup_invites(session, tg_id)
+    is_signup = source_code in (registration or {}).get("utm", ())
     stmt = (
         insert(User)
-        .values(tg_id=tg_id, source_code=source_code)
+        .values(
+            tg_id=tg_id,
+            source_code=source_code,
+            source_assigned_at=utc_now_naive(),
+            source_on_signup=is_signup,
+            signup_invites=registration,
+        )
         .on_conflict_do_update(
             index_elements=["tg_id"],
-            set_={"source_code": insert(User).excluded.source_code},
+            set_={
+                "source_code": insert(User).excluded.source_code,
+                "source_assigned_at": insert(User).excluded.source_assigned_at,
+                "source_on_signup": False,
+            },
             where=(User.source_code.is_(None)),
         )
-        .returning(User.tg_id)
+        .returning(User.id, User.source_on_signup)
     )
-    res = await session.execute(stmt)
-    changed_tg_id = res.scalar_one_or_none()
-    return changed_tg_id is not None
+    row = (await session.execute(stmt)).one_or_none()
+    if row is None:
+        return False
+    await record_source_invitation(session, row.id, source_code, on_signup=row.source_on_signup)
+    return True
 
 
 async def get_user_language(session: AsyncSession, user_ref: int) -> str | None:
@@ -562,14 +624,19 @@ async def get_billing_user_id_for_identity(
     return UserId(user_id) if user_id is not None else None
 
 
-async def set_source_if_empty(session: AsyncSession, user_id: int, source_code: str) -> bool:
+async def set_source_if_empty(
+    session: AsyncSession, user_id: int, source_code: str, *, on_signup: bool = False
+) -> bool:
     """Заполняет пустой источник клиента по users.id."""
     if not source_code:
         return False
     res = await session.execute(
         update(User)
         .where(User.id == int(user_id), User.source_code.is_(None))
-        .values(source_code=source_code)
+        .values(source_code=source_code, source_assigned_at=utc_now_naive(), source_on_signup=on_signup)
         .returning(User.id)
     )
-    return res.scalar_one_or_none() is not None
+    if res.scalar_one_or_none() is None:
+        return False
+    await record_source_invitation(session, user_id, source_code, on_signup=on_signup)
+    return True

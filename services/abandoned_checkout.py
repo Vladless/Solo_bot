@@ -1,13 +1,19 @@
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from urllib.parse import urlencode
 
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 from sqlalchemy import and_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from core.settings.notifications_config import NOTIFICATIONS_CONFIG
 from database.access.resolution import UserId, notify_telegram_chat_id
+from database.models.admin import Setting
+from database.models.payments import Payment
+from database.models.subscription_events import SubscriptionEvent
 from database.models.users import TemporaryData
 from database.notifications import add_notification, check_notification_time
+from database.payments import MOSCOW_TZ, PAYMENT_CHECKOUT_SNAPSHOT, _checkout_snapshot
+from database.timestamps import utc_now_naive
 from database.web_notifications import notify_web
 from logger import logger
 from settings.buttons import COMPLETE_PAYMENT
@@ -79,9 +85,76 @@ def _compose(state: str) -> tuple[str, str]:
     return (ABANDONED_CHECKOUT_NEW_TITLE, ABANDONED_CHECKOUT_NEW_BODY)
 
 
+def _same_checkout(current: dict, paid: dict) -> bool:
+    """Сопоставляет заказ без изменяемых полей интерфейса и пересчитанного срока."""
+    if not isinstance(paid, dict) or paid.get("state") != current["state"]:
+        return False
+    data = current["data"]
+    saved = paid.get("data")
+    if not isinstance(saved, dict) or not data:
+        return False
+    for field in ("purchase_operation_id", "addons_operation_id", "trial_operation_id", "gift_create_operation_id"):
+        if data.get(field) or saved.get(field):
+            return bool(data.get(field)) and data[field] == saved.get(field)
+    if current["state"] == "waiting_for_renewal_payment" and data.get("client_id"):
+        return {**data, "new_expiry_time": None} == {**saved, "new_expiry_time": None}
+    return data == saved
+
+
+async def _still_waiting(session: AsyncSession, row: TemporaryData) -> bool:
+    """Проверяет актуальность корзины и оплату перед напоминанием."""
+    data = row.data if isinstance(row.data, dict) else {}
+    if data.get("required_amount") is not None and float(data["required_amount"]) <= 0:
+        return False
+    checkout = _checkout_snapshot({"state": row.state, "data": data})
+    snapshot = Payment.metadata_[PAYMENT_CHECKOUT_SNAPSHOT]
+    payments = await session.execute(
+        select(Payment.created_at, Payment.metadata_["status_changed_at"].as_string(), snapshot).where(
+            Payment.user_id == row.user_id,
+            Payment.status == "success",
+            snapshot["state"].as_string() == row.state,
+            Payment.metadata_["payment_flow"].as_string().is_distinct_from("balance_topup"),
+        )
+    )
+    for created, changed, paid in payments:
+        if not _same_checkout(checkout, paid):
+            continue
+        try:
+            paid_at = datetime.fromisoformat(changed)
+            if paid_at.tzinfo is not None:
+                paid_at = paid_at.astimezone(UTC).replace(tzinfo=None)
+        except (TypeError, ValueError):
+            if created is None:
+                continue
+            paid_at = MOSCOW_TZ.localize(created).astimezone(UTC).replace(tzinfo=None)
+        if paid_at >= row.updated_at:
+            return False
+
+    current = select(TemporaryData.user_id).where(
+        TemporaryData.user_id == row.user_id,
+        TemporaryData.state == row.state,
+        TemporaryData.updated_at == row.updated_at,
+    )
+    if row.state == "waiting_for_renewal_payment" and data.get("client_id"):
+        renewed = select(SubscriptionEvent.id).where(
+            SubscriptionEvent.user_id == row.user_id,
+            SubscriptionEvent.client_id == str(data["client_id"]),
+            SubscriptionEvent.event_type == "renewed",
+            SubscriptionEvent.created_at >= row.updated_at,
+        )
+        if data.get("tariff_id"):
+            renewed = renewed.where(SubscriptionEvent.tariff_id == int(data["tariff_id"]))
+        current = current.where(~renewed.exists())
+    return await session.scalar(current) is not None
+
+
 async def send_abandoned_checkout_reminders(session: AsyncSession) -> int:
     """Отправляет напоминания о незавершённых оплатах."""
-    now = datetime.utcnow()
+    stored = await session.scalar(select(Setting.value).where(Setting.key == "NOTIFICATIONS_CONFIG"))
+    config = stored if isinstance(stored, dict) else NOTIFICATIONS_CONFIG
+    if not config.get("ABANDONED_CHECKOUT_ENABLED", True):
+        return 0
+    now = utc_now_naive()
     oldest = now - timedelta(hours=_MAX_AGE_HOURS)
     newest = now - timedelta(minutes=_MIN_AGE_MINUTES)
     rows = (
@@ -115,6 +188,12 @@ async def send_abandoned_checkout_reminders(session: AsyncSession) -> int:
             allowed = False
         if not allowed:
             continue
+        try:
+            if not await _still_waiting(session, row):
+                continue
+        except (ValueError, TypeError, OverflowError):
+            logger.warning("[AbandonedCheckout] Некорректные данные заказа user_id={}", owner_ref)
+            continue
 
         title, body = _compose(str(row.state or ""))
 
@@ -138,13 +217,15 @@ async def send_abandoned_checkout_reminders(session: AsyncSession) -> int:
                 message=body,
                 data={"href": _resume_href(str(row.state or ""), row.data)},
             )
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("[AbandonedCheckout] Ошибка веб-уведомления user_id={}: {}", owner_ref, type(exc).__name__)
 
         try:
             await add_notification(session, owner_ref, _NOTIF_TYPE, commit=False)
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning(
+                "[AbandonedCheckout] Ошибка записи напоминания user_id={}: {}", owner_ref, type(exc).__name__
+            )
 
         sent += 1
 

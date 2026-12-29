@@ -16,8 +16,24 @@ from sqlalchemy import (
     text as sql_text,
 )
 from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.orm import deferred
+from sqlalchemy.orm.attributes import flag_modified
+
+from database.timestamps import utc_now_naive
 
 from ._base import Base, DictLikeMixin
+
+
+class WebDesignBackup(DictLikeMixin, Base):
+    __tablename__ = "web_design_backups"
+
+    id = Column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    site = Column(String(64), nullable=False, index=True)
+    created_at = Column(DateTime(timezone=True), nullable=False, default=lambda: datetime.now(UTC))
+    automatic = Column(Boolean, nullable=False)
+    pages = Column(Integer, nullable=False)
+    flows = Column(Integer, nullable=False)
+    snapshot = deferred(Column(JSONB, nullable=False))
 
 
 class WebPage(DictLikeMixin, Base):
@@ -57,8 +73,9 @@ class WebPageVariant(DictLikeMixin, Base):
     name = Column(String(255), nullable=False, default="Default")
     is_active = Column(Boolean, nullable=False, server_default=sql_text("false"))
     theme_tokens = Column(JSONB, nullable=False, default=dict)
-    created_at = Column(DateTime, default=datetime.utcnow)
-    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+    pack_overrides = deferred(Column(JSONB, nullable=True))
+    created_at = Column(DateTime, default=utc_now_naive)
+    updated_at = Column(DateTime, default=utc_now_naive, onupdate=utc_now_naive)
 
 
 class WebPageVariantBlock(DictLikeMixin, Base):
@@ -173,9 +190,12 @@ class WebPageView(DictLikeMixin, Base):
     visitor_id = Column(String(36), nullable=False)
     page_slug = Column(String(64), nullable=False)
     referrer = Column(String(255), nullable=True)
-    utm_source = Column(String(64), nullable=True)
+    tracking_code = Column(String(64), nullable=True, index=True)
+    utm_source = Column(String(64), nullable=True, index=True)
     utm_medium = Column(String(64), nullable=True)
     utm_campaign = Column(String(64), nullable=True)
+    utm_content = Column(String(64), nullable=True)
+    utm_term = Column(String(64), nullable=True)
     device = Column(String(16), nullable=True)
     locale = Column(String(8), nullable=True)
     authenticated = Column(Boolean, nullable=True)
@@ -242,3 +262,21 @@ class WebFlow(DictLikeMixin, Base):
     entry_node_id = Column(String(64), nullable=True)
     version = Column(Integer, nullable=False, default=1)
     updated_at = Column(DateTime(timezone=True), default=lambda: datetime.now(UTC), onupdate=lambda: datetime.now(UTC))
+
+    def replace_graph(self, nodes: list, edges: list) -> None:
+        """Записывает граф целиком, даже когда Python приравнивает true к 1."""
+        self.nodes = nodes
+        self.edges = edges
+        flag_modified(self, "nodes")
+        flag_modified(self, "edges")
+
+
+class WebDomain(DictLikeMixin, Base):
+    """Домен витрины и схемы ранее назначенных ему оформлений."""
+
+    __tablename__ = "web_domains"
+
+    host = Column(String(253), primary_key=True)
+    pack_id = Column(String(64), nullable=False)
+    enabled = Column(Boolean, nullable=False, default=True)
+    designs = Column(JSONB, nullable=False, default=dict)

@@ -7,9 +7,11 @@ from aiogram.utils.keyboard import InlineKeyboardBuilder
 
 from core.bootstrap import BUTTONS_CONFIG, MODES_CONFIG
 from core.redis_cache import cache_get, cache_set
+from core.settings.buttons_config import referral_button_enabled
 from database import get_balance_trial_key_count
 from database.access.resolution import TelegramId, UserId, resolve_uid_cached, user_ref_cache_key
 from database.cache_purge import is_purge_pending
+from database.invitation_contests import has_client_contests
 from handlers.email_binding_context import clear_email_binding_context
 from hooks.hook_buttons import insert_hook_buttons
 from hooks.hooks import run_hooks
@@ -36,18 +38,36 @@ from settings.config import (
     GIFT_BUTTON,
     INSTRUCTIONS_BUTTON,
     NEWS_MESSAGE,
-    REFERRAL_BUTTON,
     SHOW_START_MENU_ONCE,
     TRIAL_TIME_DISABLE,
 )
 from settings.texts import ADD_SUBSCRIPTION_HINT, PROFILE_CHANNEL_LINK, PROFILE_TEXT
 
 from .admin.panel.keyboard import ADMIN_BTN, AdminPanelCallback
+from .invitation_contests import ContestPageCallback, contest_title
 from .menu_layout import PROFILE_MENU, arrange_menu, split_hook_buttons
 from .utils import edit_or_send_message, get_username, join_blocks, render_text
 
 
 router = Router()
+
+
+def _position_contest_button(rows: list[list[InlineKeyboardButton]], contest_callback: str) -> None:
+    """Ставит розыгрыши перед «О сервисе» или «Назад» после обработки хуков."""
+    contest = next((button for row in rows for button in row if button.callback_data == contest_callback), None)
+    if contest is None:
+        return
+
+    remaining = []
+    for row in rows:
+        if buttons := [button for button in row if button.callback_data != contest_callback]:
+            remaining.append(buttons)
+    for target in ("about_vpn", "start"):
+        for index, row in enumerate(remaining):
+            if any(button.callback_data == target for button in row):
+                remaining.insert(index, [contest])
+                rows[:] = remaining
+                return
 
 
 @router.callback_query(F.data == "profile")
@@ -196,6 +216,7 @@ async def process_callback_view_profile(
     )
 
     module_buttons, module_directives = split_hook_buttons(profile_menu_buttons)
+    contest_callback = ContestPageCallback(page=0).pack()
 
     menu_buttons = {
         "bind_email": bind_email_button,
@@ -207,8 +228,9 @@ async def process_callback_view_profile(
         "gifts": InlineKeyboardButton(text=GIFTS, callback_data="gifts")
         if BUTTONS_CONFIG.get("GIFT_BUTTON_ENABLE", GIFT_BUTTON)
         else None,
-        "invite": InlineKeyboardButton(text=INVITE, callback_data="invite")
-        if BUTTONS_CONFIG.get("REFERRAL_BUTTON_ENABLE", REFERRAL_BUTTON)
+        "invite": InlineKeyboardButton(text=INVITE, callback_data="invite") if referral_button_enabled() else None,
+        "contests": InlineKeyboardButton(text=contest_title(), callback_data=contest_callback)
+        if await has_client_contests(session)
         else None,
         "instructions": InlineKeyboardButton(text=INSTRUCTIONS, callback_data="instructions")
         if BUTTONS_CONFIG.get("INSTRUCTIONS_BUTTON_ENABLE", INSTRUCTIONS_BUTTON)
@@ -224,12 +246,18 @@ async def process_callback_view_profile(
         builder.row(*row)
 
     builder = insert_hook_buttons(builder, module_directives)
+    markup = builder.as_markup()
+    if single_sub_rows is not None:
+        from handlers.payments.autopay_management import merge_management_buttons
 
+        markup = merge_management_buttons(markup)
+
+    _position_contest_button(markup.inline_keyboard, contest_callback)
     await release_session_early(session)
     await edit_or_send_message(
         target_message=message,
         text=profile_message,
-        reply_markup=builder.as_markup(),
+        reply_markup=markup,
         media_path=os.path.join("img", "profile.jpg"),
         disable_web_page_preview=False,
         force_text=True,

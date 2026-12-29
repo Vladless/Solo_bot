@@ -1,6 +1,10 @@
 from html import escape
 
 from database.access.resolution import UserId
+from database.keys import lock_owned_key_for_operation
+from middlewares.session import operation_session
+from services.hwid_limits import saved_device_limit
+from services.users_utils import build_admin_key_ref
 
 from ...panel.headers import menu_text, quote, section
 from ._common import *
@@ -9,6 +13,69 @@ from .edit import handle_key_edit
 
 TRAFFIC_RESET_FAILED = "Не удалось сбросить трафик: панели не подтвердили операцию. Попробуйте позже."
 TRAFFIC_RESET_PARTIAL_TEXT = "Трафик сброшен на: {successful_servers}. Не удалось сбросить на: {failed_servers}."
+
+
+TRAFFIC_PAGE_SIZE = 10
+
+
+def _traffic_screen(data: dict, email: str, user_id: int, key_ref: str, page: int):
+    """Показывает счётчики отдельно от статистики нод за период."""
+    counters = data["traffic"]
+    usage = data.get("node_usage")
+    totals = [value for value in counters.values() if not isinstance(value, str)]
+    summary = "Всего" if len(totals) == len(counters) else "По доступным счётчикам"
+    heading = [f"<code>{escape(email)}</code>"]
+    if totals:
+        heading.append(f"{summary}: <b>{sum(totals):.2f} ГБ</b>")
+    else:
+        heading.append("Общий расход недоступен.")
+
+    lines = []
+    for server, value in counters.items():
+        name = escape(" ".join(server.split())[:80])
+        line = f"❌ {name} — данные недоступны" if isinstance(value, str) else f"{name} — <b>{value:.2f} ГБ</b>"
+        if server == "Remnawave (общий)":
+            if len(counters) > 1 or isinstance(value, str):
+                heading.append(line)
+        else:
+            lines.append(line)
+
+    xui_count = len(lines)
+    if usage is not None:
+        nodes = usage["nodes"]
+        if nodes is None:
+            heading.append("Разбивка Remnawave по серверам временно недоступна.")
+        else:
+            if not nodes:
+                heading.append(f"Remnawave · {usage['period']}\nЗа этот период расхода по серверам нет.")
+            for node in nodes:
+                name = escape(" ".join(node["name"].split())[:80])
+                gb = node["bytes"] / 1024**3
+                amount = f"{gb:.2f}" if gb >= 0.01 else "&lt;0.01"
+                lines.append(f"{name} — <b>{amount} ГБ</b>")
+
+    pages = max(1, (len(lines) + TRAFFIC_PAGE_SIZE - 1) // TRAFFIC_PAGE_SIZE)
+    page = max(0, min(page, pages - 1))
+    start = page * TRAFFIC_PAGE_SIZE
+    end = start + TRAFFIC_PAGE_SIZE
+    if start < xui_count:
+        heading.append("<b>Серверы 3x-ui</b>")
+        heading.append(quote("\n".join(lines[start : min(end, xui_count)]), wide=True))
+    if end > xui_count and len(lines) > xui_count:
+        heading.append(f"<b>Серверы Remnawave</b>\n{usage['period']}")
+        heading.append(quote("\n".join(lines[max(start, xui_count) : end]), wide=True))
+    kb = InlineKeyboardBuilder()
+    if pages > 1:
+        heading.append(f"Страница {page + 1} из {pages}")
+        nav = []
+        for label, target in (("◀️", page - 1), ("▶️", page + 1)):
+            if 0 <= target < pages:
+                action = AdminUserEditorCallback(action="users_traffic", user_id=user_id, data=f"{key_ref}|{target}")
+                nav.append(InlineKeyboardButton(text=label, callback_data=action.pack()))
+        kb.row(*nav)
+    back = AdminUserEditorCallback(action="users_key_edit", user_id=user_id, data=key_ref)
+    kb.row(InlineKeyboardButton(text=BACK, callback_data=back.pack()))
+    return menu_text("Трафик подписки", *heading, wide=True), kb.as_markup()
 
 
 @router.callback_query(
@@ -21,7 +88,9 @@ async def handle_user_traffic(
     session: AsyncSession,
 ):
     user_id = callback_data.user_id
-    key_obj = await resolve_callback_key(session, user_id, callback_data.data)
+    ref, _, page_number = str(callback_data.data or "").partition("|")
+    page = int(page_number) if page_number.isdecimal() else 0
+    key_obj = await resolve_callback_key(session, user_id, ref)
     if not key_obj:
         await callback_query.message.edit_text(
             menu_text("Подписка", "❌ Ключ не найден."),
@@ -29,12 +98,13 @@ async def handle_user_traffic(
         )
         return
     email = key_obj.email
+    key_ref = build_admin_key_ref(key_obj.client_id, email)
 
     await callback_query.message.edit_text(
         menu_text("Подписка", "⏳ Получаем данные о трафике, пожалуйста, подождите...")
     )
 
-    traffic_data = await get_user_traffic(session, user_id, email)
+    traffic_data = await get_user_traffic(session, user_id, email, include_nodes=True)
 
     if traffic_data["status"] == "error":
         await callback_query.message.edit_text(
@@ -43,27 +113,8 @@ async def handle_user_traffic(
         )
         return
 
-    total_traffic = 0
-    lines = []
-
-    for server, traffic in traffic_data["traffic"].items():
-        if isinstance(traffic, str):
-            lines.append(f"❌ {server}: {traffic}")
-        else:
-            lines.append(f"🌍 {server}: <b>{traffic} ГБ</b>")
-            total_traffic += traffic
-
-    result_text = menu_text(
-        "Трафик подписки",
-        f"<code>{email}</code>",
-        quote("\n".join(lines)),
-        quote(f"Всего: <b>{total_traffic:.2f} ГБ</b>"),
-    )
-
-    await callback_query.message.edit_text(
-        result_text,
-        reply_markup=build_editor_kb(user_id, True),
-    )
+    text, markup = _traffic_screen(traffic_data, email, user_id, key_ref, page)
+    await callback_query.message.edit_text(text, reply_markup=markup)
 
 
 @router.callback_query(
@@ -88,7 +139,9 @@ async def handle_reset_traffic(
     cluster_id = key_obj.server_id
 
     try:
-        result = await reset_traffic_in_cluster(cluster_id, email, session)
+        result = await reset_traffic_in_cluster(
+            cluster_id, email, session, expected_key=(key_obj.user_id, key_obj.client_id)
+        )
         text = f"✅ Трафик для ключа <b>{email}</b> успешно сброшен."
         if isinstance(result, dict) and result.get("failed"):
             text = TRAFFIC_RESET_PARTIAL_TEXT.format(
@@ -116,59 +169,73 @@ async def handle_admin_freeze_subscription(
     callback_data: AdminUserEditorCallback,
     session: AsyncSession,
 ):
-    user_id = callback_data.user_id
-    key_obj = await resolve_callback_key(session, user_id, callback_data.data)
-    if not key_obj:
-        await callback_query.message.edit_text(
-            text=menu_text("Подписка", "❌ Подписка не найдена."),
-            reply_markup=build_editor_kb(user_id),
-        )
-        return
-    email = key_obj.email
-
-    try:
-        record = await get_key_details(session, email)
-        if not record or record.get("user_id") != key_obj.user_id or record.get("client_id") != key_obj.client_id:
+    async with operation_session(session, keep_transaction=True) as session:
+        user_id = callback_data.user_id
+        key_obj = await resolve_callback_key(session, user_id, callback_data.data)
+        if not key_obj:
             await callback_query.message.edit_text(
                 text=menu_text("Подписка", "❌ Подписка не найдена."),
                 reply_markup=build_editor_kb(user_id),
             )
             return
+        email = key_obj.email
 
-        client_id = record["client_id"]
-        cluster_id = record["server_id"]
+        try:
+            locked_key = await lock_owned_key_for_operation(session, key_obj.user_id, key_obj.client_id, email)
+            if locked_key is None:
+                await callback_query.message.edit_text(
+                    text=menu_text("Подписка", "❌ Подписка не найдена."),
+                    reply_markup=build_editor_kb(user_id),
+                )
+                return
 
-        result = await toggle_client_on_cluster(cluster_id, email, client_id, enable=False, session=session)
-        if result["status"] != "success":
-            text_error = menu_text(
-                "Подписка",
-                "❌ Отключить подписку не удалось.",
-                section("⚠️ Причина", str(result.get("error") or result.get("results"))),
+            email = locked_key.email
+            record = {
+                field: getattr(locked_key, field, None)
+                for field in (
+                    "user_id",
+                    "client_id",
+                    "server_id",
+                    "expiry_time",
+                    "tariff_id",
+                    "current_traffic_limit",
+                    "current_device_limit",
+                )
+            }
+            client_id = record["client_id"]
+            cluster_id = record["server_id"]
+
+            result = await toggle_client_on_cluster(cluster_id, email, client_id, enable=False, session=session)
+            if result["status"] != "success":
+                text_error = menu_text(
+                    "Подписка",
+                    "❌ Отключить подписку не удалось.",
+                    section("⚠️ Причина", str(result.get("error") or result.get("results"))),
+                )
+                await callback_query.message.edit_text(
+                    text_error,
+                    reply_markup=build_editor_kb(user_id, True),
+                )
+                return
+
+            now_ms = int(time.time() * 1000)
+            time_left = record["expiry_time"] - now_ms
+            if time_left < 0:
+                time_left = 0
+
+            await mark_key_as_frozen(session, UserId(record["user_id"]), client_id, time_left)
+            session.expire_all()
+
+            await callback_query.answer(menu_text("Подписка", "✅ Подписка отключена"))
+
+            await handle_key_edit(
+                callback_query=callback_query,
+                callback_data=callback_data,
+                session=session,
+                update=False,
             )
-            await callback_query.message.edit_text(
-                text_error,
-                reply_markup=build_editor_kb(user_id, True),
-            )
-            return
-
-        now_ms = int(time.time() * 1000)
-        time_left = record["expiry_time"] - now_ms
-        if time_left < 0:
-            time_left = 0
-
-        await mark_key_as_frozen(session, UserId(record["user_id"]), client_id, time_left)
-        session.expire_all()
-
-        await callback_query.answer(menu_text("Подписка", "✅ Подписка отключена"))
-
-        await handle_key_edit(
-            callback_query=callback_query,
-            callback_data=callback_data,
-            session=session,
-            update=False,
-        )
-    except Exception as e:
-        await handle_error(user_id, callback_query, f"Ошибка при отключении подписки: {e}")
+        except Exception as e:
+            await handle_error(user_id, callback_query, f"Ошибка при отключении подписки: {e}")
 
 
 @router.callback_query(
@@ -180,85 +247,93 @@ async def handle_admin_unfreeze_subscription(
     callback_data: AdminUserEditorCallback,
     session: AsyncSession,
 ):
-    user_id = callback_data.user_id
-    key_obj = await resolve_callback_key(session, user_id, callback_data.data)
-    if not key_obj:
-        await callback_query.message.edit_text(
-            text=menu_text("Подписка", "❌ Подписка не найдена."),
-            reply_markup=build_editor_kb(user_id),
-        )
-        return
-    email = key_obj.email
-
-    try:
-        record = await get_key_details(session, email)
-        if not record or record.get("user_id") != key_obj.user_id or record.get("client_id") != key_obj.client_id:
+    async with operation_session(session, keep_transaction=True) as session:
+        user_id = callback_data.user_id
+        key_obj = await resolve_callback_key(session, user_id, callback_data.data)
+        if not key_obj:
             await callback_query.message.edit_text(
                 text=menu_text("Подписка", "❌ Подписка не найдена."),
                 reply_markup=build_editor_kb(user_id),
             )
             return
+        email = key_obj.email
 
-        client_id = record["client_id"]
-        cluster_id = record["server_id"]
+        try:
+            locked_key = await lock_owned_key_for_operation(session, key_obj.user_id, key_obj.client_id, email)
+            if locked_key is None:
+                await callback_query.message.edit_text(
+                    text=menu_text("Подписка", "❌ Подписка не найдена."),
+                    reply_markup=build_editor_kb(user_id),
+                )
+                return
 
-        result = await toggle_client_on_cluster(cluster_id, email, client_id, enable=True, session=session)
-        if result["status"] != "success":
-            text_error = menu_text(
-                "Подписка",
-                "❌ Включить подписку не удалось.",
-                section("⚠️ Причина", str(result.get("error") or result.get("results"))),
+            email = locked_key.email
+            record = {
+                field: getattr(locked_key, field, None)
+                for field in (
+                    "user_id",
+                    "client_id",
+                    "server_id",
+                    "expiry_time",
+                    "tariff_id",
+                    "current_traffic_limit",
+                    "current_device_limit",
+                    "selected_device_limit",
+                )
+            }
+            client_id = record["client_id"]
+            cluster_id = record["server_id"]
+
+            result = await toggle_client_on_cluster(cluster_id, email, client_id, enable=True, session=session)
+            if result["status"] != "success":
+                text_error = menu_text(
+                    "Подписка",
+                    "❌ Включить подписку не удалось.",
+                    section("⚠️ Причина", str(result.get("error") or result.get("results"))),
+                )
+                await callback_query.message.edit_text(
+                    text_error,
+                    reply_markup=build_editor_kb(user_id, True),
+                )
+                return
+
+            tariff = await get_tariff_by_id(session, record["tariff_id"]) if record.get("tariff_id") else None
+            total_gb = int((tariff or {}).get("traffic_limit") or 0)
+            if record.get("current_traffic_limit") is not None:
+                total_gb = record["current_traffic_limit"]
+            hwid_limit = saved_device_limit(record, tariff)
+
+            now_ms = int(time.time() * 1000)
+            leftover = record["expiry_time"]
+            if leftover < 0:
+                leftover = 0
+            new_expiry_time = leftover if leftover > now_ms else now_ms + leftover
+
+            renewed = await renew_key_in_cluster(
+                cluster_id=cluster_id,
+                email=email,
+                client_id=client_id,
+                new_expiry_time=new_expiry_time,
+                total_gb=total_gb,
+                session=session,
+                hwid_device_limit=hwid_limit,
+                reset_traffic=False,
+                plan=record.get("tariff_id"),
             )
-            await callback_query.message.edit_text(
-                text_error,
-                reply_markup=build_editor_kb(user_id, True),
+
+            if not renewed:
+                raise RuntimeError("Не удалось восстановить срок подписки на панели")
+
+            await mark_key_as_unfrozen(session, UserId(record["user_id"]), client_id, new_expiry_time)
+            session.expire_all()
+
+            await callback_query.answer(menu_text("Подписка", "✅ Подписка включена"))
+
+            await handle_key_edit(
+                callback_query=callback_query,
+                callback_data=callback_data,
+                session=session,
+                update=False,
             )
-            return
-
-        tariff = await get_tariff_by_id(session, record["tariff_id"]) if record.get("tariff_id") else None
-        if not tariff:
-            total_gb = 0
-            hwid_limit = 0
-        else:
-            total_gb = int(tariff.get("traffic_limit") or 0)
-            hwid_limit = int(tariff.get("device_limit") or 0)
-
-        if record.get("current_traffic_limit") is not None:
-            total_gb = record["current_traffic_limit"]
-        if record.get("current_device_limit") is not None:
-            hwid_limit = record["current_device_limit"]
-
-        now_ms = int(time.time() * 1000)
-        leftover = record["expiry_time"]
-        if leftover < 0:
-            leftover = 0
-        new_expiry_time = leftover if leftover > now_ms else now_ms + leftover
-
-        renewed = await renew_key_in_cluster(
-            cluster_id=cluster_id,
-            email=email,
-            client_id=client_id,
-            new_expiry_time=new_expiry_time,
-            total_gb=total_gb,
-            session=session,
-            hwid_device_limit=hwid_limit,
-            reset_traffic=False,
-            plan=record.get("tariff_id"),
-        )
-
-        if not renewed:
-            raise RuntimeError("Не удалось восстановить срок подписки на панели")
-
-        await mark_key_as_unfrozen(session, UserId(record["user_id"]), client_id, new_expiry_time)
-        session.expire_all()
-
-        await callback_query.answer(menu_text("Подписка", "✅ Подписка включена"))
-
-        await handle_key_edit(
-            callback_query=callback_query,
-            callback_data=callback_data,
-            session=session,
-            update=False,
-        )
-    except Exception as e:
-        await handle_error(user_id, callback_query, f"Ошибка при включении подписки: {e}")
+        except Exception as e:
+            await handle_error(user_id, callback_query, f"Ошибка при включении подписки: {e}")

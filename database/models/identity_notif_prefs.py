@@ -1,5 +1,3 @@
-from datetime import datetime
-
 from sqlalchemy import (
     Boolean,
     Column,
@@ -8,6 +6,8 @@ from sqlalchemy import (
     PrimaryKeyConstraint,
     String,
 )
+
+from database.timestamps import utc_now_naive
 
 from ._base import Base, DictLikeMixin
 
@@ -24,6 +24,6 @@ class IdentityNotifPref(DictLikeMixin, Base):
     )
     channel = Column(String(32), nullable=False)
     enabled = Column(Boolean, nullable=False, default=True)
-    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False)
+    updated_at = Column(DateTime, default=utc_now_naive, onupdate=utc_now_naive, nullable=False)
 
     __table_args__ = (PrimaryKeyConstraint("identity_id", "channel"),)

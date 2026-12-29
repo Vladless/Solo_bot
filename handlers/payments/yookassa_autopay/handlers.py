@@ -6,7 +6,7 @@ from decimal import Decimal
 from html import escape
 from typing import Any
 
-from aiogram import F, Router
+from aiogram import Bot, F, Router
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import CallbackQuery, InlineKeyboardButton, Message
@@ -15,7 +15,6 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.settings.yookassa_autopay_config import (
     YOOKASSA_AUTOPAY_CONFIG,
-    is_yookassa_autopay_enabled,
     is_yookassa_autopay_enabled_for_session,
 )
 from database.access.resolution import (
@@ -35,13 +34,24 @@ from database.yookassa_autopay import (
     delete_card,
     get_active_card,
     get_attempt,
+    get_legacy_pending,
     list_cards,
     list_subscriptions,
     list_unfinished_attempts,
 )
 from filters.admin import IsAdminFilter
 from handlers.admin.users.keyboard import AdminUserEditorCallback
-from handlers.keys.view.payload import send_key_info
+from handlers.payments.autopay_management import (
+    AutopayManagementProvider,
+    management_back_button,
+    management_checkout_callback,
+    management_checkout_return,
+    management_return_callback,
+    register_autopay_management,
+    remember_management_checkout,
+)
+from handlers.payments.completion import notify_completed_addons
+from handlers.payments.keyboards import reject_payment_amount
 from handlers.utils import edit_or_send_message
 from hooks.hooks import register_hook
 from logger import logger
@@ -74,8 +84,15 @@ YOOKASSA_AUTOPAY_RESOLVE_PROMPT = "Попытка: <code>{attempt_id}</code>\n\n
 YOOKASSA_AUTOPAY_RESOLVE_REOPEN = "Откройте незавершённую попытку в карточке клиента заново."
 
 
+async def notify_addons_completed(
+    bot_instance: Bot, session: AsyncSession, owner: int, client_id: str, *, pack_mode: bool
+) -> None:
+    """Подтверждает докупку после сохранённого уведомления ЮКассы."""
+    await notify_completed_addons(session, owner, client_id, pack_mode=pack_mode, bot_instance=bot_instance)
+
+
 router = Router(name="core_yookassa_autopay")
-register_addons_notifier(send_key_info)
+register_addons_notifier(notify_addons_completed)
 _PAGE_SIZE = 8
 _FLOW_BY_STATE = {
     "waiting_for_payment": "tariff_purchase",
@@ -113,13 +130,21 @@ async def _allow_create(
     session: AsyncSession,
     *,
     target_message: Message | None = None,
+    return_callback: str | None = None,
 ) -> bool:
     if await is_yookassa_autopay_enabled_for_session(session):
         return True
     if isinstance(event, CallbackQuery):
         await event.answer(texts.YOOKASSA_AUTOPAY_DISABLED, show_alert=True)
     else:
-        await edit_or_send_message(target_message or event, texts.YOOKASSA_AUTOPAY_DISABLED)
+        if return_callback:
+            kb = InlineKeyboardBuilder()
+            kb.row(InlineKeyboardButton(text=CANCEL, callback_data=return_callback))
+            await edit_or_send_message(
+                target_message or event, texts.YOOKASSA_AUTOPAY_DISABLED, reply_markup=kb.as_markup()
+            )
+        else:
+            await edit_or_send_message(target_message or event, texts.YOOKASSA_AUTOPAY_DISABLED)
     return False
 
 
@@ -223,13 +248,13 @@ async def _commit(session: AsyncSession) -> None:
     await flush_purges(session)
 
 
-def _consent_keyboard():
+def _consent_keyboard(return_callback: str = "pay"):
     """Возвращает кнопки подтверждения и отмены оплаты."""
     keyboard = InlineKeyboardBuilder()
     keyboard.row(
         InlineKeyboardButton(text=buttons.YOOKASSA_AUTOPAY_CONFIRM_PAYMENT, callback_data="yookassa_autopay_confirm")
     )
-    keyboard.row(InlineKeyboardButton(text=CANCEL, callback_data="pay"))
+    keyboard.row(InlineKeyboardButton(text=CANCEL, callback_data=return_callback))
     return keyboard.as_markup()
 
 
@@ -243,6 +268,8 @@ async def _show_consent(
 ) -> None:
     language_code = getattr(callback.from_user, "language_code", None)
     flow = metadata.get("payment_flow")
+    if await reject_payment_amount(callback.message, "YOOKASSA_AUTOPAY", amount):
+        return
     amount_quote = quote_yookassa_amount(amount)
     metadata = {**metadata, "accepted_gross_amount": float(amount_quote.gross)}
     amount_text = await format_for_user(
@@ -279,11 +306,14 @@ async def _show_consent(
         text += "\n" + texts.YOOKASSA_PAYMENT_QUOTE.format(**amount_quote.public("YOOKASSA_AUTOPAY"))
     await state.update_data(autopay_checkout={"user_id": int(user_id), "amount": amount, "metadata": metadata})
     await state.set_state(YooKassaPaymentState.waiting_consent)
-    await edit_or_send_message(callback.message, text, reply_markup=_consent_keyboard())
+    return_callback = await management_checkout_return(
+        state, user_id, "yookassa", fallback=management_checkout_callback(callback)
+    )
+    await edit_or_send_message(callback.message, text, reply_markup=_consent_keyboard(return_callback))
     await callback.answer()
 
 
-@router.callback_query(F.data == "pay_yookassa_autopay")
+@router.callback_query(F.data == "pay_yookassa_autopay", flags={"balance_topup": "checkout"})
 async def handle_pay_yookassa_autopay(callback: CallbackQuery, state: FSMContext, session: AsyncSession):
     user_id = await _actor_uid(callback, session)
     if user_id is None or not await _allow_create(callback, session):
@@ -295,13 +325,12 @@ async def handle_pay_yookassa_autopay(callback: CallbackQuery, state: FSMContext
     await show_payment_menu(callback, state, session)
 
 
-@router.callback_query(F.data == "yookassa_autopay_menu")
+@router.callback_query(F.data == "yookassa_autopay_menu", flags={"balance_topup": True})
 async def show_payment_menu(callback: CallbackQuery, state: FSMContext | None, session: AsyncSession):
     user_id = await _actor_uid(callback, session)
     if user_id is None or not await _allow_create(callback, session):
         return
-    if state is not None:
-        await state.clear()
+    return_callback = await remember_management_checkout(callback, state, user_id, "yookassa", reset=True)
     language_code = getattr(callback.from_user, "language_code", None)
     tariffs = await get_active_tariffs_by_group_code(session, "gifts")
     amounts = sorted({int(tariff.price_rub) for tariff in tariffs if tariff.price_rub and tariff.price_rub > 0})
@@ -312,12 +341,12 @@ async def show_payment_menu(callback: CallbackQuery, state: FSMContext | None, s
         kb.button(text=label, callback_data=f"yookassa_autopay_amount|{amount}")
     kb.adjust(2)
     kb.row(InlineKeyboardButton(text=CUSTOM_AMOUNT, callback_data="yookassa_autopay_custom_amount"))
-    kb.row(InlineKeyboardButton(text=BACK, callback_data="pay"))
+    kb.row(InlineKeyboardButton(text=BACK, callback_data=return_callback))
     await edit_or_send_message(callback.message, texts.YOOKASSA_AUTOPAY_PAYMENT_MENU_TITLE, reply_markup=kb.as_markup())
     await callback.answer()
 
 
-@router.callback_query(F.data.startswith("yookassa_autopay_amount|"))
+@router.callback_query(F.data.startswith("yookassa_autopay_amount|"), flags={"balance_topup": True})
 async def process_quick_amount(callback: CallbackQuery, state: FSMContext, session: AsyncSession):
     user_id = await _actor_uid(callback, session)
     if user_id is None or not await _allow_create(callback, session):
@@ -329,14 +358,22 @@ async def process_quick_amount(callback: CallbackQuery, state: FSMContext, sessi
     await _show_consent(callback, state, session, user_id, amount, {"payment_flow": "balance_topup"})
 
 
-@router.callback_query(F.data == "yookassa_autopay_custom_amount")
+@router.callback_query(F.data == "yookassa_autopay_custom_amount", flags={"balance_topup": True})
 async def request_custom_amount(callback: CallbackQuery, state: FSMContext, session: AsyncSession):
-    if not await _allow_create(callback, session):
+    user_id = await _actor_uid(callback, session)
+    if user_id is None or not await _allow_create(callback, session):
         return
+    return_callback = await management_checkout_return(
+        state, user_id, "yookassa", fallback=management_checkout_callback(callback)
+    )
     await state.set_state(YooKassaPaymentState.entering_amount)
     await _remember_prompt(state, callback.message)
     kb = InlineKeyboardBuilder()
-    kb.row(InlineKeyboardButton(text=CANCEL, callback_data="yookassa_autopay_menu"))
+    kb.row(
+        InlineKeyboardButton(
+            text=CANCEL, callback_data=return_callback if return_callback != "pay" else "yookassa_autopay_menu"
+        )
+    )
     text = texts.YOOKASSA_AUTOPAY_ENTER_AMOUNT_TEXT.format(
         min_amount=YOOKASSA_AUTOPAY_CONFIG.get("MIN_PAYMENT_AMOUNT", 1)
     )
@@ -344,17 +381,31 @@ async def request_custom_amount(callback: CallbackQuery, state: FSMContext, sess
     await callback.answer()
 
 
-@router.message(YooKassaPaymentState.entering_amount)
+@router.message(YooKassaPaymentState.entering_amount, flags={"balance_topup": True})
 async def process_custom_amount(message: Message, state: FSMContext, session: AsyncSession):
     target_message = await _restore_prompt(message, state)
     user_id = await _actor_uid(message, session, target_message=target_message)
-    if user_id is None or not await _allow_create(message, session, target_message=target_message):
+    if user_id is None:
+        return
+    return_callback = await management_checkout_return(state, user_id, "yookassa")
+    if not await _allow_create(
+        message,
+        session,
+        target_message=target_message,
+        return_callback=return_callback if return_callback != "pay" else None,
+    ):
         return
     amount = _amount(message.text)
     if amount is None:
         kb = InlineKeyboardBuilder()
-        kb.row(InlineKeyboardButton(text=CANCEL, callback_data="yookassa_autopay_menu"))
+        kb.row(
+            InlineKeyboardButton(
+                text=CANCEL, callback_data=return_callback if return_callback != "pay" else "yookassa_autopay_menu"
+            )
+        )
         await edit_or_send_message(target_message, texts.YOOKASSA_AUTOPAY_INVALID_AMOUNT, reply_markup=kb.as_markup())
+        return
+    if await reject_payment_amount(message, "YOOKASSA_AUTOPAY", amount):
         return
     amount_quote = quote_yookassa_amount(amount)
     await state.update_data(
@@ -378,7 +429,7 @@ async def process_custom_amount(message: Message, state: FSMContext, session: As
             if amount_quote.fee
             else ""
         ),
-        reply_markup=_consent_keyboard(),
+        reply_markup=_consent_keyboard(return_callback),
     )
 
 
@@ -391,9 +442,10 @@ async def process_fast_renewal_flow(
     if state is None:
         await callback_query.answer(texts.YOOKASSA_AUTOPAY_CONSENT_EXPIRED, show_alert=True)
         return
+    await remember_management_checkout(callback_query, state, user_id, "yookassa")
     temp = await get_temporary_data(session, user_id)
     if not temp or temp["state"] not in _FLOW_BY_STATE:
-        await show_payment_menu(callback_query, state, session)
+        await callback_query.answer(texts.YOOKASSA_AUTOPAY_CONSENT_EXPIRED, show_alert=True)
         return
     data = dict(temp.get("data") or {})
     amount = _amount(data.get("required_amount"))
@@ -409,7 +461,7 @@ async def process_fast_renewal_flow(
     await _show_consent(callback_query, state, session, user_id, amount, metadata)
 
 
-@router.callback_query(F.data == "yookassa_autopay_confirm")
+@router.callback_query(F.data == "yookassa_autopay_confirm", flags={"balance_topup": "autopay_checkout"})
 async def confirm_checkout(callback: CallbackQuery, state: FSMContext, session: AsyncSession):
     user_id = await _actor_uid(callback, session)
     if user_id is None or not await _allow_create(callback, session):
@@ -422,25 +474,36 @@ async def confirm_checkout(callback: CallbackQuery, state: FSMContext, session: 
     if amount is None or not isinstance(checkout.get("metadata"), dict):
         await callback.answer(texts.YOOKASSA_AUTOPAY_CONSENT_EXPIRED, show_alert=True)
         return
+    if await reject_payment_amount(callback.message, "YOOKASSA_AUTOPAY", amount):
+        return
     metadata = dict(checkout["metadata"])
     metadata["autopay_consent"] = True
+    return_callback = await management_checkout_return(
+        state, user_id, "yookassa", fallback=management_checkout_callback(callback)
+    )
     await callback.answer()
     try:
         url, _payment_id = await create_checkout_payment(session, user_id, amount, metadata=metadata)
         await _commit(session)
     except ValueError as exc:
-        await edit_or_send_message(callback.message, escape(str(exc)), reply_markup=_consent_keyboard())
+        await edit_or_send_message(callback.message, escape(str(exc)), reply_markup=_consent_keyboard(return_callback))
         return
     except Exception as exc:
         logger.exception("[Autopay] Не удалось создать платёж клиента {}: {}", user_id, exc)
         await edit_or_send_message(
-            callback.message, texts.YOOKASSA_AUTOPAY_PAYMENT_ERROR, reply_markup=_consent_keyboard()
+            callback.message, texts.YOOKASSA_AUTOPAY_PAYMENT_ERROR, reply_markup=_consent_keyboard(return_callback)
         )
         return
+    success_callback = await management_checkout_return(state, user_id, "yookassa", fallback="profile")
     await state.clear()
     kb = InlineKeyboardBuilder()
     kb.row(InlineKeyboardButton(text=PAY_2, url=url))
-    kb.row(InlineKeyboardButton(text=MAIN_MENU, callback_data="profile"))
+    kb.row(
+        InlineKeyboardButton(
+            text=BACK if success_callback != "profile" else MAIN_MENU,
+            callback_data=success_callback,
+        )
+    )
     language_code = getattr(callback.from_user, "language_code", None)
     amount_text = await format_for_user(
         session, user_id, float(metadata.get("accepted_gross_amount") or amount), language_code, force_currency="RUB"
@@ -568,7 +631,7 @@ async def _render_management(
             )
         )
     else:
-        kb.row(InlineKeyboardButton(text=MAIN_MENU, callback_data="profile"))
+        kb.row(await management_back_button(callback, session, user_id))
     await edit_or_send_message(callback.message, "\n\n".join(lines), reply_markup=kb.as_markup())
 
 
@@ -600,7 +663,11 @@ async def _confirm_delete(
     kb = InlineKeyboardBuilder()
     token = _card_token(card.id)
     confirm = f"yk_adm_cdel|u{int(user_id)}|{token}" if admin else f"yookassa_confirm_delete|{token}"
-    back = f"yk_adm_menu|u{int(user_id)}" if admin else "yookassa_manage_subscriptions"
+    back = (
+        f"yk_adm_menu|u{int(user_id)}"
+        if admin
+        else management_return_callback(callback, "yookassa_manage_subscriptions")
+    )
     kb.row(InlineKeyboardButton(text=APPLY, callback_data=confirm))
     kb.row(InlineKeyboardButton(text=CANCEL, callback_data=back))
     await edit_or_send_message(callback.message, text, reply_markup=kb.as_markup())
@@ -653,7 +720,11 @@ async def _confirm_cancel(
         return
     kb = InlineKeyboardBuilder()
     confirm = f"yk_adm_cusub|u{int(user_id)}|{sub.id}" if admin else f"yookassa_confirm_cancel|{sub.id}"
-    back = f"yk_adm_menu|u{int(user_id)}" if admin else "yookassa_manage_subscriptions"
+    back = (
+        f"yk_adm_menu|u{int(user_id)}"
+        if admin
+        else management_return_callback(callback, "yookassa_manage_subscriptions")
+    )
     kb.row(InlineKeyboardButton(text=buttons.YOOKASSA_AUTOPAY_CANCEL_SUBSCRIPTION, callback_data=confirm))
     kb.row(InlineKeyboardButton(text=CANCEL, callback_data=back))
     await edit_or_send_message(
@@ -732,7 +803,11 @@ async def confirm_enable_key(callback: CallbackQuery, state: FSMContext, session
             text=buttons.YOOKASSA_AUTOPAY_ENABLE_SUBSCRIPTION, callback_data=f"yookassa_confirm_enable|{client_id}"
         )
     )
-    kb.row(InlineKeyboardButton(text=CANCEL, callback_data="yookassa_manage_subscriptions"))
+    kb.row(
+        InlineKeyboardButton(
+            text=CANCEL, callback_data=management_return_callback(callback, "yookassa_manage_subscriptions")
+        )
+    )
     await edit_or_send_message(callback.message, text, reply_markup=kb.as_markup())
     await callback.answer()
 
@@ -914,34 +989,15 @@ async def admin_resolve_attempt_input(message: Message, state: FSMContext, sessi
     )
 
 
-async def _manage_button(chat_id: int, session: AsyncSession):
-    user = await get_user_by_tg_id(session, TelegramId(chat_id))
-    if user is None:
-        return None
-    user_id = UserId(user.id)
-    if (
-        not is_yookassa_autopay_enabled()
-        and not await list_cards(session, user_id)
-        and not await list_subscriptions(session, user_id)
-    ):
-        return None
-    return InlineKeyboardButton(
-        text=buttons.YOOKASSA_AUTOPAY_MANAGE_SUBSCRIPTION, callback_data="yookassa_manage_subscriptions"
-    )
-
-
-async def profile_menu_hook(chat_id: int, session: AsyncSession, **kwargs: Any):
-    if YOOKASSA_AUTOPAY_CONFIG.get("MANAGE_BUTTON_LOCATION", "profile") not in {"profile", "both"}:
-        return []
-    button = await _manage_button(chat_id, session)
-    return [{"after": "gifts", "button": button}] if button is not None else []
-
-
-async def pay_menu_buttons_hook(chat_id: int, session: AsyncSession, **kwargs: Any):
-    if YOOKASSA_AUTOPAY_CONFIG.get("MANAGE_BUTTON_LOCATION", "profile") not in {"pay_menu", "both"}:
-        return []
-    button = await _manage_button(chat_id, session)
-    return [{"button": button}] if button is not None else []
+async def _has_management_data(session: AsyncSession, user_id: UserId) -> bool:
+    """Сохраняет доступ к способам оплаты и незавершённым операциям."""
+    if await list_cards(session, user_id):
+        return True
+    if any(item.is_active for item in await list_subscriptions(session, user_id)):
+        return True
+    if await list_unfinished_attempts(session, user_id):
+        return True
+    return bool(await get_legacy_pending(session, user_id=user_id))
 
 
 async def admin_user_edit_hook(user_id: int | None = None, **kwargs: Any):
@@ -954,6 +1010,14 @@ async def admin_user_edit_hook(user_id: int | None = None, **kwargs: Any):
     }
 
 
-register_hook("profile_menu", profile_menu_hook)
-register_hook("pay_menu_buttons", pay_menu_buttons_hook)
+register_autopay_management(
+    AutopayManagementProvider(
+        provider_id="yookassa",
+        title=buttons.AUTOPAY_PROVIDER_YOOKASSA,
+        enabled=is_yookassa_autopay_enabled_for_session,
+        has_data=_has_management_data,
+        render=_render_management,
+        button_location=lambda: YOOKASSA_AUTOPAY_CONFIG.get("MANAGE_BUTTON_LOCATION", "profile"),
+    )
+)
 register_hook("admin_user_edit", admin_user_edit_hook)

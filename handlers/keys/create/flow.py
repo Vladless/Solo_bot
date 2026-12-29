@@ -2,6 +2,7 @@ import os
 
 from collections import defaultdict
 from datetime import datetime, timedelta
+from math import ceil
 from typing import Any
 
 import pytz
@@ -15,24 +16,21 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from core.bootstrap import MODES_CONFIG, NOTIFICATIONS_CONFIG
 from database import (
     add_user,
-    get_tariffs_for_cluster,
     get_trial,
 )
 from database.access.resolution import TelegramId, UserId, notify_telegram_chat_id
 from database.models import Admin
-from database.notifications import check_cold_lead_discount, check_hot_lead_discount
 from database.tariffs import create_subgroup_hash, get_tariffs
 from database.users import get_balance
 from handlers.admin.panel.keyboard import AdminPanelCallback
-from handlers.payments.fast_payment_flow import try_fast_payment_flow
+from handlers.payments.cashback_display import cashback_rules, with_cashback
+from handlers.payments.fast_payment_flow import payment_choice_enabled, try_fast_payment_flow
 from handlers.utils import edit_or_send_message, format_discount_time_left, get_least_loaded_cluster
 from hooks.hook_buttons import insert_hook_buttons
-from hooks.processors import (
-    process_purchase_tariff_group_override,
-    process_tariff_menu,
-)
+from hooks.processors import process_tariff_menu
 from logger import logger
-from services.tariffs.visibility import filter_visible_tariffs
+from services.tariffs.purchase import resolve_purchase_tariffs
+from services.tariffs.trial import select_trial_tariff
 from settings.buttons import MAIN_MENU
 from settings.config import (
     DISCOUNT_ACTIVE_HOURS,
@@ -103,7 +101,8 @@ async def handle_key_creation(
             trial_status = await get_trial(session, tg_id)
             if trial_status in [0, -1]:
                 trial_tariffs = await get_tariffs(session, group_code="trial")
-                if not trial_tariffs:
+                trial_tariff = select_trial_tariff(trial_tariffs)
+                if not trial_tariff:
                     builder = InlineKeyboardBuilder()
                     builder.row(InlineKeyboardButton(text=MAIN_MENU, callback_data="profile"))
                     await edit_or_send_message(
@@ -113,7 +112,6 @@ async def handle_key_creation(
                     )
                     return
 
-                trial_tariff = trial_tariffs[0]
                 trial_price = float(trial_tariff.get("price_rub", 0) or 0)
                 base_days = trial_tariff["duration_days"]
                 extra_days_value = int(NOTIFICATIONS_CONFIG.get("EXTRA_DAYS_AFTER_EXPIRY", NOTIFY_EXTRA_DAYS))
@@ -123,10 +121,10 @@ async def handle_key_creation(
 
                 if trial_price > 0:
                     balance = await get_balance(session, tg_id)
-                    if balance < trial_price:
-                        shortfall = int(trial_price - balance)
+                    if balance < trial_price or payment_choice_enabled(trial_price):
+                        shortfall = max(0, ceil(trial_price - balance))
                         handled = await try_fast_payment_flow(
-                            message_or_query if isinstance(message_or_query, CallbackQuery) else None,
+                            message_or_query,
                             session,
                             state,
                             tg_id=tg_id,
@@ -146,9 +144,13 @@ async def handle_key_creation(
                         builder.row(InlineKeyboardButton(text=MAIN_MENU, callback_data="profile"))
                         await edit_or_send_message(
                             target_message=target_message,
-                            text=f"💰 Пробная подписка стоит {int(trial_price)} ₽.\n"
-                            f"Ваш баланс: {int(balance)} ₽.\n\n"
-                            f"Пополните баланс для активации.",
+                            text=with_cashback(
+                                f"💰 Пробная подписка стоит {int(trial_price)} ₽.\n"
+                                f"Ваш баланс: {int(balance)} ₽.\n\nПополните баланс для активации.",
+                                "tariff_purchase",
+                                trial_price,
+                                topup_rub=shortfall,
+                            ),
                             reply_markup=builder.as_markup(),
                         )
                         return
@@ -163,7 +165,7 @@ async def handle_key_creation(
                     reply_markup=None,
                 )
 
-                await state.update_data(is_trial=True, plan=trial_tariff["id"])
+                await state.update_data(is_trial=True, plan=trial_tariff["id"], tariff_id=trial_tariff["id"])
                 await create_key(
                     tg_id=tg_id,
                     expiry_time=expiry_time,
@@ -172,6 +174,12 @@ async def handle_key_creation(
                     message_or_query=message_or_query,
                     old_key_name=None,
                     plan=trial_tariff["id"],
+                    selected_duration_days=total_days,
+                    selected_device_limit=int(trial_tariff.get("device_limit") or 0),
+                    selected_traffic_gb=int(trial_tariff.get("traffic_limit") or 0),
+                    selected_price_rub=int(trial_price),
+                    skip_balance_charge=False,
+                    is_trial=True,
                 )
                 return
 
@@ -188,62 +196,13 @@ async def handle_key_creation(
             )
             return
 
-        tariffs = await get_tariffs_for_cluster(session, cluster_name)
-
-        discount_info: dict[str, Any] | None = None
-
-        if tariffs:
-            group_code = tariffs[0].get("group_code")
-            original_group_code = group_code
-            if group_code:
-                discount_info = await check_hot_lead_discount(session, tg_id)
-                if not (discount_info and discount_info.get("available")):
-                    cold_discount_info = await check_cold_lead_discount(session, tg_id)
-                    if cold_discount_info and cold_discount_info.get("available"):
-                        discount_info = cold_discount_info
-
-                if discount_info and discount_info.get("available"):
-                    group_code = discount_info["tariff_group"]
-                    await state.update_data(discount_info=_make_state_safe(discount_info))
-                else:
-                    await state.update_data(discount_info=None)
-
-                override_result = await process_purchase_tariff_group_override(
-                    chat_id=tg_id,
-                    admin=False,
-                    session=session,
-                    original_group=group_code,
-                )
-                if override_result:
-                    group_code = override_result["override_group"]
-                    logger.info(f"[PURCHASE] Тарифная группа переопределена хуком: {group_code}")
-                    if override_result.get("discount_info"):
-                        await state.update_data(discount_info=_make_state_safe(override_result["discount_info"]))
-
-                tariffs_data = await get_tariffs(
-                    session,
-                    group_code=group_code,
-                    with_subgroup_weights=True,
-                )
-                tariffs = await filter_visible_tariffs(
-                    session, tg_id, [t for t in tariffs_data["tariffs"] if t.get("is_active")]
-                )
-                tariffs_data["subgroup_weights"]
-
-                if not tariffs and discount_info and discount_info.get("available"):
-                    logger.warning(f"[PURCHASE] Нет тарифов со скидкой {group_code}, fallback на {original_group_code}")
-                    group_code = original_group_code
-                    tariffs_data = await get_tariffs(
-                        session,
-                        group_code=group_code,
-                        with_subgroup_weights=True,
-                    )
-                    tariffs = await filter_visible_tariffs(
-                        session, tg_id, [t for t in tariffs_data["tariffs"] if t.get("is_active")]
-                    )
-                    tariffs_data["subgroup_weights"]
-                    discount_info = None
-                    await state.update_data(discount_info=None)
+        selection = await resolve_purchase_tariffs(session, tg_id, cluster_name=cluster_name)
+        tariffs = selection.tariffs
+        discount_info = selection.discount_info
+        if selection.group_code:
+            await state.update_data(
+                discount_info=_make_state_safe(selection.state_discount_info) if selection.state_discount_info else None
+            )
 
         if not tariffs:
             result = await session.execute(select(Admin).where(Admin.tg_id == tg_id))
@@ -334,20 +293,22 @@ async def handle_key_creation(
             )
             discount_message = DISCOUNT_OFFER_MESSAGE.format(offer_text=offer_text, time_left=time_left)
 
+        text = "\n".join(
+            block
+            for block in (
+                SELECT_TARIFF_PLAN_MSG,
+                format_tariff_descriptions(grouped_tariffs.get(None, [])),
+                discount_message,
+                cashback_rules("tariff_purchase"),
+                SELECT_TARIFF_HINT,
+            )
+            if block
+        )
         await edit_or_send_message(
             target_message=target_message,
-            text="\n".join(
-                block
-                for block in (
-                    SELECT_TARIFF_PLAN_MSG,
-                    format_tariff_descriptions(grouped_tariffs.get(None, [])),
-                    discount_message,
-                    SELECT_TARIFF_HINT,
-                )
-                if block
-            ),
+            text=text,
             reply_markup=builder.as_markup(),
-            media_path=os.path.join("img", "tariffs.jpg"),
+            media_path=os.path.join("img", "tariffs.jpg") if len(text.encode("utf-16-le")) <= 2048 else None,
             disable_web_page_preview=False,
             force_text=True,
         )
@@ -378,6 +339,7 @@ async def create_key(
     selected_price_rub: int | None = None,
     skip_balance_charge: bool | None = None,
     is_trial: bool = False,
+    gift_id: str | None = None,
 ):
     from_user = message_or_query.from_user if isinstance(message_or_query, CallbackQuery | Message) else None
     if from_user:
@@ -408,6 +370,8 @@ async def create_key(
         )
     ):
         state_data = await state.get_data()
+        if gift_id:
+            state_data["is_trial"] = False
         if is_trial:
             state_data["is_trial"] = True
         if selected_duration_days is not None:
@@ -418,12 +382,13 @@ async def create_key(
             state_data["config_selected_traffic_gb"] = selected_traffic_gb
         if selected_price_rub is not None:
             state_data["config_selected_price_rub"] = selected_price_rub
+            state_data["selected_price_rub"] = selected_price_rub
         if skip_balance_charge is not None:
             state_data["skip_balance_charge"] = skip_balance_charge
         await state.set_data(state_data)
 
     if use_country_selection:
-        await key_country_mode(
+        return await key_country_mode(
             tg_id=tg_id,
             expiry_time=expiry_time,
             state=state,
@@ -435,9 +400,10 @@ async def create_key(
             selected_traffic_gb=selected_traffic_gb,
             selected_price_rub=selected_price_rub,
             skip_balance_charge=skip_balance_charge,
+            gift_id=gift_id,
         )
     else:
-        await key_cluster_mode(
+        return await key_cluster_mode(
             tg_id=tg_id,
             expiry_time=expiry_time,
             state=state,
@@ -448,5 +414,6 @@ async def create_key(
             selected_traffic_gb=selected_traffic_gb,
             selected_price_rub=selected_price_rub,
             skip_balance_charge=skip_balance_charge,
+            gift_id=gift_id,
             is_trial=is_trial or None,
         )

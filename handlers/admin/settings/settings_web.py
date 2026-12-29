@@ -14,9 +14,11 @@ from database import async_session_maker
 
 from ..panel.headers import menu_text, quote, section
 from ..panel.keyboard import AdminPanelCallback, build_admin_back_btn
+from . import settings_domains
 
 
 router = Router(name="admin_settings_web")
+router.include_router(settings_domains.router)
 
 
 class WebSettingsState(StatesGroup):
@@ -24,7 +26,11 @@ class WebSettingsState(StatesGroup):
     waiting_for_node_status_interval = State()
 
 
-def build_settings_web_kb() -> InlineKeyboardBuilder:
+async def _web_markup(event: CallbackQuery | Message):
+    return build_settings_web_kb(show_domains=await settings_domains.full_admin(event)).as_markup()
+
+
+def build_settings_web_kb(*, show_domains: bool = False) -> InlineKeyboardBuilder:
     builder = InlineKeyboardBuilder()
 
     enabled = bool(WEB_CONFIG.get("WEB_ENABLED", False))
@@ -41,6 +47,8 @@ def build_settings_web_kb() -> InlineKeyboardBuilder:
             callback_data=AdminPanelCallback(action="settings_web_url").pack(),
         )
     )
+    if show_domains:
+        builder.row(settings_domains.domain_button("🌐 Домены", "list"))
     open_in_browser = bool(WEB_CONFIG.get("WEB_OPEN_IN_BROWSER", False))
     builder.row(
         InlineKeyboardButton(
@@ -123,7 +131,7 @@ def _web_settings_text() -> str:
 async def open_web_settings(callback: CallbackQuery) -> None:
     await callback.message.edit_text(
         text=_web_settings_text(),
-        reply_markup=build_settings_web_kb().as_markup(),
+        reply_markup=await _web_markup(callback),
     )
     await callback.answer()
 
@@ -131,8 +139,7 @@ async def open_web_settings(callback: CallbackQuery) -> None:
 @router.callback_query(AdminPanelCallback.filter(F.action == "settings_web_toggle"), flags={"popup": True})
 async def toggle_web_enabled(callback: CallbackQuery) -> None:
     current = bool(WEB_CONFIG.get("WEB_ENABLED", False))
-    new_config = dict(WEB_CONFIG)
-    new_config["WEB_ENABLED"] = not current
+    new_config = {"WEB_ENABLED": not current}
 
     async with async_session_maker() as session:
         await update_web_config(session, new_config)
@@ -141,15 +148,14 @@ async def toggle_web_enabled(callback: CallbackQuery) -> None:
     await callback.answer(status, show_alert=True)
     await callback.message.edit_text(
         text=_web_settings_text(),
-        reply_markup=build_settings_web_kb().as_markup(),
+        reply_markup=await _web_markup(callback),
     )
 
 
 @router.callback_query(AdminPanelCallback.filter(F.action == "settings_web_maintenance_toggle"), flags={"popup": True})
 async def toggle_web_maintenance(callback: CallbackQuery) -> None:
     current = bool(WEB_CONFIG.get("WEB_MAINTENANCE_MODE", False))
-    new_config = dict(WEB_CONFIG)
-    new_config["WEB_MAINTENANCE_MODE"] = not current
+    new_config = {"WEB_MAINTENANCE_MODE": not current}
 
     async with async_session_maker() as session:
         await update_web_config(session, new_config)
@@ -162,15 +168,14 @@ async def toggle_web_maintenance(callback: CallbackQuery) -> None:
     await callback.answer(status, show_alert=True)
     await callback.message.edit_text(
         text=_web_settings_text(),
-        reply_markup=build_settings_web_kb().as_markup(),
+        reply_markup=await _web_markup(callback),
     )
 
 
 @router.callback_query(AdminPanelCallback.filter(F.action == "settings_web_open_mode_toggle"), flags={"popup": True})
 async def toggle_web_open_mode(callback: CallbackQuery) -> None:
     current = bool(WEB_CONFIG.get("WEB_OPEN_IN_BROWSER", False))
-    new_config = dict(WEB_CONFIG)
-    new_config["WEB_OPEN_IN_BROWSER"] = not current
+    new_config = {"WEB_OPEN_IN_BROWSER": not current}
 
     async with async_session_maker() as session:
         await update_web_config(session, new_config)
@@ -179,7 +184,7 @@ async def toggle_web_open_mode(callback: CallbackQuery) -> None:
     await callback.answer(status, show_alert=True)
     await callback.message.edit_text(
         text=_web_settings_text(),
-        reply_markup=build_settings_web_kb().as_markup(),
+        reply_markup=await _web_markup(callback),
     )
 
 
@@ -188,8 +193,7 @@ async def toggle_web_open_mode(callback: CallbackQuery) -> None:
 )
 async def toggle_email_binding(callback: CallbackQuery) -> None:
     current = bool(WEB_CONFIG.get("EMAIL_BINDING_ENABLED", False))
-    new_config = dict(WEB_CONFIG)
-    new_config["EMAIL_BINDING_ENABLED"] = not current
+    new_config = {"EMAIL_BINDING_ENABLED": not current}
 
     async with async_session_maker() as session:
         await update_web_config(session, new_config)
@@ -198,15 +202,14 @@ async def toggle_email_binding(callback: CallbackQuery) -> None:
     await callback.answer(status, show_alert=True)
     await callback.message.edit_text(
         text=_web_settings_text(),
-        reply_markup=build_settings_web_kb().as_markup(),
+        reply_markup=await _web_markup(callback),
     )
 
 
 @router.callback_query(AdminPanelCallback.filter(F.action == "settings_web_email_verify_toggle"), flags={"popup": True})
 async def toggle_email_verification(callback: CallbackQuery) -> None:
     """Переключает подтверждение почты кодом в боте."""
-    new_config = dict(WEB_CONFIG)
-    new_config["EMAIL_BINDING_VERIFY_ENABLED"] = not is_email_binding_verification_enabled()
+    new_config = {"EMAIL_BINDING_VERIFY_ENABLED": not is_email_binding_verification_enabled()}
 
     async with async_session_maker() as session:
         await update_web_config(session, new_config)
@@ -219,7 +222,7 @@ async def toggle_email_verification(callback: CallbackQuery) -> None:
     await callback.answer(status, show_alert=True)
     await callback.message.edit_text(
         text=_web_settings_text(),
-        reply_markup=build_settings_web_kb().as_markup(),
+        reply_markup=await _web_markup(callback),
     )
 
 
@@ -262,16 +265,13 @@ async def set_node_status_interval(message: Message, state: FSMContext) -> None:
         await message.answer(menu_text("Веб-сайт", "❌ Диапазон: 1–60 минут."))
         return
 
-    new_config = dict(WEB_CONFIG)
-    new_config["WEB_NODE_STATUS_INTERVAL_MIN"] = minutes
-
     async with async_session_maker() as session:
-        await update_web_config(session, new_config)
+        await update_web_config(session, {"WEB_NODE_STATUS_INTERVAL_MIN": minutes})
 
     await state.clear()
     await message.answer(
         text=_web_settings_text(),
-        reply_markup=build_settings_web_kb().as_markup(),
+        reply_markup=await _web_markup(message),
     )
 
 
@@ -327,7 +327,7 @@ async def do_reset_site(callback: CallbackQuery, session=None) -> None:
         safe = html_escape(str(exc))[:2000]
         await callback.message.edit_text(
             text=menu_text("Сброс сайта", "❌ Сбросить не удалось.", section("⚠️ Ошибка", safe)),
-            reply_markup=build_settings_web_kb().as_markup(),
+            reply_markup=await _web_markup(callback),
         )
         return
 
@@ -339,7 +339,7 @@ async def do_reset_site(callback: CallbackQuery, session=None) -> None:
     )
     await callback.message.edit_text(
         text=text,
-        reply_markup=build_settings_web_kb().as_markup(),
+        reply_markup=await _web_markup(callback),
     )
 
 
@@ -355,14 +355,11 @@ async def set_web_url(message: Message, state: FSMContext) -> None:
 
     url = url.rstrip("/")
 
-    new_config = dict(WEB_CONFIG)
-    new_config["SITE_URL"] = url
-
     async with async_session_maker() as session:
-        await update_web_config(session, new_config)
+        await update_web_config(session, {"SITE_URL": url})
 
     await state.clear()
     await message.answer(
         text=_web_settings_text(),
-        reply_markup=build_settings_web_kb().as_markup(),
+        reply_markup=await _web_markup(message),
     )

@@ -1,5 +1,4 @@
 import os
-import urllib.parse
 
 from typing import Any
 
@@ -8,8 +7,7 @@ from aiogram.types import CallbackQuery, InlineKeyboardButton, Message
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
 from core.bootstrap import MODES_CONFIG
-from database import get_key_details, get_subscription_link
-from handlers.keys.utils import build_key_callback, key_owned_by_user, resolve_key
+from handlers.keys.utils import build_device_import_url, build_key_callback, resolve_callback_key
 from handlers.utils import build_support_button, edit_or_send_message, is_full_remnawave_cluster
 from hooks.processors import process_remnawave_webapp_override
 from settings.buttons import (
@@ -74,19 +72,10 @@ async def send_instructions(callback_query_or_message: CallbackQuery | Message):
 
 @router.callback_query(F.data.startswith("connect_pc|"), flags={"popup": True})
 async def process_connect_pc(callback_query: CallbackQuery, session: Any):
-    key_ref = callback_query.data.split("|", 1)[1]
-    key_obj = await resolve_key(session, callback_query.from_user.id, key_ref)
-    key_name = key_obj.email if key_obj else key_ref
-    record = await get_key_details(session, key_name)
-    if (
-        key_obj is None
-        or not key_owned_by_user(record, callback_query.from_user.id)
-        or record.get("user_id") != key_obj.user_id
-        or record.get("client_id") != key_obj.client_id
-    ):
-        await callback_query.answer("Доступ запрещён.", show_alert=True)
+    key = await resolve_callback_key(callback_query, session)
+    if key is None:
         return
-    key_link = await get_subscription_link(session, key_name)
+    key_link = key.subscription_link
     if not key_link:
         builder = InlineKeyboardBuilder()
         builder.row(InlineKeyboardButton(text=MAIN_MENU, callback_data="profile"))
@@ -100,19 +89,13 @@ async def process_connect_pc(callback_query: CallbackQuery, session: Any):
 
     builder = InlineKeyboardBuilder()
     builder.row(
-        InlineKeyboardButton(
-            text=PC_PC, callback_data=build_key_callback("windows_menu", record.get("client_id"), key_name)
-        )
+        InlineKeyboardButton(text=PC_PC, callback_data=build_key_callback("windows_menu", key.client_id, key.email))
     )
     builder.row(
-        InlineKeyboardButton(
-            text=PC_MACOS, callback_data=build_key_callback("macos_menu", record.get("client_id"), key_name)
-        )
+        InlineKeyboardButton(text=PC_MACOS, callback_data=build_key_callback("macos_menu", key.client_id, key.email))
     )
     builder.row(
-        InlineKeyboardButton(
-            text=BACK, callback_data=build_key_callback("connect_device", record.get("client_id"), key_name)
-        )
+        InlineKeyboardButton(text=BACK, callback_data=build_key_callback("connect_device", key.client_id, key.email))
     )
 
     await edit_or_send_message(
@@ -123,101 +106,37 @@ async def process_connect_pc(callback_query: CallbackQuery, session: Any):
     )
 
 
-@router.callback_query(F.data.startswith("windows_menu|"), flags={"popup": True})
-async def process_windows_menu(callback_query: CallbackQuery, session: Any):
-    key_ref = callback_query.data.split("|", 1)[1]
-    key_obj = await resolve_key(session, callback_query.from_user.id, key_ref)
-    key_name = key_obj.email if key_obj else key_ref
-    record = await get_key_details(session, key_name)
-    if (
-        key_obj is None
-        or not key_owned_by_user(record, callback_query.from_user.id)
-        or record.get("user_id") != key_obj.user_id
-        or record.get("client_id") != key_obj.client_id
-    ):
-        await callback_query.answer("Доступ запрещён.", show_alert=True)
+@router.callback_query(F.data.startswith(("windows_menu|", "macos_menu|")), flags={"popup": True})
+async def process_desktop_menu(callback_query: CallbackQuery, session: Any):
+    """Показывает инструкции подключения Windows или macOS."""
+    key = await resolve_callback_key(callback_query, session)
+    if key is None:
         return
-    key_link = await get_subscription_link(session, key_name)
-    if not key_link:
+    link = key.subscription_link
+    if not link:
         await callback_query.message.answer("❌ Ошибка: ключ не найден.")
         return
-
-    key_message_text = KEY_MESSAGE.format(key_link)
-    instruction_message = f"{key_message_text}{INSTRUCTION_PC}"
+    if callback_query.data.startswith("windows_menu|"):
+        download_label, download_url = DOWNLOAD_PC_BUTTON, DOWNLOAD_PC
+        import_label, prefix = CONNECT_WINDOWS_BUTTON, CONNECT_WINDOWS
+        instruction = INSTRUCTION_PC
+    else:
+        download_label, download_url = DOWNLOAD_MACOS_BUTTON, DOWNLOAD_MACOS
+        import_label, prefix = CONNECT_MACOS_BUTTON, CONNECT_MACOS
+        instruction = INSTRUCTION_MACOS
 
     builder = InlineKeyboardBuilder()
-    builder.row(InlineKeyboardButton(text=DOWNLOAD_PC_BUTTON, url=DOWNLOAD_PC))
-
-    if "happ://crypt" in key_link:
-        processed_link = urllib.parse.quote(key_link, safe="")
-        windows_url = f"{WEBHOOK_HOST}/?url={processed_link}"
-    else:
-        processed_link = key_link
-        windows_url = f"{CONNECT_WINDOWS}{processed_link}"
-
-    builder.row(InlineKeyboardButton(text=CONNECT_WINDOWS_BUTTON, url=windows_url))
+    builder.row(InlineKeyboardButton(text=download_label, url=download_url))
+    builder.row(InlineKeyboardButton(text=import_label, url=build_device_import_url(link, prefix, WEBHOOK_HOST)))
     support_btn = await build_support_button()
     if support_btn:
         builder.row(support_btn)
     builder.row(
-        InlineKeyboardButton(
-            text=BACK, callback_data=build_key_callback("connect_pc", record.get("client_id"), key_name)
-        )
+        InlineKeyboardButton(text=BACK, callback_data=build_key_callback("connect_pc", key.client_id, key.email))
     )
-
     await edit_or_send_message(
         target_message=callback_query.message,
-        text=instruction_message,
-        reply_markup=builder.as_markup(),
-        media_path=None,
-    )
-
-
-@router.callback_query(F.data.startswith("macos_menu|"), flags={"popup": True})
-async def process_macos_menu(callback_query: CallbackQuery, session: Any):
-    key_ref = callback_query.data.split("|", 1)[1]
-    key_obj = await resolve_key(session, callback_query.from_user.id, key_ref)
-    key_name = key_obj.email if key_obj else key_ref
-    record = await get_key_details(session, key_name)
-    if (
-        key_obj is None
-        or not key_owned_by_user(record, callback_query.from_user.id)
-        or record.get("user_id") != key_obj.user_id
-        or record.get("client_id") != key_obj.client_id
-    ):
-        await callback_query.answer("Доступ запрещён.", show_alert=True)
-        return
-    key_link = await get_subscription_link(session, key_name)
-    if not key_link:
-        await callback_query.message.answer("❌ Ошибка: ключ не найден.")
-        return
-
-    key_message_text = KEY_MESSAGE.format(key_link)
-    instruction_message = f"{key_message_text}{INSTRUCTION_MACOS}"
-
-    builder = InlineKeyboardBuilder()
-    builder.row(InlineKeyboardButton(text=DOWNLOAD_MACOS_BUTTON, url=DOWNLOAD_MACOS))
-
-    if "happ://crypt" in key_link:
-        processed_link = urllib.parse.quote(key_link, safe="")
-        macos_url = f"{WEBHOOK_HOST}/?url={processed_link}"
-    else:
-        processed_link = key_link
-        macos_url = f"{CONNECT_MACOS}{processed_link}"
-
-    builder.row(InlineKeyboardButton(text=CONNECT_MACOS_BUTTON, url=macos_url))
-    support_btn = await build_support_button()
-    if support_btn:
-        builder.row(support_btn)
-    builder.row(
-        InlineKeyboardButton(
-            text=BACK, callback_data=build_key_callback("connect_pc", record.get("client_id"), key_name)
-        )
-    )
-
-    await edit_or_send_message(
-        target_message=callback_query.message,
-        text=instruction_message,
+        text=f"{KEY_MESSAGE.format(link)}{instruction}",
         reply_markup=builder.as_markup(),
         media_path=None,
     )
@@ -225,58 +144,29 @@ async def process_macos_menu(callback_query: CallbackQuery, session: Any):
 
 @router.callback_query(F.data.startswith("connect_tv|"), flags={"popup": True})
 async def process_connect_tv(callback_query: CallbackQuery, session: Any):
-    key_ref = callback_query.data.split("|", 1)[1]
-    key_obj = await resolve_key(session, callback_query.from_user.id, key_ref)
-    key_name = key_obj.email if key_obj else key_ref
-
-    record = await get_key_details(session, key_name)
-    if (
-        key_obj is None
-        or not key_owned_by_user(record, callback_query.from_user.id)
-        or record.get("user_id") != key_obj.user_id
-        or record.get("client_id") != key_obj.client_id
-    ):
-        await callback_query.answer("Доступ запрещён.", show_alert=True)
+    key = await resolve_callback_key(callback_query, session)
+    if key is None:
         return
-    final_link = None
-    is_full_remnawave = False
-    use_webapp = False
-    is_remnawave_webapp = False
-
-    if record:
-        server_name = record.get("server_id")
-        final_link = record.get("key") or record.get("remnawave_link")
-
-        if server_name:
-            is_full_remnawave = await is_full_remnawave_cluster(server_name, session)
-
-        remnawave_webapp_enabled = bool(MODES_CONFIG.get("REMNAWAVE_WEBAPP_ENABLED", REMNAWAVE_WEBAPP))
-        happ_cryptolink_enabled = bool(MODES_CONFIG.get("HAPP_CRYPTOLINK_ENABLED", HAPP_CRYPTOLINK))
-
-        use_webapp = remnawave_webapp_enabled
-        if is_full_remnawave and final_link and remnawave_webapp_enabled and not happ_cryptolink_enabled:
-            use_webapp = await process_remnawave_webapp_override(
-                remnawave_webapp=remnawave_webapp_enabled,
-                final_link=final_link,
-                session=session,
-            )
-
-        is_remnawave_webapp = bool(is_full_remnawave and final_link and use_webapp and not happ_cryptolink_enabled)
-
+    final_link = key.key or key.remnawave_link
     if not final_link:
         await callback_query.answer("❌ Ссылка подписки не найдена", show_alert=True)
         return
-
-    back_callback = (
-        build_key_callback("view_key", record.get("client_id"), key_name)
-        if is_remnawave_webapp
-        else build_key_callback("connect_device", record.get("client_id"), key_name)
-    )
+    use_webapp = False
+    if (
+        key.server_id
+        and MODES_CONFIG.get("REMNAWAVE_WEBAPP_ENABLED", REMNAWAVE_WEBAPP)
+        and not MODES_CONFIG.get("HAPP_CRYPTOLINK_ENABLED", HAPP_CRYPTOLINK)
+        and await is_full_remnawave_cluster(key.server_id, session)
+    ):
+        use_webapp = await process_remnawave_webapp_override(
+            remnawave_webapp=True, final_link=final_link, session=session
+        )
+    back_callback = build_key_callback("view_key" if use_webapp else "connect_device", key.client_id, key.email)
 
     builder = InlineKeyboardBuilder()
     builder.row(
         InlineKeyboardButton(
-            text=TV_CONTINUE, callback_data=build_key_callback("continue_tv", record.get("client_id"), key_name)
+            text=TV_CONTINUE, callback_data=build_key_callback("continue_tv", key.client_id, key.email)
         )
     )
     builder.row(InlineKeyboardButton(text=BACK, callback_data=back_callback))
@@ -295,26 +185,18 @@ async def process_connect_tv(callback_query: CallbackQuery, session: Any):
 
 @router.callback_query(F.data.startswith("continue_tv|"), flags={"popup": True})
 async def process_continue_tv(callback_query: CallbackQuery, session: Any):
-    key_ref = callback_query.data.split("|", 1)[1]
-    key_obj = await resolve_key(session, callback_query.from_user.id, key_ref)
-    key_name = key_obj.email if key_obj else key_ref
-    record = await get_key_details(session, key_name)
-    if (
-        key_obj is None
-        or not key_owned_by_user(record, callback_query.from_user.id)
-        or record.get("user_id") != key_obj.user_id
-        or record.get("client_id") != key_obj.client_id
-    ):
-        await callback_query.answer("Доступ запрещён.", show_alert=True)
+    key = await resolve_callback_key(callback_query, session)
+    if key is None:
         return
-    key_link = await get_subscription_link(session, key_name)
+    key_link = key.key or key.remnawave_link
+    if not key_link:
+        await callback_query.answer("❌ Ссылка подписки не найдена", show_alert=True)
+        return
     message_text = SUBSCRIPTION_DETAILS_TEXT.format(subscription_link=key_link)
 
     builder = InlineKeyboardBuilder()
     builder.row(
-        InlineKeyboardButton(
-            text=BACK, callback_data=build_key_callback("connect_tv", record.get("client_id"), key_name)
-        )
+        InlineKeyboardButton(text=BACK, callback_data=build_key_callback("connect_tv", key.client_id, key.email))
     )
     builder.row(InlineKeyboardButton(text=MAIN_MENU, callback_data="profile"))
 
@@ -328,19 +210,10 @@ async def process_continue_tv(callback_query: CallbackQuery, session: Any):
 
 @router.callback_query(F.data.startswith("connect_router|"), flags={"popup": True})
 async def process_connect_router(callback_query: CallbackQuery, session: Any):
-    key_ref = callback_query.data.split("|", 1)[1]
-    key_obj = await resolve_key(session, callback_query.from_user.id, key_ref)
-    key_name = key_obj.email if key_obj else key_ref
-    record = await get_key_details(session, key_name)
-    if (
-        key_obj is None
-        or not key_owned_by_user(record, callback_query.from_user.id)
-        or record.get("user_id") != key_obj.user_id
-        or record.get("client_id") != key_obj.client_id
-    ):
-        await callback_query.answer("Доступ запрещён.", show_alert=True)
+    key = await resolve_callback_key(callback_query, session)
+    if key is None:
         return
-    key_link = await get_subscription_link(session, key_name)
+    key_link = key.subscription_link
     if not key_link:
         builder = InlineKeyboardBuilder()
         builder.row(InlineKeyboardButton(text=MAIN_MENU, callback_data="profile"))
@@ -355,9 +228,7 @@ async def process_connect_router(callback_query: CallbackQuery, session: Any):
     message_text = ROUTER_MESSAGE.format(subscription_link=key_link)
 
     builder = InlineKeyboardBuilder()
-    builder.row(
-        InlineKeyboardButton(text=BACK, callback_data=build_key_callback("view_key", record.get("client_id"), key_name))
-    )
+    builder.row(InlineKeyboardButton(text=BACK, callback_data=build_key_callback("view_key", key.client_id, key.email)))
 
     await edit_or_send_message(
         target_message=callback_query.message,

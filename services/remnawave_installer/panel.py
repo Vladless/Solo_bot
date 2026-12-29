@@ -1,19 +1,40 @@
 import asyncio
 import copy
 import ipaddress
+import re
 import uuid
 
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import AsyncExitStack, asynccontextmanager
 from typing import Any
 from urllib.parse import quote
 
 from .defaults import get_install_defaults as get_install_defaults
-from .types import NODE_VERSION, PANEL_VERSION, InstallError, InstallSpec
+from .profiles import reality_public_key
+from .types import NODE_VERSION, PANEL_MIN_VERSION, TCP_REALITY_TRANSPORTS, InstallError, InstallSpec
 
 
 Checkpoint = Callable[[dict], Awaitable[None]]
 _SQUAD_LOCKS: dict[tuple[str, str], asyncio.Lock] = {}
+
+
+def _route_artifacts(spec: InstallSpec, artifacts: dict) -> list[tuple[InstallSpec, dict]]:
+    """Сопоставляет направления с собственными артефактами."""
+    routes = spec.cascade_specs()
+    return [
+        (
+            route,
+            artifacts
+            if index == 0
+            else artifacts.setdefault("cascade_routes", {}).setdefault(route.exit_install_id, {}),
+        )
+        for index, route in enumerate(routes)
+    ]
+
+
+def _inbound_ids(spec: InstallSpec, artifacts: dict) -> list[str]:
+    """Возвращает собственные инбаунды активных направлений."""
+    return [_uuid(child.get("inbound_uuid"), "инбаунд") for _, child in _route_artifacts(spec, artifacts)]
 
 
 def _uuid(value: Any, label: str) -> str:
@@ -22,6 +43,179 @@ def _uuid(value: Any, label: str) -> str:
         return str(uuid.UUID(str(value)))
     except (ValueError, TypeError, AttributeError) as error:
         raise InstallError("panel", f"Панель вернула некорректный UUID: {label}") from error
+
+
+def _host_identity_matches(host: Any, expected: dict) -> bool:
+    """Сверяет адрес и привязку хоста независимо от оформления."""
+    if not isinstance(host, dict) or not isinstance(expected, dict):
+        return False
+    inbound, binding = host.get("inbound"), expected.get("inbound")
+    return bool(
+        isinstance(inbound, dict)
+        and isinstance(binding, dict)
+        and host.get("address") == expected.get("address")
+        and type(host.get("port")) is int
+        and host.get("port") == expected.get("port")
+        and all(
+            binding.get(key) and inbound.get(key) == binding[key]
+            for key in ("configProfileUuid", "configProfileInboundUuid")
+        )
+    )
+
+
+def _cdn_transport_matches(host: dict, expected: dict) -> bool:
+    """Сверяет фактические клиентские параметры проверенного CDN."""
+    fields = (
+        "address",
+        "port",
+        "inbound",
+        "nodes",
+        "sni",
+        "host",
+        "alpn",
+        "fingerprint",
+        "securityLayer",
+        "path",
+        "xhttpExtraParams",
+        "overrideSniFromAddress",
+        "keepSniBlank",
+    )
+    return all(host.get(key) == expected[key] for key in fields if key in expected)
+
+
+def _listens_on(inbound: dict, address: str) -> bool:
+    """Проверяет доступность нужного IP в настройках инбаунда."""
+    try:
+        listener = ipaddress.ip_address(inbound.get("listen", "::"))
+        target = ipaddress.ip_address(address)
+    except (ValueError, TypeError):
+        return False
+    if not listener.is_unspecified:
+        return listener == target
+    stream = inbound.get("streamSettings") or {}
+    if not isinstance(stream, dict):
+        return False
+    sockopt = stream.get("sockopt") or {}
+    if not isinstance(sockopt, dict):
+        return False
+    return target.version == 6 or sockopt.get("v6only") is not True
+
+
+def _validate_cascade_profile(profile: dict, target: dict, *, proxy_protocol: bool, step: str) -> None:
+    """Сверяет живой транспорт выхода с сохранёнными параметрами."""
+    config = profile.get("config") if isinstance(profile, dict) else None
+    configured = config.get("inbounds") if isinstance(config, dict) else None
+    metadata = profile.get("inbounds") if isinstance(profile, dict) else None
+    inbound = configured[0] if isinstance(configured, list) and len(configured) == 1 else None
+    stream = inbound.get("streamSettings") if isinstance(inbound, dict) else None
+    tcp = stream.get("rawSettings", stream.get("tcpSettings")) if isinstance(stream, dict) else None
+    reality = stream.get("realitySettings") if isinstance(stream, dict) else None
+    names = reality.get("serverNames") if isinstance(reality, dict) else None
+    short_ids = reality.get("shortIds") if isinstance(reality, dict) else None
+    try:
+        public_key = reality_public_key(reality.get("privateKey")) if isinstance(reality, dict) else None
+    except (ValueError, TypeError):
+        public_key = None
+    if (
+        not isinstance(profile, dict)
+        or profile.get("uuid") != target.get("profile_uuid")
+        or not isinstance(metadata, list)
+        or len(metadata) != 1
+        or not isinstance(metadata[0], dict)
+        or metadata[0].get("uuid") != target.get("inbound_uuid")
+        or metadata[0].get("profileUuid") != target.get("profile_uuid")
+        or not isinstance(inbound, dict)
+        or metadata[0].get("tag") != inbound.get("tag")
+        or target.get("inbound_tag")
+        and inbound.get("tag") != target["inbound_tag"]
+        or inbound.get("protocol") != "vless"
+        or inbound.get("port") != target.get("port")
+        or not _listens_on(inbound, target.get("address"))
+        or not isinstance(stream, dict)
+        or stream.get("network") not in {"tcp", "raw"}
+        or stream.get("security") != "reality"
+        or proxy_protocol
+        and (not isinstance(tcp, dict) or tcp.get("acceptProxyProtocol") is not True)
+        or not proxy_protocol
+        and isinstance(tcp, dict)
+        and tcp.get("acceptProxyProtocol") is True
+        or not isinstance(names, list)
+        or target.get("server_name") not in names
+        or not isinstance(short_ids, list)
+        or not target.get("short_id")
+        or target["short_id"] not in short_ids
+        or not public_key
+        or public_key != target.get("public_key")
+    ):
+        raise InstallError(
+            step,
+            "Профиль выхода HAProxy не подтвердил TCP Reality и PROXY protocol"
+            if proxy_protocol
+            else "Профиль выхода каскада изменён вне установщика; проверьте адрес, порт и параметры Reality",
+            retryable=False,
+        )
+
+
+def _node_online(node: dict) -> bool:
+    """Подтверждает готовность ноды получать конфигурацию и пользователей."""
+    versions = node.get("versions") or {}
+    return bool(
+        isinstance(versions, dict)
+        and node.get("isConnected") is True
+        and node.get("isDisabled") is False
+        and node.get("isConnecting") is False
+        and versions.get("node") == NODE_VERSION
+        and versions.get("xray")
+    )
+
+
+def _node_version(value: Any) -> str | None:
+    """Ограничивает диагностику безопасным номером версии."""
+    if not isinstance(value, str) or len(value) > 64:
+        return None
+    match = re.fullmatch(r"v?([0-9]+(?:\.[0-9]+){1,3})(?:[-+][A-Za-z0-9][A-Za-z0-9._+-]{0,32})?", value)
+    return match[1] if match else None
+
+
+def _node_failure(node: dict) -> str:
+    """Классифицирует ошибку панели без раскрытия её текста."""
+    if _node_online(node):
+        return "none"
+    if node.get("isDisabled") is True:
+        return "disabled"
+    if node.get("isConnecting") is True:
+        return "connecting"
+    status = node.get("lastStatusMessage")
+    status = status[:4096].lower() if isinstance(status, str) else ""
+    for failure, patterns in (
+        ("timeout", (r"timed?\s*out", r"timeout", r"etimedout")),
+        ("connection_refused", (r"econnrefused", r"connection refused")),
+        ("no_route", (r"no route", r"network.*unreachable", r"host.*unreachable", r"ehostunreach", r"enetunreach")),
+        ("tls", (r"certificate", r"\btls\b", r"\bssl\b", r"handshake")),
+        (
+            "authentication",
+            (
+                r"unauthori[sz]ed",
+                r"authentication",
+                r"forbidden",
+                r"invalid.*secret",
+                r"\b(?:http|status(?: code)?)\s*[:=]?\s*(?:401|403)\b",
+            ),
+        ),
+        (
+            "xray_configuration",
+            (r"xray.*(?:error|failed|invalid|config)", r"(?:failed|invalid).*config", r"failed.*xray", r"xray_core"),
+        ),
+    ):
+        if any(re.search(pattern, status) for pattern in patterns):
+            return failure
+    versions = node.get("versions")
+    if node.get("isConnected") is True and isinstance(versions, dict):
+        if versions.get("node") != NODE_VERSION:
+            return "node_version_mismatch"
+        if not versions.get("xray"):
+            return "xray_not_running"
+    return "not_connected"
 
 
 def _approved_specs(artifacts: dict, previous_spec: InstallSpec, spec: InstallSpec) -> list[InstallSpec]:
@@ -126,6 +320,65 @@ class InstallerPanel:
         if callback:
             await callback(artifacts)
 
+    @asynccontextmanager
+    async def probe_access(
+        self, inbound_uuid: str, artifacts: dict, checkpoint: Checkpoint | None = None
+    ) -> AsyncIterator[dict[str, str]]:
+        """Ограничивает проверочный доступ одним инбаундом."""
+        from .probe_access import managed_probe_access
+
+        async with managed_probe_access(self, inbound_uuid, artifacts, checkpoint) as access:
+            yield access
+
+    @asynccontextmanager
+    async def _route_scope(self, artifacts: dict, child: dict):
+        """Сохраняет направление внутри общей установки."""
+        if child is artifacts:
+            yield artifacts
+            return
+        callback = self.checkpoint
+        shared = {"install_id": artifacts.get("install_id"), "profile_uuid": artifacts.get("profile_uuid")}
+        scoped = {**shared, **child}
+
+        async def save(value):
+            child.update({key: item for key, item in value.items() if key not in shared})
+            if callback:
+                await callback(artifacts)
+
+        self.checkpoint = save
+        try:
+            yield scoped
+        finally:
+            child.update({key: item for key, item in scoped.items() if key not in shared})
+            self.checkpoint = callback
+
+    @staticmethod
+    def _bind_inbounds(spec: InstallSpec, artifacts: dict, profile: dict, config: dict) -> None:
+        """Подтверждает UUID собственных инбаундов по тегам."""
+        metadata = profile.get("inbounds")
+        configured = config.get("inbounds")
+        if not isinstance(metadata, list) or not isinstance(configured, list) or len(metadata) != len(configured):
+            raise InstallError("panel_profile", "Панель не вернула все инбаунды профиля")
+        tags = [item.get("tag") for item in configured if isinstance(item, dict)]
+        if (
+            len(tags) != len(configured)
+            or len(set(tags)) != len(tags)
+            or not all(isinstance(tag, str) and tag for tag in tags)
+        ):
+            raise InstallError("panel_profile", "Теги инбаундов профиля некорректны", retryable=False)
+        if len(tags) != len(spec.cascade_specs()):
+            raise InstallError("panel_profile", "Состав профиля не соответствует направлениям", retryable=False)
+        for (_, child), tag in zip(_route_artifacts(spec, artifacts), tags, strict=True):
+            matches = [item for item in metadata if isinstance(item, dict) and item.get("tag") == tag]
+            if len(matches) != 1 or matches[0].get("profileUuid") != profile.get("uuid"):
+                raise InstallError("panel_profile", "Инбаунд профиля не определён однозначно")
+            identifier = _uuid(matches[0].get("uuid"), "инбаунд")
+            if child.get("inbound_uuid") and child["inbound_uuid"] != identifier:
+                raise InstallError("panel_profile", "UUID сохранённого инбаунда изменился", retryable=False)
+            if child.get("inbound_tag") and child["inbound_tag"] != tag:
+                raise InstallError("panel_profile", "Тег сохранённого инбаунда изменился", retryable=False)
+            child.update(inbound_uuid=identifier, inbound_tag=tag)
+
     @staticmethod
     def _update_intents(artifacts: dict, kind: str, identifier: str) -> list[dict]:
         """Возвращает сохранённые разрешённые записи одного объекта."""
@@ -157,17 +410,25 @@ class InstallerPanel:
         except (ValueError, TypeError) as error:
             raise InstallError("panel", "Панель вернула некорректный JSON") from error
         if not isinstance(payload, dict) or "response" not in payload:
-            raise InstallError("panel", "Ответ панели не соответствует контракту 3.2.1")
+            raise InstallError("panel", "Ответ панели Remnawave имеет некорректный формат")
         return payload["response"]
 
     async def ensure_version(self) -> str:
-        """Проверяет точную поддерживаемую версию панели."""
+        """Проверяет минимальную поддерживаемую версию панели."""
         payload = await self._call("GET", "/system/metadata")
         version = payload.get("version") if isinstance(payload, dict) else None
-        if version != PANEL_VERSION:
-            raise InstallError(
-                "panel", f"Для установки поддерживается только Remnawave {PANEL_VERSION}", retryable=False
-            )
+        version_text = version.strip() if isinstance(version, str) and len(version) <= 128 else ""
+        parsed = re.fullmatch(
+            r"v?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)"
+            r"(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?"
+            r"(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?",
+            version_text,
+        )
+        if parsed is None:
+            raise InstallError("panel", "Панель вернула некорректную версию Remnawave", retryable=False)
+        if tuple(int(part) for part in parsed.groups()) < PANEL_MIN_VERSION:
+            minimum = ".".join(str(part) for part in PANEL_MIN_VERSION)
+            raise InstallError("panel", f"Для установки поддерживается Remnawave {minimum} и новее", retryable=False)
         self._version_checked = True
         return version
 
@@ -210,8 +471,8 @@ class InstallerPanel:
         """Создаёт собственный профиль и сохраняет UUID инбаунда."""
         await self._ready()
         inbounds = config.get("inbounds")
-        if not isinstance(inbounds, list) or len(inbounds) != 1 or not isinstance(inbounds[0], dict):
-            raise InstallError("panel_profile", "Профиль установки должен содержать один инбаунд", retryable=False)
+        if not isinstance(inbounds, list) or not inbounds or any(not isinstance(item, dict) for item in inbounds):
+            raise InstallError("panel_profile", "Профиль установки должен содержать инбаунды", retryable=False)
         tag = inbounds[0].get("tag")
         if not isinstance(tag, str) or not tag:
             raise InstallError("panel_profile", "У инбаунда отсутствует тег", retryable=False)
@@ -244,23 +505,12 @@ class InstallerPanel:
         if profile.get("config") != config:
             raise InstallError("panel_profile", "Конфигурация своего профиля изменена вне установщика", retryable=False)
         profile_uuid = _uuid(profile.get("uuid"), "профиль")
-        raw_inbounds = profile.get("inbounds")
-        if not isinstance(raw_inbounds, list):
-            raise InstallError("panel_profile", "Панель не вернула инбаунды профиля")
-        matches = [item for item in raw_inbounds if isinstance(item, dict) and item.get("tag") == tag]
-        if len(matches) != 1:
-            raise InstallError("panel_profile", "Инбаунд созданного профиля не определён однозначно")
-        inbound = matches[0]
-        inbound_uuid = _uuid(inbound.get("uuid"), "инбаунд")
-        if inbound.get("profileUuid") != profile_uuid:
-            raise InstallError("panel_profile", "Инбаунд принадлежит другому профилю", retryable=False)
-        if artifacts.get("inbound_uuid") and artifacts["inbound_uuid"] != inbound_uuid:
-            raise InstallError("panel_profile", "UUID сохранённого инбаунда изменился", retryable=False)
-        artifacts.update(profile_uuid=profile_uuid, inbound_uuid=inbound_uuid, inbound_tag=tag)
+        self._bind_inbounds(spec, artifacts, profile, config)
+        artifacts["profile_uuid"] = profile_uuid
         artifacts["profile_config"] = copy.deepcopy(config)
         artifacts["xhttp_extra"] = inbounds[0].get("streamSettings", {}).get("xhttpSettings", {}).get("extra", {})
         await self._save(artifacts)
-        return {"profile_uuid": profile_uuid, "inbound_uuid": inbound_uuid}
+        return {"profile_uuid": profile_uuid, "inbound_uuid": artifacts["inbound_uuid"]}
 
     async def update_profile(
         self, spec: InstallSpec, artifacts: dict, config: dict, *, previous_spec: InstallSpec | None = None
@@ -280,10 +530,10 @@ class InstallerPanel:
             or saved.get("uuid") != profile_uuid
             or saved.get("name") not in approved_names
             or not isinstance(configured, list)
-            or len(configured) != 1
-            or not isinstance(configured[0], dict)
+            or not configured
+            or any(not isinstance(item, dict) for item in configured)
             or not isinstance(saved.get("inbounds"), list)
-            or len(saved["inbounds"]) != 1
+            or not saved["inbounds"]
         ):
             raise InstallError("panel_profile", "Обновление чужого или изменённого профиля запрещено", retryable=False)
         matches = [
@@ -303,8 +553,32 @@ class InstallerPanel:
             raise InstallError(
                 "panel_profile", "Профиль изменён вне установщика; обновление остановлено", retryable=False
             )
+        previous_inbounds = (saved.get("config") or {}).get("inbounds")
+        previous_tags = [item.get("tag") for item in previous_inbounds or [] if isinstance(item, dict)]
+        owned = [
+            artifacts,
+            *(artifacts.get("cascade_routes") or {}).values(),
+            *artifacts.get("retired_cascade_routes", []),
+        ]
+        identifiers = {}
+        for item in owned:
+            if item.get("inbound_tag") and item.get("inbound_uuid"):
+                identifiers.setdefault(item["inbound_tag"], set()).add(item["inbound_uuid"])
+        if (
+            not isinstance(previous_inbounds, list)
+            or len(previous_tags) != len(saved["inbounds"])
+            or set(previous_tags) != {item.get("tag") for item in saved["inbounds"] if isinstance(item, dict)}
+            or any(
+                not isinstance(item, dict)
+                or item.get("profileUuid") != profile_uuid
+                or (identifiers.get(item.get("tag")) and item.get("uuid") not in identifiers[item["tag"]])
+                for item in saved["inbounds"]
+            )
+        ):
+            raise InstallError("panel_profile", "Состав собственного профиля изменён вне установщика", retryable=False)
         body = {"uuid": profile_uuid, "name": spec.profile_name, "config": config}
         if saved.get("name") == spec.profile_name and saved.get("config") == config:
+            self._bind_inbounds(spec, artifacts, saved, config)
             artifacts.update(inbound_tag=tag, profile_config=config)
             await self._record_update(artifacts, "profile", profile_uuid, body)
             return {"profile_uuid": profile_uuid, "inbound_uuid": inbound_uuid}
@@ -329,6 +603,7 @@ class InstallerPanel:
             or updated.get("config") != config
         ):
             raise InstallError("panel_profile", "Обновление собственного профиля не подтверждено")
+        self._bind_inbounds(spec, artifacts, updated, config)
         artifacts.update(inbound_tag=tag, profile_config=config)
         await self._record_update(artifacts, "profile", profile_uuid, body)
         return {"profile_uuid": profile_uuid, "inbound_uuid": inbound_uuid}
@@ -349,8 +624,27 @@ class InstallerPanel:
             raise InstallError("panel_node", "Параметры ноды не относятся к подтверждённому изменению", retryable=False)
         actual = copy.copy(spec)
         actual.name, actual.address, actual.node_port = node["name"], node["address"], node["port"]
-        self._validate_node(actual, artifacts, node)
+        profile = node.get("configProfile") or {}
+        current_ids = [item.get("uuid") for item in profile.get("activeInbounds", []) if isinstance(item, dict)]
+        known_ids = {artifacts.get("inbound_uuid")}
+        known_ids.update(item.get("inbound_uuid") for item in (artifacts.get("cascade_routes") or {}).values())
+        known_ids.update(item.get("inbound_uuid") for item in artifacts.get("retired_cascade_routes", []))
+        if (
+            profile.get("activeConfigProfileUuid") != artifacts.get("profile_uuid")
+            or not current_ids
+            or len(current_ids) != len(profile.get("activeInbounds", []))
+            or len(set(current_ids)) != len(current_ids)
+            or artifacts.get("inbound_uuid") not in current_ids
+            or any(identifier not in known_ids for identifier in current_ids)
+        ):
+            raise InstallError("panel_node", "Состав инбаундов ноды изменён вне установщика", retryable=False)
+        desired_profile = {
+            "activeConfigProfileUuid": artifacts["profile_uuid"],
+            "activeInbounds": _inbound_ids(spec, artifacts),
+        }
         body = {"uuid": node_uuid, "name": spec.name, "address": spec.address, "port": spec.node_port}
+        if set(current_ids) != set(desired_profile["activeInbounds"]):
+            body["configProfile"] = desired_profile
         if any(node.get(key) != value for key, value in body.items()):
             before = {key: node[key] for key in body}
             await self._record_update(artifacts, "node", node_uuid, before, body)
@@ -363,7 +657,7 @@ class InstallerPanel:
         """Создаёт только собственную ноду панели."""
         await self._ready()
         profile_uuid = _uuid(artifacts.get("profile_uuid"), "профиль")
-        inbound_uuid = _uuid(artifacts.get("inbound_uuid"), "инбаунд")
+        inbound_uuids = _inbound_ids(spec, artifacts)
         if artifacts.get("node_uuid"):
             node = await self._call("GET", f"/nodes/{_uuid(artifacts['node_uuid'], 'нода')}")
         else:
@@ -396,7 +690,7 @@ class InstallerPanel:
                         "name": spec.name,
                         "address": spec.address,
                         "port": spec.node_port,
-                        "configProfile": {"activeConfigProfileUuid": profile_uuid, "activeInbounds": [inbound_uuid]},
+                        "configProfile": {"activeConfigProfileUuid": profile_uuid, "activeInbounds": inbound_uuids},
                     },
                 )
             if not isinstance(node, dict):
@@ -407,7 +701,7 @@ class InstallerPanel:
         return {"node_uuid": artifacts["node_uuid"]}
 
     @staticmethod
-    def _validate_node(spec: InstallSpec, artifacts: dict, node: Any) -> None:
+    def _validate_node(spec: InstallSpec, artifacts: dict, node: Any, *, check_name: bool = True) -> None:
         """Проверяет принадлежность ноды текущей установке."""
         if not isinstance(node, dict):
             raise InstallError("panel_node", "Панель не вернула ноду")
@@ -416,32 +710,59 @@ class InstallerPanel:
         ids = [item.get("uuid") for item in inbounds if isinstance(item, dict)]
         if (
             node.get("uuid") != artifacts.get("node_uuid")
-            or node.get("name") != spec.name
+            or check_name
+            and node.get("name") != spec.name
             or node.get("address") != spec.address
             or node.get("port") != spec.node_port
             or profile.get("activeConfigProfileUuid") != artifacts.get("profile_uuid")
-            or ids != [artifacts.get("inbound_uuid")]
+            or len(ids) != len(inbounds)
+            or len(set(ids)) != len(ids)
+            or set(ids) != set(_inbound_ids(spec, artifacts))
         ):
             raise InstallError("panel_node", "Сохранённая нода не соответствует задаче", retryable=False)
 
     async def ensure_host(self, spec: InstallSpec, artifacts: dict) -> dict:
         """Публикует хост после готовности транспорта."""
+        if spec.cascade_routes:
+            for route, child in _route_artifacts(spec, artifacts):
+                async with self._route_scope(artifacts, child) as scoped:
+                    await self.ensure_host(route, scoped)
+            return {"host_uuid": artifacts["host_uuid"]} if artifacts.get("host_uuid") else {}
         await self._ready()
-        if not spec.publish_host or spec.role == "exit":
+        if not spec.publish_host or spec.role in {"exit", "haproxy_exit"}:
+            return {}
+        if not artifacts.get("host_uuid") and (artifacts.get("host_recovery") or {}).get("status") in {
+            "missing",
+            "ambiguous",
+            "changed",
+            "unavailable",
+        }:
             return {}
         cdn = spec.transport.startswith("cdn_")
         if cdn and not artifacts.get("cloud", {}).get("ready"):
             raise InstallError("panel_host", "CDN ещё не готов к публикации")
+        if spec.transport == "cdn_yandex_v2":
+            from .cdn_probe import verification_current
+
+            if not verification_current(spec, artifacts):
+                raise InstallError("panel_host", "Сначала подтвердите клиентское подключение через Яндекс CDN 2")
         body = self._host_body(spec, artifacts)
         address = body["address"]
+        created = False
         if artifacts.get("host_uuid"):
             host = await self._call("GET", f"/hosts/{_uuid(artifacts['host_uuid'], 'хост')}")
         else:
             hosts = await self._call("GET", "/hosts")
             if not isinstance(hosts, list) or any(not isinstance(item, dict) for item in hosts):
                 raise InstallError("panel_host", "Панель вернула некорректный список хостов")
-            collisions = [host for host in hosts if host.get("address") == address and host.get("port") == body["port"]]
-            owned = [host for host in collisions if all(host.get(key) == value for key, value in body.items())]
+            collisions = [
+                host
+                for host in hosts
+                if host.get("address") == address
+                and host.get("port") == body["port"]
+                and (spec.transport != "cdn_yandex_v2" or host.get("sni") == body["sni"])
+            ]
+            owned = [host for host in collisions if _host_identity_matches(host, body)]
             if len(owned) == 1:
                 host = owned[0]
             elif collisions:
@@ -449,88 +770,262 @@ class InstallerPanel:
             else:
                 await self._save(artifacts)
                 host = await self._call("POST", "/hosts", body)
+                created = True
             if not isinstance(host, dict):
                 raise InstallError("panel_host", "Панель не вернула созданный хост")
             artifacts["host_uuid"] = _uuid(host.get("uuid"), "хост")
             await self._save(artifacts)
-        if not isinstance(host, dict) or any(host.get(key) != value for key, value in body.items()):
+        if (
+            not isinstance(host, dict)
+            or host.get("uuid") != artifacts.get("host_uuid")
+            or not _host_identity_matches(host, body)
+            or created
+            and any(host.get(key) != value for key, value in body.items())
+        ):
             raise InstallError("panel_host", "Сохранённый хост не соответствует задаче", retryable=False)
+        if spec.transport == "cdn_yandex_v2" and not _cdn_transport_matches(host, body):
+            raise InstallError(
+                "panel_host", "Параметры хоста CDN изменены: клиентское подключение не подтверждено", retryable=False
+            )
+        artifacts["host_snapshot"] = copy.deepcopy(host)
+        if artifacts.get("host_recovery"):
+            artifacts["host_recovery"] = {"status": "bound", "expected": body}
+        await self._save(artifacts)
         return {"host_uuid": artifacts["host_uuid"]}
 
     @staticmethod
     def _host_body(spec: InstallSpec, artifacts: dict) -> dict:
         """Собирает управляемые поля хоста панели."""
+        target = artifacts
+        if spec.role == "haproxy_entry":
+            targets = [artifacts.get("haproxy"), *(artifacts.get("haproxy_targets") or [])]
+            target = next(
+                (
+                    item
+                    for item in targets
+                    if isinstance(item, dict) and item.get("exit_install_id") == spec.exit_install_id
+                ),
+                None,
+            )
+            if target is None or target.get("panel_ref") != spec.panel_ref:
+                raise InstallError(
+                    "panel_host", "Не подтверждена выходная нода HAProxy на выбранной панели", retryable=False
+                )
         cdn = spec.transport.startswith("cdn_")
-        address = spec.cdn_domain if cdn else spec.domain if spec.transport == "vless_tcp_selfsteal" else spec.address
+        endpoint = spec.cdn_domain
+        if spec.transport == "cdn_yandex_v2":
+            from .types import _domain
+
+            cloud = artifacts.get("cloud") or {}
+            snapshot = artifacts.get("host_snapshot") or {}
+            saved_endpoint = (
+                cloud.get("cname_target")
+                if cloud.get("domain") == spec.cdn_domain
+                else snapshot.get("address")
+                if snapshot.get("sni") == spec.cdn_domain
+                else ""
+            )
+            try:
+                endpoint = _domain(saved_endpoint or "")
+            except ValueError:
+                raise InstallError("panel_host", "Не сохранён служебный адрес Яндекс CDN 2") from None
+        address = (
+            spec.address
+            if spec.role == "haproxy_entry"
+            else endpoint
+            if cdn
+            else spec.domain
+            if spec.transport == "vless_tcp_selfsteal"
+            else spec.address
+        )
         body = {
             "remark": spec.host_remark,
             "address": address,
             "port": 443 if cdn else spec.client_port,
-            "isDisabled": not spec.publish_host or spec.role == "exit",
+            "isDisabled": not spec.publish_host or spec.role in {"exit", "haproxy_exit"},
             "inbound": {
-                "configProfileUuid": _uuid(artifacts.get("profile_uuid"), "профиль"),
-                "configProfileInboundUuid": _uuid(artifacts.get("inbound_uuid"), "инбаунд"),
+                "configProfileUuid": _uuid(target.get("profile_uuid"), "профиль"),
+                "configProfileInboundUuid": _uuid(target.get("inbound_uuid"), "инбаунд"),
             },
         }
-        if cdn:
+        if spec.role == "haproxy_entry":
+            body.update(sni=target.get("reality_domain") or spec.reality_server_name(), fingerprint="firefox")
+        elif cdn:
             body.update(
                 path=artifacts.get("xhttp_path"),
-                sni=address,
-                host=address,
+                sni=spec.cdn_domain,
+                host=spec.cdn_domain,
                 alpn="h2" if spec.transport == "cdn_vk" else "h2,http/1.1",
                 fingerprint="firefox",
                 securityLayer="TLS",
                 xhttpExtraParams=artifacts.get("xhttp_extra", {}),
             )
+            if spec.transport == "cdn_yandex_v2":
+                body["nodes"] = [_uuid(artifacts.get("node_uuid"), "нода CDN")]
+                body.update(overrideSniFromAddress=False, keepSniBlank=False)
+        elif spec.transport == "hysteria2":
+            body.update(sni=spec.domain, alpn="h3", securityLayer="TLS")
         return body
 
     async def update_host(self, previous_spec: InstallSpec, spec: InstallSpec, artifacts: dict) -> dict:
         """Изменяет или отключает собственный хост без дубликатов."""
+        if spec.cascade_routes:
+            previous = {route.exit_install_id: route for route in previous_spec.cascade_specs()}
+            for index, (route, child) in enumerate(_route_artifacts(spec, artifacts)):
+                before = previous_spec.cascade_specs()[0] if index == 0 else previous.get(route.exit_install_id, route)
+                async with self._route_scope(artifacts, child) as scoped:
+                    await self.update_host(before, route, scoped)
+            return {"host_uuid": artifacts["host_uuid"]} if artifacts.get("host_uuid") else {}
         await self._ready()
+        previous = self._host_body(previous_spec, artifacts)
+        if previous_spec.transport == "cdn_yandex_v2":
+            saved = artifacts.get("host_snapshot") or {}
+            if saved.get("uuid") == artifacts.get("host_uuid") and saved.get("inbound") == previous["inbound"]:
+                previous = {**previous, **{key: copy.deepcopy(saved[key]) for key in previous if key in saved}}
+        desired = self._host_body(spec, artifacts)
+        if not artifacts.get("host_uuid") and (artifacts.get("host_recovery") or {}).get("status") in {
+            "missing",
+            "ambiguous",
+            "changed",
+            "unavailable",
+        }:
+            if previous == desired:
+                return {}
+            raise InstallError(
+                "panel_host",
+                "Хост подписки не привязан к этому направлению. Проверьте его в панели перед изменением публикации",
+                retryable=False,
+            )
         if not artifacts.get("host_uuid"):
-            return await self.ensure_host(spec, artifacts)
+            hosts = await self._call("GET", "/hosts")
+            if not isinstance(hosts, list) or any(not isinstance(item, dict) for item in hosts):
+                raise InstallError("panel_host", "Панель вернула некорректный список хостов")
+            collisions = [
+                item
+                for item in hosts
+                if any(
+                    item.get("address") == body["address"]
+                    and item.get("port") == body["port"]
+                    and (candidate.transport != "cdn_yandex_v2" or item.get("sni") == body.get("sni"))
+                    for body, candidate in ((previous, previous_spec), (desired, spec))
+                )
+            ]
+            owned = [
+                item for item in collisions if any(_host_identity_matches(item, body) for body in (previous, desired))
+            ]
+            if len(owned) == 1:
+                artifacts["host_uuid"] = _uuid(owned[0].get("uuid"), "хост")
+                await self._save(artifacts)
+            elif collisions:
+                raise InstallError("panel_host", "Адрес хоста занят изменённым или чужим хостом", retryable=False)
+            elif not spec.publish_host:
+                return {}
+            else:
+                return await self.ensure_host(spec, artifacts)
         host_uuid = _uuid(artifacts["host_uuid"], "хост")
         host = await self._call("GET", f"/hosts/{host_uuid}")
-        previous = self._host_body(previous_spec, artifacts)
-        desired = self._host_body(spec, artifacts)
-        previous.pop("xhttpExtraParams", None)
         approved = [self._host_body(item, artifacts) for item in _approved_specs(artifacts, previous_spec, spec)]
-        for body in approved:
-            body.pop("xhttpExtraParams", None)
         approved.extend(self._update_intents(artifacts, "host", host_uuid))
         if (
             not isinstance(host, dict)
             or host.get("uuid") != host_uuid
-            or host.get("inbound") != desired["inbound"]
-            or not any(
-                all(host.get(key) == value for key, value in body.items()) for body in (previous, desired, *approved)
-            )
+            or not any(_host_identity_matches(host, body) for body in (previous, desired, *approved))
         ):
             raise InstallError("panel_host", "Обновление чужого или изменённого хоста запрещено", retryable=False)
+        if previous_spec.transport == "cdn_yandex_v2" and not any(
+            _cdn_transport_matches(host, body) for body in (previous, desired)
+        ):
+            raise InstallError("panel_host", "Клиентские параметры хоста CDN изменены вне установщика", retryable=False)
         if spec.publish_host and spec.transport.startswith("cdn_"):
             cloud = artifacts.get("cloud") or {}
             if not cloud.get("ready") or cloud.get("domain") != spec.cdn_domain:
                 raise InstallError("panel_host", "Новый CDN ещё не готов к публикации")
-        if previous_spec.transport.startswith("cdn_") and not spec.transport.startswith("cdn_"):
-            desired.update(
-                path=None,
-                sni=None,
-                host=None,
-                alpn=None,
-                fingerprint=None,
-                securityLayer="DEFAULT",
-                xhttpExtraParams=None,
-            )
+            if spec.transport == "cdn_yandex_v2":
+                from .cdn_probe import verification_current
+
+                if not verification_current(spec, artifacts):
+                    raise InstallError("panel_host", "Клиентская проверка Яндекс CDN 2 ещё не подтверждена")
+        reset_transport = previous_spec.transport != spec.transport and (
+            previous_spec.transport.startswith("cdn_") or previous_spec.transport == "hysteria2"
+        )
+        reset_fields = {
+            "path": None,
+            "sni": None,
+            "host": None,
+            "alpn": None,
+            "fingerprint": None,
+            "securityLayer": "DEFAULT",
+            "xhttpExtraParams": None,
+        }
+        if reset_transport:
+            desired = {
+                **reset_fields,
+                **desired,
+            }
+        desired = {
+            key: value if previous.get(key) != value or reset_transport and key in reset_fields else host[key]
+            for key, value in desired.items()
+            if previous.get(key) != value or reset_transport and key in reset_fields or key in host
+        }
         if any(host.get(key) != value for key, value in desired.items()):
             await self._record_update(artifacts, "host", host_uuid, {key: host.get(key) for key in desired}, desired)
             host = await self._call("PATCH", "/hosts", {"uuid": host_uuid, **desired})
         if not isinstance(host, dict) or any(host.get(key) != value for key, value in desired.items()):
             raise InstallError("panel_host", "Изменение хоста не подтверждено панелью")
+        if spec.transport == "cdn_yandex_v2" and not _cdn_transport_matches(host, self._host_body(spec, artifacts)):
+            raise InstallError("panel_host", "Панель не подтвердила проверенные клиентские параметры CDN")
+        artifacts["host_snapshot"] = copy.deepcopy(host)
+        if artifacts.get("host_recovery"):
+            artifacts["host_recovery"] = {"status": "bound", "expected": self._host_body(spec, artifacts)}
         await self._record_update(artifacts, "host", host_uuid, desired)
         return {"host_uuid": host_uuid}
 
+    async def retire_host(self, spec: InstallSpec, artifacts: dict) -> None:
+        """Удаляет подтверждённый хост снятого направления."""
+        from .panel_cleanup import _delete
+
+        await self._ready()
+        identifier = artifacts.get("host_uuid")
+        if artifacts.get("host_removed") and not identifier:
+            return
+        if identifier:
+            host = await self._call("GET", f"/hosts/{_uuid(identifier, 'хост')}", missing=True)
+            if host is None:
+                artifacts["host_removed"] = True
+                await self._save(artifacts)
+                return
+            if artifacts.get("host_removed"):
+                raise InstallError("panel_host", "Удалённый хост направления появился снова", retryable=False)
+        disabled = copy.copy(spec)
+        disabled.publish_host = False
+        await self.update_host(spec, disabled, artifacts)
+        if artifacts.get("host_uuid"):
+            await _delete(self, f"/hosts/{_uuid(artifacts['host_uuid'], 'хост')}")
+        artifacts["host_removed"] = True
+        await self._save(artifacts)
+
     async def move_to_squad(self, previous_spec: InstallSpec, spec: InstallSpec, artifacts: dict) -> None:
         """Переносит свой инбаунд между сквадами, сохраняя остальные."""
+        if spec.cascade_routes or previous_spec.cascade_routes:
+            previous = {route.exit_install_id: route for route in previous_spec.cascade_specs()}
+            active = set()
+            for index, (route, child) in enumerate(_route_artifacts(spec, artifacts)):
+                active.add(child.get("inbound_uuid"))
+                before = previous_spec.cascade_specs()[0] if index == 0 else previous.get(route.exit_install_id, route)
+                async with self._route_scope(artifacts, child) as scoped:
+                    await self.move_to_squad(before, route, scoped)
+            for child in artifacts.get("retired_cascade_routes", []):
+                identifier = child.get("exit_install_id")
+                if identifier not in previous or child.get("inbound_uuid") in active or not child.get("inbound_uuid"):
+                    continue
+                detached = copy.copy(previous[identifier])
+                detached.squad_uuid = None
+                async with self._route_scope(artifacts, child) as scoped:
+                    await self.move_to_squad(previous[identifier], detached, scoped)
+            return
+        if spec.role == "haproxy_entry":
+            await self.add_to_squad(spec, artifacts)
+            return
         await self._ready()
         if previous_spec.panel_ref != spec.panel_ref:
             raise InstallError("panel_squad", "Перенос между панелями требует отдельной миграции", retryable=False)
@@ -580,7 +1075,33 @@ class InstallerPanel:
 
     async def add_to_squad(self, spec: InstallSpec, artifacts: dict) -> None:
         """Дополняет выбранный сквад, сохраняя его инбаунды."""
+        if spec.cascade_routes:
+            for route, child in _route_artifacts(spec, artifacts):
+                async with self._route_scope(artifacts, child) as scoped:
+                    await self.add_to_squad(route, scoped)
+            return
         await self._ready()
+        if spec.role == "haproxy_entry":
+            target = artifacts.get("haproxy") or {}
+            if target.get("exit_install_id") != spec.exit_install_id or target.get("panel_ref") != spec.panel_ref:
+                raise InstallError("panel_squad", "Выход HAProxy изменился; проверьте связь каскада", retryable=False)
+            if not spec.squad_uuid or spec.squad_uuid != target.get("squad_uuid"):
+                raise InstallError("panel_squad", "Выберите клиентский сквад выходной ноды HAProxy", retryable=False)
+            if target.get("squad_uuid"):
+                squad = await self._call("GET", f"/internal-squads/{_uuid(target['squad_uuid'], 'сквад')}")
+                inbounds = squad.get("inbounds") if isinstance(squad, dict) else None
+                if (
+                    not isinstance(squad, dict)
+                    or squad.get("uuid") != target.get("squad_uuid")
+                    or not isinstance(inbounds, list)
+                    or not any(
+                        isinstance(item, dict) and item.get("uuid") == target.get("inbound_uuid") for item in inbounds
+                    )
+                ):
+                    raise InstallError(
+                        "panel_squad", "Инбаунд выхода HAProxy отсутствует в его клиентском скваде", retryable=False
+                    )
+            return
         if not spec.squad_uuid or spec.role == "exit":
             return
         squad_uuid = _uuid(spec.squad_uuid, "сквад")
@@ -609,17 +1130,87 @@ class InstallerPanel:
 
     async def check_online(self, spec: InstallSpec, artifacts: dict) -> bool:
         """Подтверждает подключение ноды с нужным профилем."""
+        if spec.role == "haproxy_entry" and spec.cascade_routes:
+            results = []
+            for route, child in _route_artifacts(spec, artifacts):
+                async with self._route_scope(artifacts, child) as scoped:
+                    results.append(await self.check_online(route, scoped))
+            return all(results)
+        return _node_online(await self._read_node_state(spec, artifacts))
+
+    async def _read_node_state(self, spec: InstallSpec, artifacts: dict) -> dict:
+        """Читает состояние только подтверждённой ноды панели."""
         await self._ready()
-        node = await self._call("GET", f"/nodes/{_uuid(artifacts.get('node_uuid'), 'нода')}")
-        self._validate_node(spec, artifacts, node)
-        versions = node.get("versions") or {}
-        return bool(
-            node.get("isConnected") is True
-            and node.get("isDisabled") is False
-            and node.get("isConnecting") is False
-            and versions.get("node") == NODE_VERSION
-            and versions.get("xray")
+        target = artifacts.get("haproxy") if spec.role == "haproxy_entry" else artifacts
+        target = target or {}
+        node = await self._call("GET", f"/nodes/{_uuid(target.get('node_uuid'), 'нода')}")
+        if spec.role == "haproxy_entry":
+            profile = node.get("configProfile") if isinstance(node, dict) else None
+            inbounds = profile.get("activeInbounds") if isinstance(profile, dict) else None
+            if (
+                target.get("exit_install_id") != spec.exit_install_id
+                or target.get("panel_ref") != spec.panel_ref
+                or not isinstance(node, dict)
+                or node.get("uuid") != target.get("node_uuid")
+                or node.get("address") != (target.get("node_address") or target.get("address"))
+                or not isinstance(profile, dict)
+                or profile.get("activeConfigProfileUuid") != target.get("profile_uuid")
+                or not isinstance(inbounds, list)
+                or any(not isinstance(item, dict) for item in inbounds)
+                or [item.get("uuid") for item in inbounds] != [target.get("inbound_uuid")]
+            ):
+                raise InstallError("verify", "Выходная нода HAProxy изменилась вне установщика", retryable=False)
+            saved = await self._call("GET", f"/config-profiles/{_uuid(target.get('profile_uuid'), 'профиль')}")
+            _validate_cascade_profile(
+                saved, {**target, "server_name": target.get("reality_domain")}, proxy_protocol=True, step="verify"
+            )
+        else:
+            self._validate_node(spec, artifacts, node, check_name=False)
+        return node
+
+    async def node_diagnostics(self, spec: InstallSpec, artifacts: dict) -> list[dict]:
+        """Возвращает безопасные причины недоступности проверенных нод."""
+        routes = (
+            [
+                (
+                    route,
+                    artifacts if index == 0 else (artifacts.get("cascade_routes") or {}).get(route.exit_install_id, {}),
+                )
+                for index, route in enumerate(spec.cascade_specs())
+            ]
+            if spec.role == "haproxy_entry"
+            else [(spec, artifacts)]
         )
+        result = []
+        for route, state in routes:
+            node = await self._read_node_state(route, state)
+            target = state.get("haproxy") or {} if route.role == "haproxy_entry" else {}
+            expected = target.get("node_port") if route.role == "haproxy_entry" else route.node_port
+            name = target.get("name") if route.role == "haproxy_entry" else route.name
+            if (
+                not isinstance(name, str)
+                or not name
+                or len(name) > 100
+                or any(ord(char) < 32 or ord(char) == 127 for char in name)
+            ):
+                name = route.host_remark or route.name
+            actual = node.get("port")
+            versions = node.get("versions") or {}
+            versions = versions if isinstance(versions, dict) else {}
+            result.append({
+                "role": "haproxy_exit" if route.role == "haproxy_entry" else route.role,
+                "name": name,
+                "expected_port": expected if type(expected) is int and 1 <= expected <= 65535 else None,
+                "actual_port": actual if type(actual) is int and 1 <= actual <= 65535 else None,
+                **{
+                    key: node.get(key) if type(node.get(key)) is bool else None
+                    for key in ("isConnected", "isDisabled", "isConnecting")
+                },
+                "node_version": _node_version(versions.get("node")),
+                "xray_version": _node_version(versions.get("xray")),
+                "failure": _node_failure(node),
+            })
+        return result
 
     async def ensure_cascade(
         self,
@@ -629,7 +1220,7 @@ class InstallerPanel:
         checkpoint: Checkpoint | None = None,
     ) -> dict:
         """Создаёт отдельный доступ только к выходу каскада."""
-        if exit_spec.role != "exit" or exit_spec.transport not in {"vless_tcp_reality", "vless_tcp_selfsteal"}:
+        if exit_spec.role != "exit" or exit_spec.transport not in TCP_REALITY_TRANSPORTS:
             raise InstallError("cascade", "Для выхода каскада нужна выходная нода TCP Reality", retryable=False)
         if not all(exit_artifacts.get(name) for name in ("inbound_uuid", "public_key", "short_id", "node_uuid")):
             raise InstallError("cascade", "Параметры выходной ноды неполны", retryable=False)
@@ -644,11 +1235,53 @@ class InstallerPanel:
             return True
         return await _resolve_panel_url(spec.panel_ref) == await _resolve_panel_url(self.spec.panel_ref)
 
+    async def check_cascade_exit(self, exit_spec: InstallSpec, exit_artifacts: dict) -> None:
+        """Проверяет живой выход каскада на нужной панели без изменений."""
+        if not await self._same_panel(exit_spec):
+            async with InstallerPanel(exit_spec) as panel:
+                await panel._check_cascade_exit(exit_spec, exit_artifacts)
+            return
+        await self._check_cascade_exit(exit_spec, exit_artifacts)
+
+    async def _check_cascade_exit(self, exit_spec: InstallSpec, exit_artifacts: dict) -> None:
+        """Сверяет профиль и ноду выхода с параметрами установки."""
+        if exit_spec.role != "exit" or exit_spec.transport not in TCP_REALITY_TRANSPORTS:
+            raise InstallError("cascade", "Для выхода каскада нужна выходная нода TCP Reality", retryable=False)
+        await self._ready()
+        profile_uuid = _uuid(exit_artifacts.get("profile_uuid"), "профиль выхода")
+        config = exit_artifacts.get("profile_config") or {}
+        saved_inbounds = config.get("inbounds") if isinstance(config, dict) else None
+        saved_inbound = saved_inbounds[0] if isinstance(saved_inbounds, list) and len(saved_inbounds) == 1 else None
+        if not isinstance(saved_inbound, dict) or not saved_inbound.get("tag"):
+            raise InstallError("cascade", "Не сохранён профиль выходной ноды", retryable=False)
+        profile = await self._call("GET", f"/config-profiles/{profile_uuid}")
+        _validate_cascade_profile(
+            profile,
+            {
+                "profile_uuid": profile_uuid,
+                "inbound_uuid": exit_artifacts.get("inbound_uuid"),
+                "inbound_tag": exit_artifacts.get("inbound_tag") or saved_inbound["tag"],
+                "address": exit_spec.transit_address(),
+                "port": exit_spec.client_port,
+                "server_name": exit_spec.reality_server_name(),
+                "public_key": exit_artifacts.get("public_key"),
+                "short_id": exit_artifacts.get("short_id"),
+            },
+            proxy_protocol=False,
+            step="cascade",
+        )
+        node = await self._call("GET", f"/nodes/{_uuid(exit_artifacts.get('node_uuid'), 'выходная нода')}")
+        self._validate_node(exit_spec, exit_artifacts, node)
+        if not _node_online(node):
+            raise InstallError(
+                "cascade", "Выходная нода не подтвердила подключение к панели и готовность принимать пользователей"
+            )
+
     async def _create_cascade(
         self, exit_spec: InstallSpec, exit_artifacts: dict, artifacts: dict, checkpoint: Checkpoint | None
     ) -> dict:
         """Создаёт приватный сквад и технического пользователя."""
-        await self._ready()
+        await self._check_cascade_exit(exit_spec, exit_artifacts)
         cascade = artifacts.setdefault("cascade", {})
         if not cascade.get("nonce"):
             cascade["nonce"] = uuid.uuid4().hex[:22]
@@ -716,11 +1349,11 @@ class InstallerPanel:
             raise InstallError("cascade", "Технический пользователь каскада не подтверждён", retryable=False)
         cascade.update(
             user_id=user["id"],
-            address=str(ipaddress.ip_address(exit_spec.address)),
+            address=str(ipaddress.ip_address(exit_spec.transit_address())),
             port=exit_spec.client_port,
             public_key=exit_artifacts["public_key"],
             short_id=exit_artifacts["short_id"],
-            server_name=exit_spec.domain if exit_spec.transport == "vless_tcp_selfsteal" else exit_spec.reality_domain,
+            server_name=exit_spec.reality_server_name(),
         )
         await self._save(artifacts, checkpoint)
         return cascade

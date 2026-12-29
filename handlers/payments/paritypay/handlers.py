@@ -4,10 +4,11 @@ from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from core.settings.payments_config import PAYMENTS_CONFIG
 from database import get_temporary_data
 from database.access.resolution import TelegramId
 from database.models import User
-from handlers.payments.keyboards import balance_fallback_kb
+from handlers.payments.keyboards import reject_payment_amount
 from handlers.utils import edit_or_send_message
 from logger import logger
 from services.payments.currency_rates import format_for_user
@@ -27,9 +28,19 @@ router = Router(name="paritypay_router")
 router.include_router(service_router)
 
 
-@router.callback_query(F.data == "pay_paritypay_sbp")
+@router.callback_query(F.data == "pay_paritypay_sbp", flags={"balance_topup": "checkout"})
 async def handle_pay_paritypay_sbp(callback_query: types.CallbackQuery, state: FSMContext, session: AsyncSession):
     await process_callback_pay_paritypay(callback_query, state, session, method_name="sbp")
+
+
+@router.callback_query(F.data == "pay_paritypay_crypto", flags={"balance_topup": "checkout"})
+async def handle_pay_paritypay_crypto(callback_query: types.CallbackQuery, state: FSMContext, session: AsyncSession):
+    await process_callback_pay_paritypay(callback_query, state, session, method_name="crypto")
+
+
+@router.callback_query(F.data == "pay_paritypay_form", flags={"balance_topup": "checkout"})
+async def handle_pay_paritypay_form(callback_query: types.CallbackQuery, state: FSMContext, session: AsyncSession):
+    await process_callback_pay_paritypay(callback_query, state, session, method_name="form")
 
 
 async def _handle_custom_amount_input_paritypay(
@@ -54,19 +65,14 @@ async def _handle_custom_amount_input_paritypay(
         return
 
     method = PARITYPAY_METHODS.get(method_name)
-    if not method or not method["enable"]:
+    if not method or not PAYMENTS_CONFIG.get(method["provider_key"], False):
         await edit_or_send_message(
             target_message=message,
             text="❌ Способ оплаты ParityPay временно недоступен.",
         )
         return
 
-    if amount < method["min_amount"]:
-        await edit_or_send_message(
-            target_message=message,
-            text=f"❌ Минимальная сумма для оплаты — {method['min_amount']}₽.",
-            reply_markup=balance_fallback_kb(),
-        )
+    if await reject_payment_amount(message, method["provider_key"], amount):
         return
 
     try:
@@ -108,3 +114,21 @@ async def handle_custom_amount_input_paritypay_sbp(
     main_menu_text: str = MAIN_MENU,
 ):
     await _handle_custom_amount_input_paritypay(event, session, "sbp", pay_button_text, main_menu_text)
+
+
+async def handle_custom_amount_input_paritypay_crypto(
+    event,
+    session: AsyncSession,
+    pay_button_text: str = PAY_2,
+    main_menu_text: str = MAIN_MENU,
+):
+    await _handle_custom_amount_input_paritypay(event, session, "crypto", pay_button_text, main_menu_text)
+
+
+async def handle_custom_amount_input_paritypay_form(
+    event,
+    session: AsyncSession,
+    pay_button_text: str = PAY_2,
+    main_menu_text: str = MAIN_MENU,
+):
+    await _handle_custom_amount_input_paritypay(event, session, "form", pay_button_text, main_menu_text)

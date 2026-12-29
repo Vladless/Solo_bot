@@ -15,6 +15,11 @@ BUTTONS_CONFIG.setdefault("COUPON_BUTTON_ENABLE", True)
 register_runtime_config("BUTTONS_CONFIG", BUTTONS_CONFIG)
 
 
+def referral_button_enabled() -> bool:
+    """Возвращает настройку кнопки реферальной программы из админки."""
+    return bool(BUTTONS_CONFIG.get("REFERRAL_BUTTON_ENABLE", DEFAULT_BUTTONS_CONFIG["REFERRAL_BUTTON_ENABLE"]))
+
+
 async def load_buttons_config(session: AsyncSession) -> None:
     stmt = select(Setting).where(Setting.key == "BUTTONS_CONFIG")
     result = await session.execute(stmt)

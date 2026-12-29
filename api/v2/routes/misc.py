@@ -2,6 +2,7 @@ from fastapi import APIRouter, Depends, HTTPException, Path, Query
 from sqlalchemy import Text, cast, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from api.admin_permissions import require_admin_action
 from api.depends import get_session, verify_identity_admin
 from api.v2.base_crud import generate_crud_router
 from api.v2.schemas import (
@@ -12,7 +13,7 @@ from api.v2.schemas import (
     TemporaryDataResponse,
     TrackingSourceResponse,
 )
-from database import get_tracking_source_stats
+from database import get_all_tracking_sources, get_tracking_source_stats
 from database.access.resolution import TelegramId, public_tg_id, resolve_user_optional
 from database.models import (
     BlockedUser,
@@ -23,6 +24,7 @@ from database.models import (
     TrackingSource,
     User,
 )
+from filters.permissions import PERM_ADS
 
 
 router = APIRouter()
@@ -185,7 +187,7 @@ router.include_router(
         schema_create=None,
         schema_update=None,
         identifier_field="id",
-        enabled_methods=["get_all", "delete"],
+        enabled_methods=["delete"],
     ),
     prefix="/tracking-sources",
     tags=["TrackingSources"],
@@ -193,29 +195,27 @@ router.include_router(
 )
 
 
-@router.get(
-    "/tracking-sources/{code}", response_model=TrackingSourceResponse, dependencies=[Depends(verify_identity_admin)]
-)
-async def get_tracking_source_with_stats(
-    code: str,
+@router.get("/tracking-sources", response_model=list[TrackingSourceResponse], tags=["TrackingSources"])
+async def list_tracking_sources(
+    limit: int | None = Query(None, ge=1, le=1000),
+    offset: int = Query(0, ge=0),
+    identity=Depends(verify_identity_admin),
     session: AsyncSession = Depends(get_session),
 ):
-    """Источник по коду со статистикой регистраций и платежей."""
-    result = await session.execute(select(TrackingSource).where(TrackingSource.code == code))
-    source = result.scalar_one_or_none()
-    if not source:
-        raise HTTPException(status_code=404, detail="Tracking source not found")
+    """Возвращает рекламные источники с итоговыми показателями."""
+    await require_admin_action(session, identity, PERM_ADS)
+    return await get_all_tracking_sources(session, limit=limit, offset=offset)
+
+
+@router.get("/tracking-sources/{code}", response_model=TrackingSourceResponse, tags=["TrackingSources"])
+async def get_tracking_source_with_stats(
+    code: str,
+    identity=Depends(verify_identity_admin),
+    session: AsyncSession = Depends(get_session),
+):
+    """Возвращает подробную статистику рекламного источника."""
+    await require_admin_action(session, identity, PERM_ADS)
     stats = await get_tracking_source_stats(session, code)
-    return TrackingSourceResponse(
-        id=source.id,
-        name=source.name,
-        code=source.code,
-        type=source.type,
-        created_by=source.created_by,
-        created_at=source.created_at,
-        registrations=(stats["registrations"] if stats else 0),
-        trials=(stats["trials"] if stats else 0),
-        payments=(stats["payments"] if stats else 0),
-        total_amount=(float(stats["total_amount"]) if stats else 0.0),
-        monthly=(stats["monthly"] if stats and "monthly" in stats else []),
-    )
+    if stats is None:
+        raise HTTPException(status_code=404, detail="Tracking source not found")
+    return stats

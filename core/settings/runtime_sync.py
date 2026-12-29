@@ -31,6 +31,10 @@ def _apply_runtime_config(name: str, raw_value: Any) -> None:
     target = _REGISTRY.get(name)
     if target is None or not isinstance(raw_value, dict):
         return
+    if name == "MONEY_CONFIG":
+        from .money_config import normalize_money_config
+
+        raw_value = normalize_money_config(raw_value)
     target.clear()
     target.update(raw_value)
     if name == "MODES_CONFIG":

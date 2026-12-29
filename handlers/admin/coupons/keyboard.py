@@ -77,6 +77,8 @@ def format_coupons_list(coupons: list, username_bot: str) -> str:
 
         if percent_value is not None and int(percent_value) > 0:
             limits = []
+            if coupon.get("tariff_ids"):
+                limits.append("тарифы № " + ", ".join(map(str, coupon["tariff_ids"])))
             if coupon.get("min_order_amount"):
                 limits.append(f"от {int(coupon['min_order_amount'])} ₽")
             if coupon.get("max_discount_amount"):

@@ -1,7 +1,5 @@
 import uuid
 
-from datetime import datetime
-
 from sqlalchemy import (
     BigInteger,
     Boolean,
@@ -19,6 +17,8 @@ from sqlalchemy import (
 )
 from sqlalchemy.dialects.postgresql import JSONB
 
+from database.timestamps import utc_now_naive
+
 from ._base import Base, DictLikeMixin
 
 
@@ -33,8 +33,8 @@ class YooKassaSavedCard(DictLikeMixin, Base):
     bank_name = Column(String, nullable=True)
     is_active = Column(Boolean, default=True)
     deleted_at = Column(DateTime, nullable=True)
-    created_at = Column(DateTime, default=datetime.utcnow)
-    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+    created_at = Column(DateTime, default=utc_now_naive)
+    updated_at = Column(DateTime, default=utc_now_naive, onupdate=utc_now_naive)
 
 
 class YooKassaSubscription(DictLikeMixin, Base):
@@ -57,8 +57,8 @@ class YooKassaSubscription(DictLikeMixin, Base):
     is_processing = Column(Boolean, default=False, index=True)
     last_payment_id = Column(String, nullable=True)
     canceled_at = Column(DateTime, nullable=True)
-    created_at = Column(DateTime, default=datetime.utcnow)
-    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+    created_at = Column(DateTime, default=utc_now_naive)
+    updated_at = Column(DateTime, default=utc_now_naive, onupdate=utc_now_naive)
 
 
 class YooKassaPayment(DictLikeMixin, Base):
@@ -75,8 +75,8 @@ class YooKassaPayment(DictLikeMixin, Base):
     is_autopay = Column(Boolean, default=False)
     subscription_id = Column(Integer, nullable=True)
     metadata_ = Column("metadata", Text, nullable=True)
-    created_at = Column(DateTime, default=datetime.utcnow)
-    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+    created_at = Column(DateTime, default=utc_now_naive)
+    updated_at = Column(DateTime, default=utc_now_naive, onupdate=utc_now_naive)
 
 
 class YooKassaLog(DictLikeMixin, Base):
@@ -88,7 +88,7 @@ class YooKassaLog(DictLikeMixin, Base):
     action = Column(String, nullable=False)
     details = Column(Text, nullable=True)
     level = Column(String, default="info")
-    created_at = Column(DateTime, default=datetime.utcnow, index=True)
+    created_at = Column(DateTime, default=utc_now_naive, index=True)
 
 
 class YooKassaAutopayAttempt(DictLikeMixin, Base):
@@ -121,5 +121,5 @@ class YooKassaAutopayAttempt(DictLikeMixin, Base):
     confirmation_url = Column(String, nullable=True)
     reservation_released = Column(Boolean, nullable=False, default=False, server_default=text("false"))
     consent_canceled = Column(Boolean, nullable=False, default=False, server_default=text("false"))
-    created_at = Column(DateTime, default=datetime.utcnow)
-    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+    created_at = Column(DateTime, default=utc_now_naive)
+    updated_at = Column(DateTime, default=utc_now_naive, onupdate=utc_now_naive)

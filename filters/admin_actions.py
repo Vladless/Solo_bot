@@ -24,6 +24,9 @@ from filters.permissions import (
 ANY_KEY_LIMIT = "any_key_limit"
 FULL_ADMIN = "full_admin"
 ACTION_BY_CALLBACK = {
+    "users_transfer": (FULL_ADMIN,),
+    "users_move_key": (FULL_ADMIN,),
+    "users_move_ok": (FULL_ADMIN,),
     "users_key_edit": (PERM_KEY_VIEW,),
     "view_key": (PERM_KEY_VIEW,),
     "users_keys_list": (PERM_KEY_VIEW,),
@@ -115,6 +118,8 @@ def callback_action_permissions(value: str | None, state_data: dict | None = Non
     value = value or ""
     state_data = state_data or {}
     parts = value.split(":")
+    if parts[0] == "admin_news":
+        return (FULL_ADMIN,)
     if parts[0] in ("admin_user", "admin_users") and len(parts) > 1:
         action = parts[1]
         if action.startswith("users_balance_"):
@@ -135,6 +140,7 @@ def callback_action_permissions(value: str | None, state_data: dict | None = Non
             "restore_db",
             "restore_db_local",
             "backups",
+            "news",
         ) or action.startswith((
             "add_role|",
             "admin_menu|",
@@ -200,9 +206,11 @@ def callback_action_permissions(value: str | None, state_data: dict | None = Non
 
 def state_action_permissions(state: str | None, data: dict) -> tuple[str, ...]:
     """Проверяет разрешения продолжения сохранённого сценария."""
+    if state in ("ProfileTransfer:recipient", "ProfileTransfer:confirmation"):
+        return (FULL_ADMIN,)
     if state == "UserEditorState:waiting_for_balance":
         return (PERM_USER_BALANCE,)
-    if state and state.startswith(("AdminState:", "DatabaseState:", "FileUploadState:")):
+    if state and state.startswith(("AdminState:", "DatabaseState:", "FileUploadState:", "AdminNewsState:")):
         return (FULL_ADMIN,)
     if state == "AdminClusterStates:waiting_for_days_input":
         return (PERM_KEY_EXPIRY,)

@@ -6,10 +6,12 @@ import { formatPeriodLabel } from "@/components/constructor/blockContent/cabinet
 import { useViewportIsMobile } from "@/lib/responsive";
 import type { TypedBlockViewProps } from "@/components/constructor/blockContent/viewTypes";
 import { useScreenFlip } from "@/components/constructor/blockContent/pageFlip";
-import { buildAppImportUrl } from "@/lib/platform-detect";
+import { isRemnawaveSubscription, remnawavePageOpenErrorText, remnawavePageUnavailableText, resolveSubscriptionConnect } from "../../../../_shared/subscriptionDestination";
+import { openSubscriptionImportLink } from "@/lib/telegram-webapp";
+import { useLocale } from "@/lib/i18n";
 import { useAppInfo } from "@/app/AppInfoProvider";
 import { usePanelDecor } from "@/components/constructor/blockContent/panelDecor";
-import { useDefaultTheme, useIsMobile, parseBlockData, useBlockApi, useBlockApiMutate, apiFetch, apiFetchPublic } from "..";
+import { useDefaultTheme, useIsMobile, parseBlockData, useBlockApi, useBlockApiMutate, apiFetch, apiFetchPublic, useAuthenticatedSWR } from "..";
 import { useLoadedFade, useLoadedReveal } from "@/components/constructor/blockContent/useLoadedFade";
 import { useAccountMutations } from "@/components/constructor/blockContent/account/useAccountMutations";
 import { useSectionScreen } from "@/app/(marketing)/landing/SectionScreenContext";
@@ -21,11 +23,13 @@ import type { CabinetTariffFeature } from "@/components/constructor/blockData/bl
 import { useBlockNavigate } from "@/lib/block-navigation";
 import { formatMoney } from "@/lib/format-number";
 import { TARIFF_PANEL_SCHEMA, PANEL_SCREENS, formatExpiryDate, type AccountKeyRenewLite } from "./schema";
+import { useTariffCarousel } from "./TariffCarousel";
 import { useTariffConfigPrice } from "@/components/constructor/blockContent/cabinetKit/useTariffConfigPrice";
 
 /** Данные, состояние и действия панели тарифа: вид только рисует то, что вернул хук. */
 export function useTariffPanel({ block, context }: Pick<TypedBlockViewProps<"defaultTariffPanel">, "block" | "context">) {
   const navigate = useBlockNavigate();
+  const { locale } = useLocale();
   const { wrap, previewMode } = context;
   const d = block.data as Record<string, unknown>;
   const t = useDefaultTheme(d);
@@ -95,13 +99,19 @@ export function useTariffPanel({ block, context }: Pick<TypedBlockViewProps<"def
     }
     finally { setRenameBusy(false); }
   };
+  const destination = resolveSubscriptionConnect(activeKey, { connect: appInfo.connect });
+  const connectAllowed = activeKey?.actions?.can_connect_device !== false && !isPreview;
+  const canConnect = Boolean(destination) && connectAllowed;
+  const remna = isRemnawaveSubscription(activeKey);
+  const missingPage = connectAllowed && !destination && remna
+    ? remnawavePageUnavailableText(locale)
+    : "";
   const onConnect = () => {
-    if (!connectLink || isPreview) return;
-    const remna = activeKey?.remnawave_link?.trim() || "";
-    if (remna) {
-      window.open(remna, "_blank", "noopener,noreferrer");
-    } else {
-      navigate(buildAppImportUrl(connectLink, appInfo.connect));
+    if (!destination || !canConnect) return;
+    if (!openSubscriptionImportLink(destination.href, destination.target)) {
+      window.alert(remna
+        ? remnawavePageOpenErrorText(locale)
+        : locale === "en" ? "Could not open the app. Copy your subscription link and add it to your VPN client." : "Не удалось открыть приложение. Скопируйте ссылку на подписку и добавьте её в VPN-клиент.");
     }
   };
   const onCopy = () => {
@@ -199,20 +209,24 @@ export function useTariffPanel({ block, context }: Pick<TypedBlockViewProps<"def
   const resolvedPrimaryLabel = substituteTariff(normalizedRawPrimary) || "Продлить";
   const resolvedSecondaryLabel = substituteTariff(rawSecondaryLabel) || "Докупить";
 
+  const isTrialTariff = !isPreview && tariff?.group_code === "trial";
   const tariffIdForUrl = activeKey?.tariff_id ?? null;
   const tariffParam = tariffIdForUrl ? `&tariffId=${tariffIdForUrl}` : "";
-  const renewHref = adminPrimaryHref || (activeKey ? `/${(checkoutSlug || "checkout").trim()}?subKey=${encodeURIComponent(activeKey.client_id)}&flow=renew${tariffParam}` : "/tariffs");
+  const renewTariffParam = isTrialTariff ? "" : tariffParam;
+  const renewalSubgroups = new Set(cfg.renewalSubgroups.map(row => row?.title?.trim()).filter((title): title is string => Boolean(title)));
+  const subgroupParams = Array.from(renewalSubgroups, title => `&renewSubgroup=${encodeURIComponent(title)}`).join("");
+  const renewHref = adminPrimaryHref || (activeKey ? `/${(checkoutSlug || "checkout").trim()}?subKey=${encodeURIComponent(activeKey.client_id)}&flow=renew${renewTariffParam}${subgroupParams}` : "/tariffs");
 
   const tariffDeviceOptions: number[] = Array.isArray(tariff?.device_options) ? tariff.device_options : [];
-  const tariffTrafficOptions: number[] = Array.isArray(tariff?.traffic_options_gb) ? tariff.traffic_options_gb : [];
+  const tariffTrafficOptions = details?.addons_traffic_enabled === false
+    ? [] : tariff?.addon_traffic_options ?? tariff?.traffic_options_gb ?? [];
   const hasDeviceOptions = tariffDeviceOptions.length > 0;
   const hasTrafficOptions = tariffTrafficOptions.length > 0;
-  const hasAnyAddonOption = hasDeviceOptions || hasTrafficOptions;
+  const hasAnyAddonOption = (hasDeviceOptions && details?.addons_devices_enabled !== false) || hasTrafficOptions;
   const addonsHref = adminSecondaryHref || (activeKey ? `/${(checkoutSlug || "checkout").trim()}?subKey=${encodeURIComponent(activeKey.client_id)}&flow=addons${tariffParam}` : "#");
 
-  const isTrialTariff = !isPreview && tariff?.group_code === "trial";
-  const renewAvailable = isPreview || details?.can_renew !== false;
-  const showPrimaryButton = (hasKeys || isPreview) && resolvedPrimaryLabel && !isTrialTariff && renewAvailable;
+  const renewAvailable = isPreview || isTrialTariff || details?.can_renew !== false;
+  const showPrimaryButton = (hasKeys || isPreview) && resolvedPrimaryLabel && renewAvailable;
 
   const refreshApi = useBlockApiMutate();
   const [renewBusy, setRenewBusy] = useState(false);
@@ -226,7 +240,7 @@ export function useTariffPanel({ block, context }: Pick<TypedBlockViewProps<"def
     if (adminPrimaryHref || !activeKey?.client_id) return;
     e.preventDefault();
     if (renewBusy) return;
-    if (!tariff || (tariff.configurable && hasDeviceOptions)) {
+    if (renewalSubgroups.size || isTrialTariff || !tariff || (tariff.configurable && hasDeviceOptions)) {
       navigate(renewHref);
       return;
     }
@@ -261,6 +275,8 @@ export function useTariffPanel({ block, context }: Pick<TypedBlockViewProps<"def
   };
 
   const [panelMode, setPanelMode] = useState<"main" | "addons" | "switch" | "pickOptions">("main");
+  const [tariffSelectionIntent, setTariffSelectionIntent] = useState<"buy" | "switch">("switch");
+  const isBuying = tariffSelectionIntent === "buy";
   const screenFlip = useScreenFlip(panelMode, PANEL_SCREENS);
   const { revealRef, fadeClass: introFade } = useLoadedReveal(isLoadingKeys);
   const panelModeFadeClass = introFade ? " d-mode-fade" : "";
@@ -300,38 +316,31 @@ export function useTariffPanel({ block, context }: Pick<TypedBlockViewProps<"def
     openAddons();
   };
 
-  const panelCommand = sectionScreen?.activeScreenByGroup?.["tariffPanel"];
-  useEffect(() => {
-    if (isPreview || !panelCommand || panelCommand === "main") return;
-    if (panelCommand === "switch") {
-      setPanelMode("switch");
-    } else if (panelCommand === "addons") {
-      openAddons();
-    } else if (panelCommand === "renew") {
-      if (!isPreview) navigate(renewHref);
-      return;
-    }
-    sectionScreen?.openScreen("tariffPanel", "main");
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [panelCommand, isPreview]);
-
   const closeAddons = () => setPanelMode("main");
 
-  const switchListUrl = !isPreview && switchTariffMode === "inside"
+  const purchaseTariffs = useAuthenticatedSWR<WebTariffPublic[]>({
+    path: "/api/tariffs/purchase-options",
+    cacheKey: "/api/tariffs/purchase-options",
+    disabled: isPreview || !isBuying,
+    swrConfig: { keepPreviousData: false },
+  });
+  const switchListUrl = !isPreview && !isBuying && switchTariffMode === "inside"
     ? (effectiveSwitchGroupCode ? `/api/tariffs/public?group_code=${encodeURIComponent(effectiveSwitchGroupCode)}` : "/api/tariffs/public")
     : null;
-  const { data: switchTariffsList, isLoading: switchListLoading } = useSWR<WebTariffPublic[]>(
+  const switchTariffs = useSWR<WebTariffPublic[]>(
     switchListUrl,
     (url: string) => apiFetchPublic<WebTariffPublic[]>(url),
   );
+  const switchTariffsList = isBuying ? purchaseTariffs.data : switchTariffs.data;
+  const switchListLoading = isBuying ? purchaseTariffs.isLoading : switchTariffs.isLoading;
   const switchLoadedFade = useLoadedFade(!isPreview && panelMode === "switch" && switchListLoading && !switchTariffsList);
   const switchCountKnown = isPreview || Array.isArray(switchTariffsList);
-  const switchSortedTariffs = useMemo<WebTariffPublic[]>(() => {
+  const sortedTariffs = useMemo<WebTariffPublic[]>(() => {
     const list: WebTariffPublic[] = isPreview
       ? [
-          { id: 1, name: "PROBE", group_code: "main", duration_days: 30, price_rub: 199, traffic_limit: 30, device_limit: 1, subgroup_title: null, sort_order: 0, vless: true },
-          { id: 2, name: "CORE", group_code: "main", duration_days: 30, price_rub: 399, traffic_limit: 100, device_limit: 3, subgroup_title: null, sort_order: 1, vless: true },
-          { id: 3, name: "PRIME", group_code: "main", duration_days: 30, price_rub: 599, traffic_limit: null, device_limit: 5, subgroup_title: null, sort_order: 2, vless: true },
+          { id: 1, name: "PROBE", group_code: "main", duration_days: 30, price_rub: 199, traffic_limit: 30, device_limit: 1, subgroup_title: "Личный", subgroup_description: "Для ежедневного использования", sort_order: 0, vless: true },
+          { id: 2, name: "CORE", group_code: "main", duration_days: 30, price_rub: 399, traffic_limit: 100, device_limit: 3, subgroup_title: "Личный", subgroup_description: "Для ежедневного использования", sort_order: 1, vless: true },
+          { id: 3, name: "PRIME", group_code: "main", duration_days: 30, price_rub: 599, traffic_limit: null, device_limit: 5, subgroup_title: "Семейный", subgroup_description: "Одна подписка для всей семьи", sort_order: 2, vless: true },
         ]
       : (switchTariffsList ?? []);
     return [...list].sort((a, b) => {
@@ -339,6 +348,12 @@ export function useTariffPanel({ block, context }: Pick<TypedBlockViewProps<"def
       return a.price_rub - b.price_rub;
     });
   }, [isPreview, switchTariffsList]);
+  const carousel = useTariffCarousel(sortedTariffs, cfg.tariffCarousel, {
+    mode: d.subgroupMode == null && !cfg.tariffCarousel ? "all" : cfg.subgroupMode,
+    subgroup: cfg.subgroup,
+    otherLabel: cfg.subgroupOtherLabel.trim() || "Остальные",
+  });
+  const switchSortedTariffs = carousel.groups.tariffs;
   const switchPaged = useAutoPagedItems(switchSortedTariffs, { rowHeight: t.px(OPTION_ROW_HEIGHT), gap: 6, minRowWidth: OPTION_ROW_MIN_WIDTH });
   const switchCards = useAutoPagedItems(switchSortedTariffs, {
     rowHeight: t.px(OPTION_CARD_HEIGHT),
@@ -358,9 +373,31 @@ export function useTariffPanel({ block, context }: Pick<TypedBlockViewProps<"def
     [switchPagedRef, switchCardsRef],
   );
 
+  const panelCommand = sectionScreen?.activeScreenByGroup?.["tariffPanel"];
+  useEffect(() => {
+    if (isPreview || !panelCommand || panelCommand === "main") return;
+    if (panelCommand === "buy" || panelCommand === "switch") {
+      carousel.selectGroup("");
+      setTariffSelectionIntent(panelCommand);
+      setPickedTariff(null);
+      setPickDeviceDraft("");
+      setPickTrafficDraft("");
+      setPanelMode("switch");
+    } else if (panelCommand === "addons") {
+      openAddons();
+    } else if (panelCommand === "renew") {
+      if (!isPreview) navigate(renewHref);
+      return;
+    }
+    sectionScreen?.openScreen("tariffPanel", "main");
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [panelCommand, isPreview]);
+
   const onSwitchClick = (e: React.MouseEvent) => {
     if (isPreview) return;
     e.preventDefault();
+    carousel.selectGroup("");
+    setTariffSelectionIntent(activeKey ? "switch" : "buy");
     if (switchTariffMode === "screen" && switchTariffScreenGroup && switchTariffScreenId && sectionScreen) {
       sectionScreen.openScreen(switchTariffScreenGroup, switchTariffScreenId);
       return;
@@ -385,7 +422,7 @@ export function useTariffPanel({ block, context }: Pick<TypedBlockViewProps<"def
     if (isPreview) return;
     const params = new URLSearchParams();
     params.set("tariff_id", String(newTariffId));
-    if (activeKey) {
+    if (activeKey && !isBuying) {
       params.set("subKey", activeKey.client_id);
       params.set("flow", "upgrade");
     } else {
@@ -471,6 +508,8 @@ export function useTariffPanel({ block, context }: Pick<TypedBlockViewProps<"def
     renameBusy,
     renameError,
     connectLink,
+    canConnect,
+    missingPage,
     keyTitle,
     startRename,
     saveRename,
@@ -494,6 +533,7 @@ export function useTariffPanel({ block, context }: Pick<TypedBlockViewProps<"def
     primaryLabelDisplay,
     onRenewClick,
     panelMode,
+    isBuying,
     screenFlip,
     revealRef,
     panelModeFadeClass,
@@ -510,6 +550,7 @@ export function useTariffPanel({ block, context }: Pick<TypedBlockViewProps<"def
     switchListLoading,
     switchLoadedFade,
     switchSortedTariffs,
+    carousel,
     switchPaged,
     switchCards,
     switchCompact,

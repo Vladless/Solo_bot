@@ -15,6 +15,31 @@ NOTIFICATIONS_CONFIG: dict[str, Any] = DEFAULT_NOTIFICATIONS_CONFIG.copy()
 register_runtime_config("NOTIFICATIONS_CONFIG", NOTIFICATIONS_CONFIG)
 
 
+ADMIN_ROUTE_LIMITS = {
+    "ADMIN_GROUP_ID": (-(2**52 - 1), 0),
+    "ADMIN_NEW_USER_TOPIC_ID": (0, 2**31 - 1),
+    "ADMIN_PAYMENT_TOPIC_ID": (0, 2**31 - 1),
+}
+
+
+class NotificationRouteError(ValueError):
+    """Ошибка адреса доставки уведомлений."""
+
+
+def validate_admin_route(config: dict) -> None:
+    """Проверяет ID группы и тем Telegram."""
+    for key, (low, high) in ADMIN_ROUTE_LIMITS.items():
+        value = config.get(key, 0)
+        if type(value) is not int or not low <= value <= high:
+            if key == "ADMIN_GROUP_ID":
+                raise NotificationRouteError(
+                    "ID группы должен быть отрицательным целым числом. Для отключения введите 0."
+                )
+            raise NotificationRouteError("Укажите положительный ID темы или 0 для общей темы.")
+    if not isinstance(config.get("ADMIN_GROUP_COPY_ENABLED", False), bool):
+        raise NotificationRouteError("Некорректная настройка копий уведомлений.")
+
+
 async def load_notifications_config(session: AsyncSession) -> None:
     stmt = select(Setting).where(Setting.key == "NOTIFICATIONS_CONFIG")
     result = await session.execute(stmt)
@@ -41,6 +66,7 @@ async def load_notifications_config(session: AsyncSession) -> None:
 
 async def update_notifications_config(session: AsyncSession, new_values: dict[str, Any]) -> None:
     notifications_config = {**DEFAULT_NOTIFICATIONS_CONFIG, **NOTIFICATIONS_CONFIG, **new_values}
+    validate_admin_route(notifications_config)
     validate_traffic_notification_settings(notifications_config)
     stmt = select(Setting).where(Setting.key == "NOTIFICATIONS_CONFIG")
     result = await session.execute(stmt)

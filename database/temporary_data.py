@@ -1,11 +1,10 @@
-from datetime import datetime
-
 from sqlalchemy import delete, select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from database.access.resolution import UserId, resolve_user_optional
 from database.models import TemporaryData
+from database.timestamps import utc_now_naive
 from logger import logger
 
 
@@ -18,14 +17,14 @@ async def create_temporary_data(session: AsyncSession, legacy_user_ref: int, sta
         tg_id=u.tg_id,
         state=state,
         data=data,
-        updated_at=datetime.utcnow(),
+        updated_at=utc_now_naive(),
     )
     stmt = ins.on_conflict_do_update(
         index_elements=[TemporaryData.user_id],
         set_={
             "state": state,
             "data": data,
-            "updated_at": datetime.utcnow(),
+            "updated_at": ins.excluded.updated_at,
             "tg_id": ins.excluded.tg_id,
         },
     )

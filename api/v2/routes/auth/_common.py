@@ -1,3 +1,8 @@
+import posixpath
+import re
+
+from urllib.parse import parse_qsl, unquote, urlencode, urlsplit, urlunsplit
+
 from fastapi import Request
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -18,9 +23,31 @@ def build_login_response(identity) -> LoginResponse:
     )
 
 
+def site_callback_url(session: AsyncSession, configured: str) -> str:
+    """Сохраняет путь OAuth и использует только домен, добавленный администратором."""
+    host = session.info.get("site_host")
+    if not host:
+        return configured
+    return urlsplit(configured)._replace(scheme="https", netloc=host).geturl()
+
+
 def safe_return_path(return_to: str | None, default: str) -> str:
-    path = str(return_to or "").strip()
-    if not path.startswith("/") or path.startswith(("//", "/\\")):
+    raw = str(return_to or "")
+    if re.search(r"[\\\x00-\x1f\x7f]", raw):
+        return default
+    path = raw.strip()
+    if not path.startswith("/") or path.startswith("//"):
+        return default
+    try:
+        target = urlsplit(path)
+        if target.scheme or target.netloc or re.search(r"%(?![0-9a-fA-F]{2})", target.path):
+            return default
+        pathname = unquote(target.path, errors="strict")
+    except (ValueError, UnicodeError):
+        return default
+    if pathname.startswith("//") or re.search(r"[\\\x00-\x1f\x7f]", pathname):
+        return default
+    if re.match(r"^/(login|register|forgot-password|logout)(/|$)", posixpath.normpath(pathname), re.IGNORECASE):
         return default
     return path
 
@@ -30,10 +57,13 @@ LOGIN_MARKER_PARAM = "auth"
 
 def with_login_marker(path: str) -> str:
     """Помечает возврат после входа: клиент забирает личность из cookie-сессии."""
-    if f"{LOGIN_MARKER_PARAM}=1" in path:
+    target = urlsplit(path)
+    params = parse_qsl(target.query, keep_blank_values=True)
+    if [value for key, value in params if key == LOGIN_MARKER_PARAM] == ["1"]:
         return path
-    separator = "&" if "?" in path else "?"
-    return f"{path}{separator}{LOGIN_MARKER_PARAM}=1"
+    params = [(key, value) for key, value in params if key != LOGIN_MARKER_PARAM]
+    params.append((LOGIN_MARKER_PARAM, "1"))
+    return urlunsplit((target.scheme, target.netloc, target.path, urlencode(params), target.fragment))
 
 
 _TRUSTED_PROXY_CIDRS: list[str] = []
@@ -50,22 +80,13 @@ def _client_ip(request: Request) -> str:
 
 
 async def _resolve_partner_snapshot(session: AsyncSession, billing_user_id: int) -> dict[str, object]:
-    partner_feature_enabled = False
-    default_percent = 0.0
-    try:
-        from modules.partner_program import settings as partner_settings
+    from api.shared.partners import default_partner_percent, partner_feature_enabled
+    from core.executor import run_io
 
-        partner_feature_enabled = True
-        raw_percent = getattr(partner_settings, "PARTNER_BONUS_PERCENTAGES", {}).get(1, 0.0)
-        default_percent = float(raw_percent) * 100.0
-    except Exception:
-        partner_feature_enabled = False
-        default_percent = 0.0
-    partner_table_ok = await pdb.partner_schema_available(session)
-    if not partner_table_ok:
-        partner_feature_enabled = False
+    enabled = await run_io(partner_feature_enabled) and await pdb.partner_schema_available(session)
+    default_percent = default_partner_percent() if enabled else 0.0
     payload: dict[str, object] = {
-        "partner_enabled": partner_feature_enabled,
+        "partner_enabled": enabled,
         "partner_code": "",
         "partner_balance": 0.0,
         "partner_percent": default_percent,
@@ -74,7 +95,7 @@ async def _resolve_partner_snapshot(session: AsyncSession, billing_user_id: int)
         "partner_referred_paid": 0,
         "partner_payout_method": None,
     }
-    if not partner_table_ok:
+    if not enabled:
         return payload
     try:
         async with session.begin_nested():
@@ -105,9 +126,6 @@ async def _resolve_partner_snapshot(session: AsyncSession, billing_user_id: int)
     except Exception as e:
         logger.warning("[Site:Partner] Не удалось посчитать приглашённых: {}", e)
     payload.update({
-        "partner_enabled": bool(
-            partner_table_ok and (partner_feature_enabled or code or referred_total > 0 or balance > 0)
-        ),
         "partner_code": code,
         "partner_balance": balance,
         "partner_percent": percent_value,

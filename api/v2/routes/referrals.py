@@ -1,11 +1,10 @@
 from base64 import b64encode
 from io import BytesIO
-from urllib.parse import urlsplit
 
 import qrcode
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from api.depends import get_session, verify_identity_token
@@ -20,20 +19,27 @@ from api.v2.schemas.web_public import (
     ReferralTopEntryResponse,
     ReferralTopResponse,
 )
-from core.bootstrap import BUTTONS_CONFIG
+from core.bootstrap import BUTTONS_CONFIG, MONEY_CONFIG
+from core.settings.buttons_config import referral_button_enabled
 from database import (
-    add_referral,
-    get_referral_by_referred_id,
     get_user_referral_count,
     identities as idb,
 )
-from database.access.resolution import TelegramId, UserId, public_tg_id, resolve_user_optional
-from database.models import Referral
+from database.access.resolution import TelegramId, public_tg_id, resolve_user_optional
+from database.models import Referral, User
 from database.referrals import get_referral_position, get_top_referrals
+from database.web_notifications import notify_inviter_joined
+from hooks.hooks import run_hooks
+from services.formatting import (
+    referral_gift_priority_rule,
+    referral_new_client_rule,
+    referral_rate_groups,
+    referral_rate_label,
+)
+from services.invitation_registration import register_invited_user
 from settings.config import (
     CHECK_REFERRAL_REWARD_ISSUED,
     REFERRAL_BONUS_PERCENTAGES,
-    REFERRAL_BUTTON,
     REFERRAL_QR,
     TOP_REFERRAL_BUTTON,
 )
@@ -65,8 +71,10 @@ async def apply_referral(
     session: AsyncSession = Depends(get_session),
     identity=Depends(verify_identity_token),
 ):
-    if not bool(BUTTONS_CONFIG.get("REFERRAL_BUTTON_ENABLED", REFERRAL_BUTTON)):
-        raise HTTPException(status_code=403, detail="Реферальная программа отключена")
+    if not referral_button_enabled():
+        modes = await run_hooks("referral_registration_mode", raise_on_error=True)
+        if "partner" not in modes:
+            raise HTTPException(status_code=403, detail="Реферальная программа отключена")
     billing_uid = await idb.ensure_billing_user_for_identity(session, identity)
     referrer_legacy = _normalize_referrer_code(body.referrer_code, body.referrer_tg_id)
     if referrer_legacy is None:
@@ -76,26 +84,11 @@ async def apply_referral(
         raise HTTPException(status_code=400, detail="Приглашение недействительно")
     if billing_uid == referrer_u.id:
         raise HTTPException(status_code=400, detail="Нельзя использовать собственную ссылку")
-    if await get_referral_by_referred_id(session, billing_uid):
-        raise HTTPException(status_code=409, detail="Реферальная связь уже сохранена")
-    await add_referral(session, billing_uid, UserId(referrer_u.id))
-    referred_u = await resolve_user_optional(session, billing_uid)
-    try:
-        from database.web_notifications import notify_web
-
-        await notify_web(
-            session,
-            user_ref=UserId(referrer_u.id),
-            type="referral_joined",
-            title="Ваш реферал присоединился",
-            message="Новый пользователь зарегистрировался по вашей реферальной ссылке.",
-            data={
-                "referred_user_id": int(billing_uid),
-                "referred_tg_id": public_tg_id(referred_u.tg_id if referred_u else None),
-            },
-        )
-    except Exception:
-        pass
+    referred_u = await session.get(User, billing_uid)
+    registration = await register_invited_user(session, referrer_u, referred_u, context="referral")
+    if registration == "exists":
+        raise HTTPException(status_code=409, detail="Приглашение уже привязано")
+    await notify_inviter_joined(session, referrer_u, referred_u, registration)
     return ReferralApplyResponse(
         ok=True,
         message="Приглашение применено",
@@ -103,7 +96,7 @@ async def apply_referral(
         referrer_user_id=int(referrer_u.id),
         referrer_tg_id=public_tg_id(referrer_u.tg_id),
         referred_user_id=int(billing_uid),
-        referred_tg_id=public_tg_id(referred_u.tg_id if referred_u is not None else None),
+        referred_tg_id=public_tg_id(referred_u.tg_id),
     )
 
 
@@ -113,7 +106,7 @@ async def referral_top(
     session: AsyncSession = Depends(get_session),
     identity=Depends(verify_identity_token),
 ):
-    if not bool(BUTTONS_CONFIG.get("REFERRAL_BUTTON_ENABLED", REFERRAL_BUTTON)):
+    if not referral_button_enabled():
         raise HTTPException(status_code=403, detail="Реферальная программа отключена")
     if not bool(BUTTONS_CONFIG.get("TOP_REFERRAL_BUTTON_ENABLE", TOP_REFERRAL_BUTTON)):
         raise HTTPException(status_code=403, detail="Топ рефералов отключен в настройках")
@@ -144,13 +137,16 @@ async def referral_top(
 @router.get("/list", response_model=ReferralListResponse, tags=["Referrals"])
 async def referral_list(
     limit: int = Query(50, ge=1, le=200),
+    offset: int = Query(0, ge=0),
     session: AsyncSession = Depends(get_session),
     identity=Depends(verify_identity_token),
 ):
-    if not bool(BUTTONS_CONFIG.get("REFERRAL_BUTTON_ENABLED", REFERRAL_BUTTON)):
+    if not referral_button_enabled():
         raise HTTPException(status_code=403, detail="Реферальная программа отключена")
     billing_uid = await idb.ensure_billing_user_for_identity(session, identity)
-    rows_stmt = select(Referral).where(Referral.referrer_user_id == int(billing_uid)).limit(limit)
+    condition = Referral.referrer_user_id == int(billing_uid)
+    total = await session.scalar(select(func.count()).select_from(Referral).where(condition))
+    rows_stmt = select(Referral).where(condition).order_by(Referral.referred_user_id.desc()).offset(offset).limit(limit)
     result = await session.execute(rows_stmt)
     rows = result.scalars().all()
     items = [
@@ -162,7 +158,7 @@ async def referral_list(
         )
         for r in rows
     ]
-    return ReferralListResponse(total=len(items), items=items)
+    return ReferralListResponse(total=int(total or 0), items=items)
 
 
 @router.get("/qr", response_model=ReferralQrResponse, tags=["Referrals"])
@@ -171,7 +167,7 @@ async def referral_qr(
     session: AsyncSession = Depends(get_session),
     identity=Depends(verify_identity_token),
 ):
-    if not bool(BUTTONS_CONFIG.get("REFERRAL_BUTTON_ENABLED", REFERRAL_BUTTON)):
+    if not referral_button_enabled():
         raise HTTPException(status_code=403, detail="Реферальная программа отключена")
     if not bool(BUTTONS_CONFIG.get("REFERRAL_QR_BUTTON_ENABLE", REFERRAL_QR)):
         raise HTTPException(status_code=403, detail="QR реферальной ссылки отключен в настройках")
@@ -196,17 +192,18 @@ async def referral_qr(
 async def referral_conditions(
     identity=Depends(verify_identity_token),
 ):
-    if not bool(BUTTONS_CONFIG.get("REFERRAL_BUTTON_ENABLED", REFERRAL_BUTTON)):
+    if not referral_button_enabled():
         raise HTTPException(status_code=403, detail="Реферальная программа отключена")
     del identity
-    level_lines: list[str] = []
-    for level in sorted(REFERRAL_BONUS_PERCENTAGES.keys()):
-        value = REFERRAL_BONUS_PERCENTAGES[level]
-        if isinstance(value, float):
-            label = f"{int(value * 100)}% от суммы оплаты"
-        else:
-            label = f"{float(value):g} RUB"
-        level_lines.append(f"{level} уровень: {label}")
+    levels: dict[int, list[str]] = {}
+    groups = referral_rate_groups(REFERRAL_BONUS_PERCENTAGES)
+    for source, rates in groups:
+        for level, rate in rates.items():
+            label = referral_rate_label(rate)
+            if not source and rate[0] == "percent":
+                label += " от суммы оплаты"
+            levels.setdefault(level, []).append(f"{source} — {label}" if source else label)
+    level_lines = [f"{level} уровень: {' · '.join(labels)}" for level, labels in sorted(levels.items())]
     one_time_mode = bool(CHECK_REFERRAL_REWARD_ISSUED)
     bonus_mode = "one_time" if one_time_mode else "each_payment"
     bonus_mode_label = (
@@ -218,6 +215,10 @@ async def referral_conditions(
         "Реферальную связь можно применить только один раз.",
         "Размер бонуса зависит от уровня реферальной программы.",
     ]
+    if MONEY_CONFIG.get("REFERRAL_REWARD_NEW_ONLY") is True:
+        rules.insert(0, referral_new_client_rule())
+    if len(groups) > 1:
+        rules.append(referral_gift_priority_rule())
     return ReferralConditionsResponse(
         title="Условия реферальной программы",
         summary=f"Режим начисления: {bonus_mode_label}.",

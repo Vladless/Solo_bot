@@ -6,17 +6,24 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from database import get_servers, get_tariff_by_id, update_key_expiry
 from database.access.resolution import UserId, chat_id_for_user
-from database.keys import delete_key, mark_key_as_frozen, mark_key_as_unfrozen, update_key_subscription_links
+from database.keys import (
+    delete_key,
+    lock_owned_key_for_operation,
+    mark_key_as_frozen,
+    mark_key_as_unfrozen,
+)
 from database.models import Key
 from logger import logger
-from panels import remnawave as remnawave_panel
+from middlewares.session import operation_session
+from services.hwid_limits import saved_device_limit
 from services.operations import (
     delete_key_from_cluster,
     renew_key_in_cluster,
     toggle_client_on_cluster,
     update_subscription,
 )
-from settings.config import REMNAWAVE_LOGIN, REMNAWAVE_PASSWORD, REMNAWAVE_TOKEN_LOGIN_ENABLED
+from services.operations.update import rotate_remnawave_subscription_link
+from services.renewal_access import resolve_key_server_scope
 
 
 DAY_MS = 86400 * 1000
@@ -26,17 +33,6 @@ def _subscription_href(client_id: str | None) -> str:
     """Возвращает ссылку на подписку в кабинете."""
     key = str(client_id or "").strip()
     return f"/dashboard?tab=keys&subKey={quote(key)}" if key else "/dashboard?tab=keys"
-
-
-def _find_cluster_servers(servers: dict, server_id: str) -> list:
-    cluster = servers.get(server_id)
-    if cluster is not None:
-        return cluster
-    for server_list in servers.values():
-        for server_info in server_list:
-            if server_info.get("server_name", "").lower() == str(server_id).lower():
-                return [server_info]
-    return []
 
 
 async def bulk_reissue(session: AsyncSession, keys: list[Key]) -> tuple[int, int, int]:
@@ -95,31 +91,21 @@ async def _notify_reissue(
 
 
 async def bulk_reissue_link(session: AsyncSession, keys: list[Key], bot) -> tuple[int, int, int, int]:
-    servers = await get_servers(session)
+    servers = await get_servers(session, include_enabled=True)
     targets = [(key.user_id, key.email, key.client_id, key.server_id) for key in keys]
     ok = fail = skipped = notified = 0
     for user_id, email, client_id, server_id in targets:
         try:
-            cluster_servers = _find_cluster_servers(servers, server_id)
-            remnawave_servers = [s for s in cluster_servers if s.get("panel_type", "3x-ui").lower() == "remnawave"]
-
-            if remnawave_servers and client_id:
-                api_url = remnawave_servers[0].get("api_url")
-                if not api_url:
-                    fail += 1
-                    continue
-                api = remnawave_panel.RemnawaveAPI(api_url)
-                try:
-                    if not REMNAWAVE_TOKEN_LOGIN_ENABLED:
-                        await api.login(REMNAWAVE_LOGIN, REMNAWAVE_PASSWORD)
-                    user_data = await api.revoke_user_subscription(client_id, username=email)
-                finally:
-                    await api.aclose()
-                new_link = (user_data or {}).get("subscriptionUrl")
-                if not new_link:
-                    fail += 1
-                    continue
-                await update_key_subscription_links(session, email, new_link)
+            scope = await resolve_key_server_scope(
+                session, {"server_id": server_id}, servers_map=servers, case_insensitive_node=True
+            )
+            if not any(node.get("enabled") for node in scope.servers):
+                fail += 1
+                continue
+            if client_id and any(node.get("panel_type", "3x-ui").lower() == "remnawave" for node in scope.servers):
+                _, new_link = await rotate_remnawave_subscription_link(
+                    session, user_id=user_id, client_id=client_id, email=email, server_id=server_id
+                )
                 ok += 1
                 if await _notify_reissue(bot, session, user_id, email, new_link, client_id):
                     notified += 1
@@ -135,19 +121,13 @@ async def bulk_reissue_link(session: AsyncSession, keys: list[Key], bot) -> tupl
     return ok, fail, skipped, notified
 
 
-async def _key_limits(session: AsyncSession, key: Key) -> tuple[int, int]:
-    traffic = 0
-    device = 0
-    if key.tariff_id:
-        tariff = await get_tariff_by_id(session, key.tariff_id)
-        if tariff:
-            traffic = int(tariff.get("traffic_limit") or 0)
-            device = int(tariff.get("device_limit") or 0)
-    if key.current_traffic_limit is not None:
-        traffic = int(key.current_traffic_limit)
-    if key.current_device_limit is not None:
-        device = int(key.current_device_limit)
-    return traffic, device
+async def _key_limits(session: AsyncSession, key: Key) -> tuple[int, int | None]:
+    """Определяет лимиты для массовой операции с учётом оплаченных устройств."""
+    tariff = await get_tariff_by_id(session, key.tariff_id) if key.tariff_id else None
+    traffic = key.current_traffic_limit
+    if traffic is None:
+        traffic = (tariff or {}).get("traffic_limit")
+    return int(traffic or 0), saved_device_limit(key, tariff)
 
 
 async def bulk_add_days(session: AsyncSession, keys: list[Key], days: int) -> tuple[int, int, int]:
@@ -158,23 +138,24 @@ async def bulk_add_days(session: AsyncSession, keys: list[Key], days: int) -> tu
             skipped += 1
             continue
         try:
-            traffic, device = await _key_limits(session, key)
-            new_expiry = key.expiry_time + add_ms
-            renewed = await renew_key_in_cluster(
-                key.server_id,
-                email=key.email,
-                client_id=key.client_id,
-                new_expiry_time=new_expiry,
-                total_gb=traffic,
-                session=session,
-                hwid_device_limit=device,
-                reset_traffic=False,
-                plan=key.tariff_id,
-            )
-            if not renewed:
-                fail += 1
-                continue
-            await update_key_expiry(session, key.client_id, new_expiry, user_id=key.user_id)
+            async with operation_session(session) as operation:
+                current = await lock_owned_key_for_operation(operation, key.user_id, key.client_id, key.email)
+                if current is None or current.is_frozen:
+                    fail += 1
+                    continue
+                renewed = await renew_key_in_cluster(
+                    current.server_id,
+                    email=current.email,
+                    client_id=current.client_id,
+                    new_expiry_time=current.expiry_time + add_ms,
+                    total_gb=0,
+                    session=operation,
+                    reset_traffic=False,
+                    expiry_only=True,
+                )
+                if not renewed:
+                    fail += 1
+                    continue
             ok += 1
         except Exception as e:
             fail += 1

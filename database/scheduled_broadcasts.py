@@ -1,12 +1,16 @@
-from datetime import datetime, timezone
+import uuid
 
-from sqlalchemy import select, update
+from datetime import datetime, timedelta, timezone
+
+from sqlalchemy import and_, case, delete, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from database.access.resolution import TelegramId, resolve_user_optional
 from database.models import ScheduledBroadcast
+from database.models.notifications import BroadcastDelivery
 
 
+LEASE_SECONDS = 60
 SCHEDULED_BROADCAST_STATUS_DRAFT = "draft"
 SCHEDULED_BROADCAST_STATUS_SCHEDULED = "scheduled"
 SCHEDULED_BROADCAST_STATUS_RUNNING = "running"
@@ -64,7 +68,11 @@ async def create_scheduled_broadcast(
 
 
 async def get_scheduled_broadcast(session: AsyncSession, broadcast_id: str) -> ScheduledBroadcast | None:
-    result = await session.execute(select(ScheduledBroadcast).where(ScheduledBroadcast.id == broadcast_id))
+    result = await session.execute(
+        select(ScheduledBroadcast)
+        .where(ScheduledBroadcast.id == broadcast_id)
+        .execution_options(populate_existing=True)
+    )
     return result.scalar_one_or_none()
 
 
@@ -81,7 +89,9 @@ async def list_scheduled_broadcasts(
         stmt = stmt.where(ScheduledBroadcast.status.in_(statuses))
     if created_by_tg_id is not None:
         stmt = stmt.where(ScheduledBroadcast.created_by_tg_id == created_by_tg_id)
-    stmt = stmt.order_by(ScheduledBroadcast.scheduled_for.asc(), ScheduledBroadcast.created_at.desc())
+    priority = case((ScheduledBroadcast.status == "running", 0), (ScheduledBroadcast.status == "scheduled", 1), else_=2)
+    queued_time = case((ScheduledBroadcast.status == "scheduled", ScheduledBroadcast.scheduled_for))
+    stmt = stmt.order_by(priority, queued_time.asc(), ScheduledBroadcast.created_at.desc())
     stmt = stmt.offset(max(0, offset)).limit(max(1, min(limit, 100)))
     result = await session.execute(stmt)
     return list(result.scalars().all())
@@ -98,8 +108,10 @@ async def update_scheduled_broadcast(
         .where(
             ScheduledBroadcast.id == broadcast_id,
             ScheduledBroadcast.status.in_(EDITABLE_SCHEDULED_BROADCAST_STATUSES),
+            ~select(BroadcastDelivery.user_id).where(BroadcastDelivery.broadcast_id == broadcast_id).exists(),
         )
         .values(**values)
+        .execution_options(synchronize_session=False)
     )
     if not result.rowcount:
         return None
@@ -112,7 +124,7 @@ async def cancel_scheduled_broadcast(session: AsyncSession, broadcast_id: str) -
         update(ScheduledBroadcast)
         .where(
             ScheduledBroadcast.id == broadcast_id,
-            ScheduledBroadcast.status.in_(EDITABLE_SCHEDULED_BROADCAST_STATUSES),
+            ScheduledBroadcast.status.in_({*EDITABLE_SCHEDULED_BROADCAST_STATUSES, SCHEDULED_BROADCAST_STATUS_RUNNING}),
         )
         .values(
             status=SCHEDULED_BROADCAST_STATUS_CANCELLED,
@@ -127,41 +139,36 @@ async def cancel_scheduled_broadcast(session: AsyncSession, broadcast_id: str) -
 
 async def claim_due_scheduled_broadcasts(session: AsyncSession, limit: int = 10) -> list[ScheduledBroadcast]:
     now = datetime.now(timezone.utc)
-    result = await session.execute(
-        select(ScheduledBroadcast.id)
-        .where(
-            ScheduledBroadcast.status == SCHEDULED_BROADCAST_STATUS_SCHEDULED,
-            ScheduledBroadcast.scheduled_for <= now,
-        )
-        .order_by(ScheduledBroadcast.scheduled_for.asc(), ScheduledBroadcast.created_at.asc())
-        .limit(max(1, min(limit, 50)))
+    due = or_(
+        and_(ScheduledBroadcast.status == "scheduled", ScheduledBroadcast.scheduled_for <= now),
+        and_(ScheduledBroadcast.status == "running", ScheduledBroadcast.lease_until <= now),
     )
-    claimed_ids: list[str] = []
-    for broadcast_id in [row[0] for row in result.all()]:
-        claim_result = await session.execute(
+    ids = await session.scalars(
+        select(ScheduledBroadcast.id)
+        .where(due)
+        .order_by(ScheduledBroadcast.scheduled_for, ScheduledBroadcast.created_at)
+        .limit(max(1, min(limit, 50)))
+        .with_for_update(skip_locked=True)
+    )
+    claimed = []
+    for broadcast_id in ids.all():
+        row = await session.scalar(
             update(ScheduledBroadcast)
-            .where(
-                ScheduledBroadcast.id == broadcast_id,
-                ScheduledBroadcast.status == SCHEDULED_BROADCAST_STATUS_SCHEDULED,
-            )
+            .where(ScheduledBroadcast.id == broadcast_id, due)
             .values(
-                status=SCHEDULED_BROADCAST_STATUS_RUNNING,
-                started_at=now,
+                status="running",
+                worker_token=str(uuid.uuid4()),
+                lease_until=now + timedelta(seconds=LEASE_SECONDS),
+                started_at=func.coalesce(ScheduledBroadcast.started_at, now),
                 cancelled_at=None,
                 error_text=None,
-                updated_at=datetime.utcnow(),
             )
+            .returning(ScheduledBroadcast)
+            .execution_options(populate_existing=True, synchronize_session=False)
         )
-        if claim_result.rowcount:
-            claimed_ids.append(broadcast_id)
-    if not claimed_ids:
-        return []
-    result = await session.execute(
-        select(ScheduledBroadcast)
-        .where(ScheduledBroadcast.id.in_(claimed_ids))
-        .order_by(ScheduledBroadcast.scheduled_for.asc(), ScheduledBroadcast.created_at.asc())
-    )
-    return list(result.scalars().all())
+        if row is not None:
+            claimed.append(row)
+    return claimed
 
 
 async def start_scheduled_broadcast(session: AsyncSession, broadcast_id: str) -> ScheduledBroadcast | None:
@@ -174,6 +181,8 @@ async def start_scheduled_broadcast(session: AsyncSession, broadcast_id: str) ->
         )
         .values(
             status=SCHEDULED_BROADCAST_STATUS_RUNNING,
+            worker_token=str(uuid.uuid4()),
+            lease_until=now + timedelta(seconds=LEASE_SECONDS),
             scheduled_for=now,
             started_at=now,
             cancelled_at=None,
@@ -186,23 +195,98 @@ async def start_scheduled_broadcast(session: AsyncSession, broadcast_id: str) ->
     return await get_scheduled_broadcast(session, broadcast_id)
 
 
+async def _owns_job(session, broadcast_id: str, token: str) -> bool:
+    """Не даёт старому процессу завершить уже перехваченную рассылку."""
+    return bool(
+        await session.scalar(
+            select(ScheduledBroadcast.id)
+            .where(ScheduledBroadcast.id == broadcast_id, ScheduledBroadcast.worker_token == token)
+            .with_for_update()
+        )
+    )
+
+
+async def clear_deliveries(session, broadcast_id: str) -> None:
+    """Удаляет адреса после окончательной фиксации результата."""
+    await session.execute(delete(BroadcastDelivery).where(BroadcastDelivery.broadcast_id == broadcast_id))
+
+
+def _summary(result: dict) -> dict:
+    """Исключает служебные адреса из хранимой статистики."""
+    if "stats" not in result:
+        return result
+    private = {"blocked_user_ids", "blocked_user_pairs", "blocked_observed_at", "reachable_at"}
+    return {**result, "stats": {key: value for key, value in result["stats"].items() if key not in private}}
+
+
 async def mark_scheduled_broadcast_sent(
     session: AsyncSession,
     broadcast_id: str,
     stats: dict,
+    *,
+    worker_token: str | None = None,
 ) -> ScheduledBroadcast | None:
+    if worker_token and not await _owns_job(session, broadcast_id, worker_token):
+        return await get_scheduled_broadcast(session, broadcast_id)
     now = datetime.now(timezone.utc)
-    await session.execute(
+    result = await session.execute(
         update(ScheduledBroadcast)
-        .where(ScheduledBroadcast.id == broadcast_id)
+        .where(
+            ScheduledBroadcast.id == broadcast_id,
+            ScheduledBroadcast.status == SCHEDULED_BROADCAST_STATUS_RUNNING,
+        )
         .values(
             status=SCHEDULED_BROADCAST_STATUS_SENT,
             sent_at=now,
-            stats_json=stats,
+            stats_json=_summary(stats),
             error_text=None,
             updated_at=datetime.utcnow(),
         )
     )
+    if not result.rowcount:
+        await session.execute(
+            update(ScheduledBroadcast)
+            .where(
+                ScheduledBroadcast.id == broadcast_id,
+                ScheduledBroadcast.status == SCHEDULED_BROADCAST_STATUS_CANCELLED,
+            )
+            .values(stats_json=_summary(stats), updated_at=datetime.utcnow())
+        )
+    if worker_token:
+        await clear_deliveries(session, broadcast_id)
+    return await get_scheduled_broadcast(session, broadcast_id)
+
+
+async def mark_scheduled_broadcast_cancelled(
+    session: AsyncSession,
+    broadcast_id: str,
+    stats: dict | None = None,
+    *,
+    worker_token: str | None = None,
+) -> ScheduledBroadcast | None:
+    """Сохраняет остановку запущенной рассылки и её частичный результат."""
+    if worker_token and not await _owns_job(session, broadcast_id, worker_token):
+        return await get_scheduled_broadcast(session, broadcast_id)
+    now = datetime.now(timezone.utc)
+    values = {
+        "status": SCHEDULED_BROADCAST_STATUS_CANCELLED,
+        "cancelled_at": func.coalesce(ScheduledBroadcast.cancelled_at, now),
+        "sent_at": None,
+        "error_text": None,
+        "updated_at": datetime.utcnow(),
+    }
+    if stats is not None:
+        values["stats_json"] = _summary(stats)
+    await session.execute(
+        update(ScheduledBroadcast)
+        .where(
+            ScheduledBroadcast.id == broadcast_id,
+            ScheduledBroadcast.status.in_((SCHEDULED_BROADCAST_STATUS_RUNNING, SCHEDULED_BROADCAST_STATUS_CANCELLED)),
+        )
+        .values(**values)
+    )
+    if worker_token:
+        await clear_deliveries(session, broadcast_id)
     return await get_scheduled_broadcast(session, broadcast_id)
 
 
@@ -210,10 +294,17 @@ async def mark_scheduled_broadcast_failed(
     session: AsyncSession,
     broadcast_id: str,
     error_text: str,
+    *,
+    worker_token: str | None = None,
 ) -> ScheduledBroadcast | None:
+    if worker_token and not await _owns_job(session, broadcast_id, worker_token):
+        return await get_scheduled_broadcast(session, broadcast_id)
     await session.execute(
         update(ScheduledBroadcast)
-        .where(ScheduledBroadcast.id == broadcast_id)
+        .where(
+            ScheduledBroadcast.id == broadcast_id,
+            ScheduledBroadcast.status == SCHEDULED_BROADCAST_STATUS_RUNNING,
+        )
         .values(
             status=SCHEDULED_BROADCAST_STATUS_FAILED,
             error_text=error_text,

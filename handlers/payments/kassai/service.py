@@ -1,6 +1,4 @@
-import hashlib
-import hmac
-import time
+from uuid import uuid4
 
 import aiohttp
 
@@ -11,28 +9,35 @@ from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from core.settings.payments_config import PAYMENTS_CONFIG
 from database import register_pending_payment
 from database.access.resolution import TelegramId
 from database.payments import resolve_payment_creation_owner
-from services.payments.checkout_snapshot import capture_payment_checkout
 from database.users import get_user_language
+from handlers.menu_dialog import menu_response, remember_menu
+from handlers.payments.access import balance_topup_enabled
 from handlers.payments.keyboards import (
-    balance_fallback_kb,
+    back_keyboard,
     build_amounts_keyboard,
     parse_amount_from_callback,
     pay_keyboard,
     payment_options_for_user,
+    reject_payment_amount,
 )
 from handlers.utils import edit_or_send_message
 from logger import logger
+from services.payments.checkout_snapshot import capture_payment_checkout
 from services.payments.currency_rates import (
     format_for_user,
     pick_currency,
     to_rub,
 )
+from services.payments.kassai.merchant import merchant_request_nonce, sign_merchant_request
+from services.payments.kassai.sberpay import resolve_sberpay_method
+from services.payments.limits import payment_limit_error
 from services.payments.owner_refs import payment_owner_token
 from services.payments.payment_links import register_payment_creator
-from settings.buttons import BACK, KASSAI_CARDS, KASSAI_SBP, PAY_2
+from settings.buttons import BACK, KASSAI_CARDS, KASSAI_SBERPAY, KASSAI_SBP, PAY_2
 from settings.config import (
     KASSAI_API_KEY,
     KASSAI_DOMAIN,
@@ -40,11 +45,11 @@ from settings.config import (
     KASSAI_IP,
     KASSAI_SHOP_ID,
     KASSAI_SUCCESS_URL,
-    PROVIDERS_ENABLED,
 )
 from settings.texts import (
     KASSAI_CARDS_DESCRIPTION,
     KASSAI_PAYMENT_MESSAGE,
+    KASSAI_SBERPAY_DESCRIPTION,
     KASSAI_SBP_DESCRIPTION,
 )
 
@@ -63,13 +68,19 @@ class ReplenishBalanceKassaiState(StatesGroup):
 
 KASSAI_METHODS = {
     "cards": {
-        "enable": PROVIDERS_ENABLED.get("KASSAI_CARDS", False),
+        "provider_key": "KASSAI_CARDS",
         "method": 36,
         "button": KASSAI_CARDS,
         "desc": KASSAI_CARDS_DESCRIPTION,
     },
+    "sberpay": {
+        "provider_key": "KASSAI_SBERPAY",
+        "method": None,
+        "button": KASSAI_SBERPAY,
+        "desc": KASSAI_SBERPAY_DESCRIPTION,
+    },
     "sbp": {
-        "enable": PROVIDERS_ENABLED.get("KASSAI_SBP", False),
+        "provider_key": "KASSAI_SBP",
         "method": 44,
         "button": KASSAI_SBP,
         "desc": KASSAI_SBP_DESCRIPTION,
@@ -77,7 +88,7 @@ KASSAI_METHODS = {
 }
 
 
-@router.callback_query(F.data == "pay_kassai", flags={"popup": True})
+@router.callback_query(F.data == "pay_kassai", flags={"popup": True, "balance_topup": "checkout"})
 async def process_callback_pay_kassai(
     callback_query: types.CallbackQuery,
     state: FSMContext,
@@ -92,7 +103,7 @@ async def process_callback_pay_kassai(
 
         if method_name:
             method = KASSAI_METHODS.get(method_name)
-            if not method or not method["enable"]:
+            if not method or not PAYMENTS_CONFIG.get(method["provider_key"], False):
                 await edit_or_send_message(
                     target_message=callback_query.message,
                     text="Ошибка: выбранный способ оплаты недоступен.",
@@ -125,14 +136,14 @@ async def process_callback_pay_kassai(
 
         builder = InlineKeyboardBuilder()
         for name, method in KASSAI_METHODS.items():
-            if method["enable"]:
+            if PAYMENTS_CONFIG.get(method["provider_key"], False):
                 builder.row(
                     InlineKeyboardButton(
                         text=method["button"],
                         callback_data=f"kassai_method|{name}",
                     )
                 )
-        builder.row(InlineKeyboardButton(text=BACK, callback_data="balance"))
+        builder.row(InlineKeyboardButton(text=BACK, callback_data="balance" if balance_topup_enabled() else "profile"))
 
         await edit_or_send_message(
             target_message=callback_query.message,
@@ -153,12 +164,12 @@ async def process_callback_pay_kassai(
         )
 
 
-@router.callback_query(F.data.startswith("kassai_method|"))
+@router.callback_query(F.data.startswith("kassai_method|"), flags={"balance_topup": True})
 async def process_method_selection(callback_query: types.CallbackQuery, state: FSMContext, session: AsyncSession):
     method_name = callback_query.data.split("|")[1]
     method = KASSAI_METHODS.get(method_name)
 
-    if not method or not method["enable"]:
+    if not method or not PAYMENTS_CONFIG.get(method["provider_key"], False):
         await edit_or_send_message(
             target_message=callback_query.message,
             text="Ошибка: выбранный способ оплаты недоступен.",
@@ -188,7 +199,7 @@ async def process_method_selection(callback_query: types.CallbackQuery, state: F
     await state.set_state(ReplenishBalanceKassaiState.choosing_amount)
 
 
-@router.callback_query(F.data.startswith("kassai_custom_amount|"))
+@router.callback_query(F.data.startswith("kassai_custom_amount|"), flags={"balance_topup": True})
 async def process_custom_amount_button(callback_query: types.CallbackQuery, state: FSMContext, session: AsyncSession):
     method_name = callback_query.data.split("|")[1]
     await state.update_data(kassai_method=method_name)
@@ -205,18 +216,19 @@ async def process_custom_amount_button(callback_query: types.CallbackQuery, stat
         text=f"Пожалуйста, введите сумму пополнения в {currency_text}.",
         reply_markup=builder.as_markup(),
     )
+    await remember_menu(callback_query.message, state, "kassai_prompt")
     await state.set_state(ReplenishBalanceKassaiState.entering_custom_amount)
 
 
-@router.message(ReplenishBalanceKassaiState.entering_custom_amount)
+@router.message(ReplenishBalanceKassaiState.entering_custom_amount, flags={"balance_topup": True})
 async def handle_custom_amount_input(message: types.Message, state: FSMContext, session: AsyncSession):
+    respond = await menu_response(message, state, "kassai_prompt")
     data = await state.get_data()
     method_name = data.get("kassai_method")
     method = KASSAI_METHODS.get(method_name)
 
-    if not method or not method["enable"]:
-        await edit_or_send_message(
-            target_message=message,
+    if not method or not PAYMENTS_CONFIG.get(method["provider_key"], False):
+        await respond(
             text="Ошибка: выбранный способ оплаты недоступен.",
             reply_markup=InlineKeyboardMarkup(inline_keyboard=[]),
         )
@@ -230,31 +242,10 @@ async def handle_custom_amount_input(message: types.Message, state: FSMContext, 
         if user_amount <= 0:
             raise ValueError
 
-        if method_name == "cards":
-            min_amount = 1 if currency == "USD" else 50
-            currency_symbol = "$" if currency == "USD" else "₽"
-            if user_amount < min_amount:
-                await edit_or_send_message(
-                    target_message=message,
-                    text=f"❌ Минимальная сумма для оплаты картой — {currency_symbol}{min_amount}.",
-                    reply_markup=balance_fallback_kb(),
-                )
-                return
-        elif method_name == "sbp":
-            min_amount = 1 if currency == "USD" else 10
-            currency_symbol = "$" if currency == "USD" else "₽"
-            if user_amount < min_amount:
-                await edit_or_send_message(
-                    target_message=message,
-                    text=f"❌ Минимальная сумма для оплаты через СБП — {currency_symbol}{min_amount}.",
-                    reply_markup=balance_fallback_kb(),
-                )
-                return
     except Exception:
-        await edit_or_send_message(
-            target_message=message,
+        await respond(
             text="❌ Некорректная сумма. Введите целое число больше 0.",
-            reply_markup=InlineKeyboardMarkup(inline_keyboard=[]),
+            reply_markup=back_keyboard(f"pay_kassai_{method_name}"),
         )
         return
 
@@ -265,14 +256,17 @@ async def handle_custom_amount_input(message: types.Message, state: FSMContext, 
         async with aiohttp.ClientSession(timeout=timeout) as session_http:
             amount_rub = int(await to_rub(user_amount, "USD", session=session_http))
 
+    if await reject_payment_amount(
+        message, method["provider_key"], amount_rub, respond=respond, back_cb=f"pay_kassai_{method_name}"
+    ):
+        return
     await state.update_data(amount=amount_rub)
     payment_url = await generate_kassai_payment_link(amount_rub, TelegramId(message.from_user.id), method, session)
 
     if not payment_url or payment_url == "https://fk.life/":
-        await edit_or_send_message(
-            target_message=message,
+        await respond(
             text="❌ Произошла ошибка при создании платежа. Попробуйте позже или выберите другой способ оплаты.",
-            reply_markup=InlineKeyboardMarkup(inline_keyboard=[]),
+            reply_markup=back_keyboard(f"pay_kassai_{method_name}"),
         )
         return
 
@@ -281,8 +275,7 @@ async def handle_custom_amount_input(message: types.Message, state: FSMContext, 
     tg_id = TelegramId(message.from_user.id)
     amount_text = await format_for_user(session, tg_id, float(amount_rub), language_code, force_currency="RUB")
 
-    await edit_or_send_message(
-        target_message=message,
+    await respond(
         text=KASSAI_PAYMENT_MESSAGE.format(amount=amount_text),
         reply_markup=confirm_keyboard,
     )
@@ -290,21 +283,24 @@ async def handle_custom_amount_input(message: types.Message, state: FSMContext, 
     await state.set_state(ReplenishBalanceKassaiState.waiting_for_payment_confirmation)
 
 
-@router.callback_query(F.data.startswith("kassai_cards_amount|") | F.data.startswith("kassai_sbp_amount|"))
+@router.callback_query(
+    F.data.startswith(tuple(f"kassai_{name}_amount|" for name in KASSAI_METHODS)),
+    flags={"balance_topup": True},
+)
 async def process_amount_selection(callback_query: types.CallbackQuery, state: FSMContext, session: AsyncSession):
-    amount = parse_amount_from_callback(callback_query.data, prefixes=["kassai_cards", "kassai_sbp"])
+    method_name = callback_query.data.split("_amount|", 1)[0].removeprefix("kassai_")
+    amount = parse_amount_from_callback(callback_query.data, prefixes=[f"kassai_{name}" for name in KASSAI_METHODS])
     if amount is None:
         await edit_or_send_message(
             target_message=callback_query.message,
             text="Некорректная сумма.",
-            reply_markup=InlineKeyboardMarkup(inline_keyboard=[]),
+            reply_markup=back_keyboard(f"pay_kassai_{method_name}"),
         )
         return
 
-    method_name = "cards" if callback_query.data.startswith("kassai_cards") else "sbp"
     method = KASSAI_METHODS.get(method_name)
 
-    if not method or not method["enable"]:
+    if not method or not PAYMENTS_CONFIG.get(method["provider_key"], False):
         await edit_or_send_message(
             target_message=callback_query.message,
             text="Ошибка: выбранный способ оплаты недоступен.",
@@ -312,19 +308,9 @@ async def process_amount_selection(callback_query: types.CallbackQuery, state: F
         )
         return
 
-    if method_name == "cards" and amount < 50:
-        await edit_or_send_message(
-            target_message=callback_query.message,
-            text="❌ Минимальная сумма для оплаты картой — 50₽.",
-            reply_markup=balance_fallback_kb(),
-        )
-        return
-    elif method_name == "sbp" and amount < 10:
-        await edit_or_send_message(
-            target_message=callback_query.message,
-            text="❌ Минимальная сумма для оплаты через СБП — 10₽.",
-            reply_markup=balance_fallback_kb(),
-        )
+    if await reject_payment_amount(
+        callback_query.message, method["provider_key"], amount, back_cb=f"pay_kassai_{method_name}"
+    ):
         return
 
     await state.update_data(amount=amount)
@@ -334,7 +320,7 @@ async def process_amount_selection(callback_query: types.CallbackQuery, state: F
         await edit_or_send_message(
             target_message=callback_query.message,
             text="❌ Произошла ошибка при создании платежа. Попробуйте позже или выберите другой способ оплаты.",
-            reply_markup=InlineKeyboardMarkup(inline_keyboard=[]),
+            reply_markup=back_keyboard(f"pay_kassai_{method_name}"),
         )
         return
 
@@ -365,10 +351,17 @@ async def generate_kassai_payment_link(
     metadata: dict | None = None,
 ) -> str:
     """Создаёт заказ KassaI и возвращает ссылку на оплату."""
+    method_id = method["method"]
+    if method.get("provider_key") == "KASSAI_SBERPAY":
+        method_id = await resolve_sberpay_method()
+        if method_id is None:
+            logger.warning("KassaAI: не удалось однозначно определить доступный способ SberPay")
+            return ""
     tg_id = await resolve_payment_creation_owner(session, tg_id)
     metadata = await capture_payment_checkout(session, tg_id, metadata)
-    nonce = int(time.time())
-    unique_payment_id = payment_id or f"{nonce}_{payment_owner_token(tg_id)}"
+    if session is not None:
+        await session.commit()
+    unique_payment_id = payment_id or f"{uuid4().hex}_{payment_owner_token(tg_id)}"
     url = "https://api.fk.life/v1/orders/create"
 
     headers = {"Content-Type": "application/json"}
@@ -378,8 +371,7 @@ async def generate_kassai_payment_link(
 
     data_for_signature = {
         "shopId": KASSAI_SHOP_ID,
-        "nonce": nonce,
-        "i": method["method"],
+        "i": method_id,
         "email": client_email,
         "ip": client_ip,
         "amount": int(amount),
@@ -389,14 +381,14 @@ async def generate_kassai_payment_link(
         "paymentId": unique_payment_id,
     }
 
-    sign_string = "|".join(str(data_for_signature[k]) for k in sorted(data_for_signature.keys()))
-    signature = hmac.new(KASSAI_API_KEY.encode("utf-8"), sign_string.encode("utf-8"), hashlib.sha256).hexdigest()
-
-    data = {**data_for_signature, "signature": signature}
-
     timeout = aiohttp.ClientTimeout(total=60, connect=10)
     try:
-        async with aiohttp.ClientSession(timeout=timeout) as http_session:
+        async with (
+            merchant_request_nonce(KASSAI_SHOP_ID) as nonce,
+            aiohttp.ClientSession(timeout=timeout) as http_session,
+        ):
+            data_for_signature["nonce"] = nonce
+            data = {**data_for_signature, "signature": sign_merchant_request(data_for_signature, KASSAI_API_KEY)}
             async with http_session.post(url, headers=headers, json=data, timeout=60) as resp:
                 if resp.status == 200:
                     try:
@@ -450,14 +442,12 @@ def create_link_factory(method_name: str):
         if currency != "RUB":
             raise ValueError("KassaI поддерживает только RUB")
         method = KASSAI_METHODS.get(method_name)
-        if not method or not method.get("enable"):
+        if not method or not PAYMENTS_CONFIG.get(method["provider_key"], False):
             raise ValueError("Способ оплаты KassaI недоступен")
         amount_int = int(amount)
-        payment_id = f"{int(time.time())}_{payment_owner_token(tg_id)}"
-        if method_name == "cards" and amount_int < 50:
-            raise ValueError("Минимальная сумма для карт — 50₽")
-        if method_name == "sbp" and amount_int < 10:
-            raise ValueError("Минимальная сумма для СБП — 10₽")
+        payment_id = f"{uuid4().hex}_{payment_owner_token(tg_id)}"
+        if error := payment_limit_error(method["provider_key"], amount):
+            raise ValueError(error)
         url = await generate_kassai_payment_link(
             amount_int,
             tg_id,
@@ -477,3 +467,4 @@ def create_link_factory(method_name: str):
 
 register_payment_creator("KASSAI_CARDS", create_link_factory("cards"))
 register_payment_creator("KASSAI_SBP", create_link_factory("sbp"))
+register_payment_creator("KASSAI_SBERPAY", create_link_factory("sberpay"))

@@ -27,9 +27,12 @@ from database import (
 )
 from database.access.resolution import TelegramId, UserId
 from database.payments import resolve_payment_creation_owner
-from services.payments.checkout_snapshot import capture_payment_checkout
+from handlers.payments.access import balance_topup_enabled
+from handlers.payments.constants import ALLOWED_TEMP_PAYMENT_STATES
+from handlers.payments.keyboards import reject_payment_amount
 from handlers.utils import edit_or_send_message
 from logger import logger
+from services.payments.checkout_snapshot import capture_payment_checkout
 from services.payments.owner_refs import parse_payment_owner, payment_owner_token
 from services.payments.payment_links import register_payment_creator
 from settings.buttons import BACK, PAY_2
@@ -76,7 +79,7 @@ def generate_payment_link(amount: float, order_id: str, tg_id: int, currency: st
     return full_url
 
 
-@router.callback_query(F.data == "pay_freekassa")
+@router.callback_query(F.data == "pay_freekassa", flags={"balance_topup": "checkout"})
 async def process_callback_pay_freekassa(callback_query: types.CallbackQuery, state: FSMContext, session: Any):
     tg_id = TelegramId(callback_query.message.chat.id)
     logger.info(f"User {tg_id} initiated Freekassa payment.")
@@ -101,7 +104,7 @@ async def process_callback_pay_freekassa(callback_query: types.CallbackQuery, st
                     callback_data=f"freekassa_amount|{PAYMENT_OPTIONS[i]['callback_data']}",
                 )
             )
-    builder.row(InlineKeyboardButton(text=BACK, callback_data="balance"))
+    builder.row(InlineKeyboardButton(text=BACK, callback_data="balance" if balance_topup_enabled() else "profile"))
 
     key_count = await get_key_count(session, tg_id)
 
@@ -131,7 +134,7 @@ async def process_callback_pay_freekassa(callback_query: types.CallbackQuery, st
     logger.info(f"Displayed amount selection for user {tg_id}.")
 
 
-@router.callback_query(F.data.startswith("freekassa_amount|"))
+@router.callback_query(F.data.startswith("freekassa_amount|"), flags={"balance_topup": True})
 async def process_amount_selection(
     callback_query: types.CallbackQuery, state: FSMContext, session: AsyncSession | None = None
 ):
@@ -143,7 +146,7 @@ async def process_amount_selection(
         await edit_or_send_message(
             target_message=callback_query.message,
             text="Ошибка: данные повреждены.",
-            reply_markup=types.InlineKeyboardMarkup(),
+            reply_markup=types.InlineKeyboardMarkup(inline_keyboard=[]),
         )
         return
 
@@ -157,10 +160,12 @@ async def process_amount_selection(
         await edit_or_send_message(
             target_message=callback_query.message,
             text="Некорректная сумма.",
-            reply_markup=types.InlineKeyboardMarkup(),
+            reply_markup=types.InlineKeyboardMarkup(inline_keyboard=[]),
         )
         return
 
+    if await reject_payment_amount(callback_query.message, "FREEKASSA", amount):
+        return
     await state.update_data(amount=amount)
     logger.info(f"User {callback_query.message.chat.id} selected amount: {amount}.")
 
@@ -283,7 +288,7 @@ async def freekassa_webhook(request: web.Request):
         return web.Response(status=500, text="Internal server error")
 
 
-@router.callback_query(F.data == "enter_custom_amount_freekassa")
+@router.callback_query(F.data == "enter_custom_amount_freekassa", flags={"balance_topup": True})
 async def process_custom_amount_selection(callback_query: types.CallbackQuery, state: FSMContext):
     tg_id = TelegramId(callback_query.message.chat.id)
     logger.info(f"User {tg_id} chose to enter a custom amount.")
@@ -300,7 +305,7 @@ async def process_custom_amount_selection(callback_query: types.CallbackQuery, s
     await state.set_state(ReplenishBalanceState.waiting_for_payment_confirmation_freekassa)
 
 
-@router.message(ReplenishBalanceState.waiting_for_payment_confirmation_freekassa)
+@router.message(ReplenishBalanceState.waiting_for_payment_confirmation_freekassa, flags={"balance_topup": True})
 async def handle_custom_amount_input(
     message: types.Message | types.CallbackQuery,
     state: FSMContext = None,
@@ -323,7 +328,7 @@ async def handle_custom_amount_input(
             await edit_or_send_message(
                 target_message=target_message,
                 text="Данные для оплаты не найдены. Попробуйте снова.",
-                reply_markup=types.InlineKeyboardMarkup(),
+                reply_markup=types.InlineKeyboardMarkup(inline_keyboard=[]),
             )
             return
 
@@ -334,10 +339,12 @@ async def handle_custom_amount_input(
             await edit_or_send_message(
                 target_message=target_message,
                 text="Недостаточная сумма для пополнения.",
-                reply_markup=types.InlineKeyboardMarkup(),
+                reply_markup=types.InlineKeyboardMarkup(inline_keyboard=[]),
             )
             return
 
+        if await reject_payment_amount(target_message, "FREEKASSA", amount):
+            return
         order_id = f"order_{payment_owner_token(payment_owner)}_{int(amount)}_{uuid.uuid4().hex}"
         metadata = await capture_payment_checkout(session, payment_owner)
         payment_url = generate_payment_link(amount, order_id, tg_id)
@@ -355,11 +362,13 @@ async def handle_custom_amount_input(
             message_text = (
                 f"Вы выбрали пополнение на {amount} рублей для продления ключа. Перейдите по ссылке для оплаты:"
             )
+        elif state_type in ALLOWED_TEMP_PAYMENT_STATES:
+            message_text = DEFAULT_PAYMENT_MESSAGE.format(amount=amount)
         else:
             await edit_or_send_message(
                 target_message=target_message,
                 text="Некорректное состояние данных. Попробуйте снова.",
-                reply_markup=types.InlineKeyboardMarkup(),
+                reply_markup=types.InlineKeyboardMarkup(inline_keyboard=[]),
             )
             return
 
@@ -384,7 +393,7 @@ async def handle_custom_amount_input(
         await edit_or_send_message(
             target_message=target_message,
             text="Произошла ошибка при создании платежа. Попробуйте позже.",
-            reply_markup=types.InlineKeyboardMarkup(),
+            reply_markup=types.InlineKeyboardMarkup(inline_keyboard=[]),
         )
 
 

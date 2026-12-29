@@ -1,12 +1,15 @@
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 
-from sqlalchemy import delete, select, update
+from sqlalchemy import and_, delete, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm.attributes import set_committed_value
 
 from core.client_origin import client_origin
 from core.redis_cache import cache_delete, cache_key
-from database.models import Identity, IdentitySession
-from settings.config import API_TOKEN_TTL_DAYS
+from database.admins import is_configured_web_admin
+from database.models import Identity, IdentitySession, ManualBan, User
+from database.timestamps import utc_now_naive
+from settings.config import ADMIN_ID, API_TOKEN_TTL_DAYS
 
 
 _LAST_SEEN_TOUCH_SECONDS = 60
@@ -48,6 +51,29 @@ def _device_label_from_user_agent(user_agent: str | None) -> str:
     return f"{browser} · {platform}"[:128]
 
 
+class SessionUnavailableError(Exception):
+    """Веб-сессия недоступна для этого клиента."""
+
+
+def _shadow_ban(identity_id, tg_id):
+    """Проверяет бан владельца, включая ещё не привязанный Telegram-профиль."""
+    owner = User.identity_id == identity_id
+    if tg_id is not None:
+        owner = or_(owner, and_(User.identity_id.is_(None), User.tg_id == tg_id, User.tg_id > 0))
+    return (
+        select(ManualBan.user_id)
+        .join(User, User.id == ManualBan.user_id)
+        .where(owner, ManualBan.reason == "shadow", or_(ManualBan.until.is_(None), ManualBan.until > datetime.now(UTC)))
+        .exists()
+    )
+
+
+def _protected_admin(identity: Identity) -> bool:
+    """Сохраняет доступ назначенным в конфигурации администраторам."""
+    admins = ADMIN_ID if isinstance(ADMIN_ID, list | tuple | set) else (ADMIN_ID,)
+    return (identity.tg_id is not None and identity.tg_id in admins) or is_configured_web_admin(identity)
+
+
 async def create_identity_session(
     session: AsyncSession,
     *,
@@ -58,8 +84,10 @@ async def create_identity_session(
     device_label: str | None = None,
 ) -> IdentitySession:
     """Создаёт/переиспользует сессию: один и тот же device (identity + user_agent) не плодит дубли."""
+    if not _protected_admin(identity) and await session.scalar(select(_shadow_ban(identity.id, identity.tg_id))):
+        raise SessionUnavailableError
     origin = client_origin()
-    now = datetime.utcnow()
+    now = utc_now_naive()
     expires_at = now + timedelta(days=API_TOKEN_TTL_DAYS) if API_TOKEN_TTL_DAYS else None
     label = device_label or _device_label_from_user_agent(user_agent)
 
@@ -117,13 +145,28 @@ async def create_identity_session(
     return obj
 
 
-async def get_session_by_token_hash(session: AsyncSession, token_hash: str) -> IdentitySession | None:
-    result = await session.execute(select(IdentitySession).where(IdentitySession.token_hash == token_hash))
-    return result.scalar_one_or_none()
+async def get_session_by_token_hash(
+    session: AsyncSession, token_hash: str, *, owner_id: int | None = None
+) -> IdentitySession | None:
+    """Сверяет токен, теневой бан и при необходимости владельца потока."""
+    query = (
+        select(IdentitySession, Identity, _shadow_ban(Identity.id, Identity.tg_id))
+        .join(Identity, Identity.id == IdentitySession.identity_id)
+        .where(IdentitySession.token_hash == token_hash)
+    )
+    if owner_id is not None:
+        query = query.where(select(User.id).where(User.id == owner_id, User.identity_id == Identity.id).exists())
+    row = (await session.execute(query)).one_or_none()
+    if row is None:
+        return None
+    auth_session, identity, shadow = row
+    if shadow and not _protected_admin(identity):
+        return None
+    return auth_session
 
 
 async def list_sessions_for_identity(session: AsyncSession, identity_id: str) -> list[IdentitySession]:
-    now = datetime.utcnow()
+    now = utc_now_naive()
     result = await session.execute(
         select(IdentitySession)
         .where(IdentitySession.identity_id == identity_id)
@@ -176,17 +219,35 @@ async def delete_other_sessions(session: AsyncSession, *, identity_id: str, keep
 
 
 async def touch_session_last_seen(session: AsyncSession, sess: IdentitySession) -> None:
-    """Обновляет last_seen_at, но только если прошло ≥60 секунд — чтобы не писать в БД на каждый запрос."""
-    now = datetime.utcnow()
-    if (now - sess.last_seen_at).total_seconds() < _LAST_SEEN_TOUCH_SECONDS:
+    """Обновляет время активности без ожидания занятой сессии."""
+    now = utc_now_naive()
+    cutoff = now - timedelta(seconds=_LAST_SEEN_TOUCH_SECONDS)
+    if sess.last_seen_at > cutoff:
         return
-    await session.execute(update(IdentitySession).where(IdentitySession.id == sess.id).values(last_seen_at=now))
-    sess.last_seen_at = now
+    available = (
+        select(IdentitySession.id)
+        .where(
+            IdentitySession.id == sess.id,
+            IdentitySession.token_hash == sess.token_hash,
+            IdentitySession.last_seen_at <= cutoff,
+        )
+        .with_for_update(skip_locked=True)
+        .scalar_subquery()
+    )
+    updated = await session.scalar(
+        update(IdentitySession)
+        .where(IdentitySession.id == available)
+        .values(last_seen_at=now)
+        .returning(IdentitySession.last_seen_at)
+        .execution_options(synchronize_session=False)
+    )
+    if updated is not None:
+        set_committed_value(sess, "last_seen_at", updated)
 
 
 async def cleanup_expired_sessions(session: AsyncSession) -> int:
     """Удаляет все сессии с expires_at в прошлом. Возвращает количество удалённых."""
-    now = datetime.utcnow()
+    now = utc_now_naive()
     result = await session.execute(
         delete(IdentitySession).where(IdentitySession.expires_at.is_not(None)).where(IdentitySession.expires_at <= now)
     )

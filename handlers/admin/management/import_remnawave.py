@@ -3,6 +3,7 @@ import re
 import time
 
 from datetime import datetime
+from html import escape
 
 from aiogram import F
 from aiogram.types import CallbackQuery
@@ -112,7 +113,7 @@ async def show_remnawave_clients(callback: CallbackQuery, session: AsyncSession)
         for i, user in enumerate(users[:3], 1):
             email = user.get("email") or user.get("username") or "-"
             expire = (user.get("expireAt") or "")[:10]
-            preview.append(f"{i}. {email}: до {expire}")
+            preview.append(f"{i}. <code>{escape(email)}</code>: до <code>{escape(expire)}</code>")
 
         await callback.message.edit_text(
             menu_text(

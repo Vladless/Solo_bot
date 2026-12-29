@@ -5,6 +5,7 @@ import secrets
 import string
 
 from datetime import datetime, timedelta, timezone
+from tempfile import TemporaryDirectory
 
 import aiofiles
 
@@ -24,6 +25,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from bot import bot
+from core.client_origin import ORIGIN_BOT, ORIGIN_WEBAPP, client_origin
 from database.access.resolution import TelegramId, resolve_user_optional
 from database.models import Key, Notification
 from logger import logger
@@ -71,13 +73,16 @@ async def safe_answer_inline_query(inline_query: InlineQuery, *args: object, **k
 
 
 async def generate_random_email(
-    length: int = 8,
+    length: int = 16,
     session: AsyncSession | None = None,
     max_attempts: int = 20,
 ) -> str:
-    alphabet = string.ascii_lowercase + string.digits
+    """Создаёт уникальное имя подписки с префиксом канала."""
+    if length <= 0:
+        raise ValueError("Длина номера подписки должна быть положительной")
+    prefix = {ORIGIN_BOT: "b", ORIGIN_WEBAPP: "w"}.get(client_origin(), "s")
     for _ in range(max_attempts):
-        candidate = "".join(secrets.choice(alphabet) for _ in range(length)) if length > 0 else ""
+        candidate = prefix + "-" + "".join(secrets.choice(string.digits) for _ in range(length))
         if not session:
             return candidate
         exists = await session.execute(select(Key.email).where(Key.email == candidate).limit(1))
@@ -254,6 +259,18 @@ def find_media_file(original_path: str) -> str | None:
             return fallback_path
 
     return None
+
+
+async def send_qr_code(target_message: Message, qr_data: str, text: str, reply_markup: InlineKeyboardMarkup) -> None:
+    """Генерирует и отправляет QR-код в рамках одного запроса."""
+    from core.executor import run_cpu
+    from utils.cpu_tasks import generate_qr_file
+
+    with TemporaryDirectory() as directory:
+        path = await run_cpu(generate_qr_file, qr_data, os.path.join(directory, "qr.png"))
+        await edit_or_send_message(
+            target_message=target_message, text=text, reply_markup=reply_markup, media_path=path, disable_cache=True
+        )
 
 
 async def edit_or_send_message(

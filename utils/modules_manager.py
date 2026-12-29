@@ -3,6 +3,8 @@ import json
 import os
 import sys
 
+from pathlib import Path
+
 from aiogram import Router
 
 from core.executor import run_io
@@ -192,6 +194,13 @@ class ModulesManager:
         except (OSError, ValueError, TypeError, AttributeError):
             return False
         return name not in disabled and (name not in self.registry or self.is_enabled(name))
+
+    def is_installed_and_available(self, name: str) -> bool:
+        """Проверяет доступность установленного модуля для бота и API."""
+        if not self.is_available(name):
+            return False
+        directory = Path(__file__).resolve().parents[1] / self.base / name
+        return (directory / "router.py").is_file() or (directory / "api.py").is_file()
 
 
 manager = ModulesManager()

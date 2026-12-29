@@ -3,6 +3,7 @@ import time
 
 from collections import deque
 from collections.abc import Awaitable, Callable
+from datetime import UTC, datetime
 from typing import Any
 
 from aiogram import Bot
@@ -12,20 +13,20 @@ from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError, Teleg
 from aiogram.types import InlineKeyboardMarkup
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from core.executor import spawn
 from core.settings.modes_config import resolve_protect_content
-from database import async_session_maker, save_blocked_user_ids
+from database import async_session_maker
 from database.access.resolution import TelegramId, UserId, chat_id_for_user
-from database.bans import save_blocked_user_pairs
+from database.broadcast_delivery import DeliveryJournal, email_key
 from database.broadcasts import get_broadcast_addresses
 from database.db import isolated_sessionmaker
 from handlers.admin.sender.sender_utils import get_recipient_emails, is_telegram_chat_id, parse_channels
 from logger import logger
+from services.broadcast_control import BroadcastRun, wait_broadcast_delay
+from utils.telegram_delivery import log_telegram_delivery_error, unreachable_chat_reason
 
 
 DEFAULT_MESSAGES_PER_SECOND = 25
 MAX_RETRY_ATTEMPTS = 5
-MAX_RETRY_AFTER_SECONDS = 120.0
 
 
 def run_broadcast_in_thread(
@@ -36,6 +37,7 @@ def run_broadcast_in_thread(
     keyboard_data: dict | None,
     progress_cb: Callable[[int, int, int, int, int], None] | None = None,
     channel: str = "both",
+    run: BroadcastRun | None = None,
 ) -> dict:
     """Запускает рассылку в отдельном цикле событий."""
     loop = asyncio.new_event_loop()
@@ -61,13 +63,14 @@ def run_broadcast_in_thread(
             if progress_cb:
                 progress_cb(completed, total, sent, failed, pending)
 
-        async def run() -> dict:
+        async def execute() -> dict:
             async with isolated_sessionmaker() as sessionmaker:
                 service = BroadcastService(
                     bot=bot,
                     session=None,
                     messages_per_second=DEFAULT_MESSAGES_PER_SECOND,
                     sessionmaker=sessionmaker,
+                    run=run,
                 )
                 return await service.broadcast(
                     messages,
@@ -77,7 +80,7 @@ def run_broadcast_in_thread(
                     channel=channel,
                 )
 
-        return loop.run_until_complete(run())
+        return loop.run_until_complete(execute())
     finally:
         if bot is not None and bot.session is not None:
             try:
@@ -101,7 +104,7 @@ def _keyboard_url(keyboard: Any) -> str | None:
 
 
 class BroadcastMessage:
-    __slots__ = ("tg_id", "user_id", "text", "photo", "keyboard", "attempts", "retry_at")
+    __slots__ = ("tg_id", "user_id", "text", "photo", "keyboard", "attempts", "retry_at", "attempt_started_at")
 
     def __init__(
         self, tg_id: int, text: str, photo: str | None = None, keyboard: Any = None, user_id: int | None = None
@@ -113,6 +116,7 @@ class BroadcastMessage:
         self.keyboard = keyboard
         self.attempts = 0
         self.retry_at = 0.0
+        self.attempt_started_at: datetime | None = None
 
 
 class RateLimiter:
@@ -127,22 +131,25 @@ class RateLimiter:
         while self.send_times and self.send_times[0] <= cutoff_time:
             self.send_times.popleft()
 
-    async def acquire(self):
+    async def acquire(self, run: BroadcastRun | None = None) -> bool:
         async with self.lock:
             while True:
-                now = time.time()
+                if run is not None and run.stop_event.is_set():
+                    return False
+                now = time.monotonic()
 
                 self._clean_old_timestamps(now)
 
                 if len(self.send_times) < self.max_rate:
                     self.send_times.append(now)
-                    return
+                    return True
 
                 oldest_timestamp = self.send_times[0]
                 time_to_wait = (oldest_timestamp + self.window) - now
 
                 if time_to_wait > 0:
-                    await asyncio.sleep(time_to_wait + 0.001)
+                    if await wait_broadcast_delay(run, time_to_wait + 0.001):
+                        return False
 
 
 class BroadcastService:
@@ -153,26 +160,40 @@ class BroadcastService:
         messages_per_second: int = DEFAULT_MESSAGES_PER_SECOND,
         max_attempts: int = MAX_RETRY_ATTEMPTS,
         sessionmaker: async_sessionmaker[AsyncSession] | None = None,
+        run: BroadcastRun | None = None,
     ) -> None:
         self.bot = bot
+        self.run = run
         self._session = session
         self._sessionmaker = sessionmaker or async_session_maker
+        self.journal = DeliveryJournal(run, self._sessionmaker) if run and run.worker_token else None
+        self.deliveries = {}
         self.rate_limiter = RateLimiter(max_rate=messages_per_second)
         self.max_attempts = max_attempts
         self.blocked_users: set[int] = set()
         self.blocked_user_pairs: set[tuple[UserId, int]] = set()
+        self.blocked_observed_at: dict[int, datetime] = {}
+        self.reachable_at: dict[int, datetime] = {}
         self._owner_check_lock = asyncio.Lock()
         self.queue: asyncio.Queue = asyncio.Queue()
         self.results: list[bool] = []
         self.total_sent = 0
         self.pending_retries = 0
+        self._retry_tasks: set[asyncio.Task] = set()
+        self._active_sends = 0
         self.start_time: float | None = None
         self.is_running = False
         self._bot_chat_url_cache: str | None = None
 
+    def _stopped(self) -> bool:
+        return self.run is not None and self.run.stop_event.is_set()
+
     async def _send_single_message(self, msg: BroadcastMessage) -> str:
         try:
-            await self.rate_limiter.acquire()
+            if not await self.rate_limiter.acquire(self.run):
+                return "stopped"
+            if self.journal and not await self.journal.change(msg.user_id, "bot", "sending", starting=True):
+                return "stopped"
             if msg.user_id is not None:
                 if self._session is not None:
                     async with self._owner_check_lock:
@@ -184,6 +205,11 @@ class BroadcastService:
                     logger.info(f"[Broadcast] Пропущен устаревший адрес получателя user_id={msg.user_id}")
                     return "fail"
 
+            if self._stopped():
+                if self.journal:
+                    await self.journal.change(msg.user_id, "bot", "pending")
+                return "stopped"
+            msg.attempt_started_at = datetime.now(UTC)
             if msg.photo:
                 await self.bot.send_photo(
                     chat_id=msg.tg_id,
@@ -200,51 +226,59 @@ class BroadcastService:
                     reply_markup=msg.keyboard,
                 )
 
+            previous = self.reachable_at.get(msg.tg_id)
+            if previous is None or msg.attempt_started_at > previous:
+                self.reachable_at[msg.tg_id] = msg.attempt_started_at
             return "ok"
 
         except TelegramRetryAfter as e:
-            wait_seconds = min(float(e.retry_after), MAX_RETRY_AFTER_SECONDS)
+            wait_seconds = max(0.0, float(e.retry_after))
             msg.attempts += 1
-            msg.retry_at = time.time() + wait_seconds
+            msg.retry_at = time.monotonic() + wait_seconds
             logger.warning(
                 f"⚠️ Flood control для {msg.tg_id}: повтор через {wait_seconds:.0f} сек "
                 f"(попытка {msg.attempts}/{self.max_attempts})"
             )
             return "retry"
 
-        except TelegramForbiddenError:
-            logger.warning(f"🚫 Бот заблокирован пользователем {msg.tg_id}")
-            if is_telegram_chat_id(msg.tg_id):
+        except TelegramForbiddenError as error:
+            reason = unreachable_chat_reason(error)
+            if reason and is_telegram_chat_id(msg.tg_id):
                 self._record_blocked(msg)
+            log_telegram_delivery_error(error, msg.tg_id, msg.user_id, reason or "forbidden")
             return "fail"
 
         except TelegramBadRequest as e:
-            error_msg = str(e).lower()
-            if "chat not found" in error_msg:
-                logger.warning(f"🚫 Чат не найден для пользователя {msg.tg_id}")
-                if is_telegram_chat_id(msg.tg_id):
-                    self._record_blocked(msg)
-            else:
-                logger.warning(f"📩 Не удалось отправить сообщение пользователю {msg.tg_id}: {e}")
+            reason = unreachable_chat_reason(e)
+            if reason and is_telegram_chat_id(msg.tg_id):
+                self._record_blocked(msg)
+            log_telegram_delivery_error(e, msg.tg_id, msg.user_id, reason or "bad_request")
             return "fail"
 
         except Exception as e:
-            logger.error(f"❌ Ошибка отправки сообщения пользователю {msg.tg_id}: {e}")
+            log_telegram_delivery_error(e, msg.tg_id, msg.user_id, "unexpected")
             return "fail"
 
     def _record_blocked(self, msg: BroadcastMessage) -> None:
+        observed_at = msg.attempt_started_at or datetime.now(UTC)
+        previous = self.blocked_observed_at.get(msg.tg_id)
+        if previous is None or observed_at > previous:
+            self.blocked_observed_at[msg.tg_id] = observed_at
         self.blocked_users.add(msg.tg_id)
         if msg.user_id is not None:
             self.blocked_user_pairs.add((msg.user_id, msg.tg_id))
 
     async def _schedule_retry(self, msg: BroadcastMessage) -> None:
         try:
-            wait = msg.retry_at - time.time()
-            if wait > 0:
-                await asyncio.sleep(wait)
+            wait = msg.retry_at - time.monotonic()
+            if await wait_broadcast_delay(self.run, wait):
+                return
+            if self._stopped():
+                return
             await self.queue.put(msg)
         except asyncio.CancelledError:
-            self.results.append(False)
+            if not self._stopped():
+                self.results.append(False)
             raise
         except Exception as e:
             logger.error(f"❌ Ошибка retry-планировщика для {msg.tg_id}: {e}")
@@ -254,6 +288,11 @@ class BroadcastService:
 
     async def _worker(self) -> None:
         while True:
+            if self._stopped():
+                while not self.queue.empty():
+                    self.queue.get_nowait()
+                    self.queue.task_done()
+                return
             try:
                 msg = await asyncio.wait_for(self.queue.get(), timeout=0.5)
             except TimeoutError:
@@ -261,45 +300,70 @@ class BroadcastService:
                     return
                 continue
 
+            self._active_sends += 1
             try:
                 result = await self._send_single_message(msg)
 
+                if self.journal and not self.journal.failed:
+                    state = result
+                    if result == "retry":
+                        state = "pending" if msg.attempts < self.max_attempts else "fail"
+                    if result == "fail" and msg.tg_id in self.blocked_users:
+                        state = "blocked"
+                    if result != "stopped":
+                        await self.journal.change(msg.user_id, "bot", state)
                 if result == "ok":
                     self.total_sent += 1
                     self.results.append(True)
-                elif result == "retry":
+                elif result == "retry" and not self._stopped():
                     if msg.attempts < self.max_attempts:
                         try:
-                            spawn(self._schedule_retry(msg))
                             self.pending_retries += 1
+                            task = asyncio.create_task(self._schedule_retry(msg))
+                            self._retry_tasks.add(task)
+                            task.add_done_callback(self._retry_tasks.discard)
                         except Exception as e:
+                            self.pending_retries -= 1
                             logger.error(f"❌ Не удалось запланировать повтор для {msg.tg_id}: {e}")
                             self.results.append(False)
                     else:
                         logger.error(f"❌ Достигнут лимит попыток для {msg.tg_id} (после {msg.attempts} попыток)")
                         self.results.append(False)
-                else:
+                elif result not in ("retry", "stopped"):
                     self.results.append(False)
 
             except Exception as e:
                 logger.error(f"❌ Ошибка в воркере рассылки: {e}")
                 self.results.append(False)
             finally:
+                self._active_sends -= 1
                 self.queue.task_done()
 
     async def _save_blocked_users(self) -> None:
-        if not self.blocked_users:
+        if not self.blocked_users and not self.reachable_at:
             return
+        from database.bans import save_blocked_recipients
+
         canonical_chats = {tg for _, tg in self.blocked_user_pairs}
-        legacy_chats = list(self.blocked_users - canonical_chats)
+        legacy_chats = sorted(self.blocked_users - canonical_chats)
         try:
             if self._session is not None:
-                await save_blocked_user_ids(self._session, legacy_chats)
-                await save_blocked_user_pairs(self._session, list(self.blocked_user_pairs))
+                await save_blocked_recipients(
+                    self._session,
+                    legacy_chats,
+                    sorted(self.blocked_user_pairs),
+                    observed_at=self.blocked_observed_at,
+                    reachable_at=self.reachable_at,
+                )
             else:
                 async with self._sessionmaker() as session:
-                    await save_blocked_user_ids(session, legacy_chats)
-                    await save_blocked_user_pairs(session, list(self.blocked_user_pairs))
+                    await save_blocked_recipients(
+                        session,
+                        legacy_chats,
+                        sorted(self.blocked_user_pairs),
+                        observed_at=self.blocked_observed_at,
+                        reachable_at=self.reachable_at,
+                    )
                     await session.commit()
         except Exception as e:
             logger.error(f"❌ Ошибка при сохранении заблокированных пользователей: {e}")
@@ -318,7 +382,8 @@ class BroadcastService:
         last_emit_ts = time.time()
         force_interval = 30.0
         while self.is_running:
-            await asyncio.sleep(interval)
+            if await wait_broadcast_delay(self.run, interval):
+                break
             if not self.is_running:
                 break
             completed = len(self.results)
@@ -370,12 +435,22 @@ class BroadcastService:
         self.total_sent = 0
         self.blocked_users = set()
         self.blocked_user_pairs = set()
+        self.blocked_observed_at = {}
+        self.reachable_at = {}
         self.pending_retries = 0
 
+        if self.journal:
+            self.deliveries = await self.journal.pending()
+            self.blocked_users.update(row.tg_id for row in self.deliveries.values() if row.bot == "blocked")
         bot_recipient_count = 0
         if send_to_bot:
             for msg_data in messages:
                 tg_id = msg_data["tg_id"]
+                if self.journal:
+                    row = self.deliveries.get(msg_data["user_id"])
+                    if not row or row.bot != "pending":
+                        continue
+                    tg_id = row.tg_id
                 if not is_telegram_chat_id(tg_id):
                     continue
                 bot_recipient_count += 1
@@ -403,36 +478,29 @@ class BroadcastService:
 
         worker_tasks = [asyncio.create_task(self._worker()) for _ in range(workers)] if send_to_bot else []
 
-        if send_to_bot:
-            while True:
-                await self.queue.join()
-                if self.pending_retries <= 0:
-                    break
-                await asyncio.sleep(0.5)
+        try:
+            if send_to_bot:
+                while True:
+                    await self.queue.join()
+                    if self._stopped() or (self.pending_retries <= 0 and self.queue.empty() and not self._active_sends):
+                        break
+                    await wait_broadcast_delay(self.run, 0.05)
+        finally:
+            self.is_running = False
+            if progress_task is not None:
+                progress_task.cancel()
+                await asyncio.gather(progress_task, return_exceptions=True)
+            for task in [*worker_tasks, *self._retry_tasks]:
+                task.cancel()
+            await asyncio.gather(*worker_tasks, *self._retry_tasks, return_exceptions=True)
+            self.pending_retries = 0
 
-        self.is_running = False
-
-        if progress_task is not None:
-            progress_task.cancel()
-            try:
-                await progress_task
-            except asyncio.CancelledError:
-                pass
+        if on_progress and total > 0:
             completed = len(self.results)
             try:
-                await on_progress(
-                    completed,
-                    total,
-                    self.total_sent,
-                    completed - self.total_sent,
-                    0,
-                )
+                await on_progress(completed, total, self.total_sent, completed - self.total_sent, 0)
             except Exception as e:
                 logger.debug(f"[Broadcast] Финальное обновление прогресса: {e}")
-
-        for task in worker_tasks:
-            task.cancel()
-        await asyncio.gather(*worker_tasks, return_exceptions=True)
 
         if self._session is not None:
             await self._save_blocked_users()
@@ -452,6 +520,11 @@ class BroadcastService:
             "blocked_users": len(self.blocked_users),
             "blocked_user_ids": list(self.blocked_users),
             "blocked_user_pairs": [(int(uid), tg) for uid, tg in self.blocked_user_pairs],
+            "blocked_observed_at": {str(tg): stamp.isoformat() for tg, stamp in self.blocked_observed_at.items()},
+            "reachable_at": {str(tg): stamp.isoformat() for tg, stamp in self.reachable_at.items()},
+            "stopped": self._stopped(),
+            "processed_count": len(self.results),
+            "unsent_count": max(0, bot_recipient_count - len(self.results)),
         }
 
         logger.info(
@@ -459,22 +532,29 @@ class BroadcastService:
             f"скорость: {avg_speed:.1f} сообщений/сек, время: {total_duration:.1f} сек"
         )
 
-        if send_to_site:
-            await self._create_web_notifications(messages)
+        if send_to_site and not self._stopped():
+            stats["web_sent"] = await self._create_web_notifications(messages, run=self.run)
 
-        if send_to_email:
-            email_sent, email_failed = await self._send_emails(messages)
+        if send_to_email and not self._stopped():
+            email_sent, email_failed = await self._send_emails(messages, run=self.run)
             stats["email_sent"] = email_sent
             stats["email_failed"] = email_failed
 
+        stats["stopped"] = self._stopped()
+        stats["total_duration"] = time.time() - self.start_time
+        stats["avg_speed"] = self.total_sent / stats["total_duration"] if stats["total_duration"] > 0 else 0
+        if self.journal:
+            if self.journal.failed:
+                raise RuntimeError("Не удалось сохранить ход рассылки")
+            await self.journal.totals(stats)
         return stats
 
-    async def _send_emails(self, messages: list[dict]) -> tuple[int, int]:
+    async def _send_emails(self, messages: list[dict], *, run=None) -> tuple[int, int]:
         """Рассылает письмо на почту получателям, у кого привязан email."""
         if not messages:
             return (0, 0)
         try:
-            from mail.smtp import build_broadcast_email, send_broadcast_email, smtp_configured
+            from mail.smtp import _load_email_config, build_broadcast_email, send_broadcast_email, smtp_configured
 
             if not smtp_configured():
                 logger.warning("[Broadcast] Канал 'почта' выбран, но SMTP не настроен")
@@ -485,14 +565,24 @@ class BroadcastService:
             if self._session is not None:
                 email_map = await get_recipient_emails(self._session, tg_ids)
                 addresses = await get_broadcast_addresses(self._session, user_ids)
+                config = await _load_email_config(self._session)
             else:
                 async with self._sessionmaker() as session:
                     email_map = await get_recipient_emails(session, tg_ids)
                     addresses = await get_broadcast_addresses(session, user_ids)
+                    config = await _load_email_config(session)
 
             emails = sorted(
                 set(email_map.values()) | {address["email"] for address in addresses.values() if address["email"]}
             )
+            email_owners = {}
+            if self.journal:
+                for uid, address in addresses.items():
+                    row = self.deliveries.get(uid)
+                    addr = address.get("email")
+                    if addr and row and row.email == "pending" and row.email_hash == email_key(addr):
+                        email_owners[addr] = uid
+                emails = sorted(email_owners)
             if not emails:
                 return (0, 0)
 
@@ -507,7 +597,7 @@ class BroadcastService:
                 except Exception:
                     image_url = None
 
-            subject, html_body, text_body = build_broadcast_email(text, image_url)
+            subject, html_body, text_body = build_broadcast_email(text, image_url, config=config)
 
             sent = 0
             failed = 0
@@ -516,12 +606,23 @@ class BroadcastService:
             async def _send_one(addr: str) -> None:
                 nonlocal sent, failed
                 async with semaphore:
+                    if run is not None and run.stop_event.is_set():
+                        return
+                    if self.journal and not await self.journal.change(
+                        email_owners[addr], "email", "sending", starting=True
+                    ):
+                        return
                     try:
-                        await send_broadcast_email(addr, subject, html_body, text_body)
+                        await send_broadcast_email(addr, subject, html_body, text_body, config=config)
                         sent += 1
+                        state = "ok"
                     except Exception as exc:
+                        state = "fail"
                         failed += 1
                         logger.warning(f"[Broadcast] Письмо на {addr} не отправлено: {exc}")
+
+                    if self.journal:
+                        await self.journal.change(email_owners[addr], "email", state)
 
             await asyncio.gather(*[_send_one(addr) for addr in emails])
             logger.info(f"📧 Email-рассылка завершена: отправлено {sent}, ошибок {failed}")
@@ -545,10 +646,11 @@ class BroadcastService:
         self._bot_chat_url_cache = f"https://t.me/{username}" if username else ""
         return self._bot_chat_url_cache or None
 
-    async def _create_web_notifications(self, messages: list[dict]) -> None:
+    async def _create_web_notifications(self, messages: list[dict], *, run=None) -> int:
         """Создаёт web-уведомления для всех получателей рассылки."""
         if not messages:
-            return
+            return 0
+        sent = 0
         try:
             from database.web_notifications import notify_web
 
@@ -580,11 +682,23 @@ class BroadcastService:
             if session is None:
                 async with self._sessionmaker() as session:
                     for msg in messages:
+                        if run is not None and run.stop_event.is_set():
+                            break
                         tg_id = msg.get("tg_id")
                         user_id = msg.get("user_id")
                         ref = UserId(user_id) if user_id is not None else TelegramId(tg_id) if tg_id else None
                         if ref is not None and tg_id not in self.blocked_users:
-                            await notify_web(
+                            if self.journal:
+                                row = self.deliveries.get(user_id)
+                                if (
+                                    not row
+                                    or row.site != "pending"
+                                    or not await self.journal.change(
+                                        user_id, "site", "sending", starting=True, session=session
+                                    )
+                                ):
+                                    continue
+                            notification = await notify_web(
                                 session,
                                 user_ref=ref,
                                 type="broadcast",
@@ -592,14 +706,23 @@ class BroadcastService:
                                 message=body,
                                 data=notif_data or None,
                             )
+                            if self.journal:
+                                await self.journal.change(
+                                    user_id, "site", "ok" if notification else "fail", session=session
+                                )
+                                await session.commit()
+                            if notification is not None:
+                                sent += 1
                     await session.commit()
             else:
                 for msg in messages:
+                    if run is not None and run.stop_event.is_set():
+                        break
                     tg_id = msg.get("tg_id")
                     user_id = msg.get("user_id")
                     ref = UserId(user_id) if user_id is not None else TelegramId(tg_id) if tg_id else None
                     if ref is not None and tg_id not in self.blocked_users:
-                        await notify_web(
+                        notification = await notify_web(
                             session,
                             user_ref=ref,
                             type="broadcast",
@@ -607,5 +730,10 @@ class BroadcastService:
                             message=body,
                             data=notif_data or None,
                         )
+                        if notification is not None:
+                            sent += 1
         except Exception as e:
             logger.warning(f"[Broadcast] Ошибка создания web-уведомлений: {e}")
+            if self._session is None:
+                sent = 0
+        return sent

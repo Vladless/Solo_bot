@@ -40,13 +40,22 @@ from services.keys import execute_renewal, normalize_expiry_ms
 from services.payments.checkout_intent import (
     apply_checkout_intent,
     autopay_terms_for_tariff,
+    checkout_flow,
     checkout_key_snapshot,
+    checkout_operation_metadata,
     freeze_checkout_intent,
     normalize_legacy_checkout_intent,
     prepare_checkout_completion,
 )
-from services.payments.pipeline import ParsedPayment, PipelineResult, process_cancelled_payment, process_success_payment
+from services.payments.pipeline import (
+    CheckoutCompletion,
+    ParsedPayment,
+    PipelineResult,
+    process_cancelled_payment,
+    process_success_payment,
+)
 from services.payments.yookassa.amounts import YOOKASSA_AMOUNTS, quote_yookassa_amount, saved_yookassa_amounts
+from services.renewal_access import resolve_key_renewal_scope
 from settings import texts
 from settings.buttons import YOOKASSA_AUTOPAY_SERVICE_CONFIRM_PAYMENT
 from settings.config import REDIRECT_LINK, SERVICE_NAME
@@ -81,7 +90,7 @@ _addons_notifier: Callable[..., Awaitable[None]] | None = None
 
 
 def register_addons_notifier(notifier: Callable[..., Awaitable[None]]) -> None:
-    """Подключает отправку карточки после докупки."""
+    """Подключает подтверждение оплаченной докупки."""
     global _addons_notifier
     _addons_notifier = notifier
 
@@ -174,6 +183,10 @@ async def quote_autopay_for_key(session: AsyncSession, user_id: UserId, client_i
     tariff = await get_tariff_by_id(session, key.tariff_id)
     if not tariff:
         raise ValueError(texts.YOOKASSA_AUTOPAY_SERVICE_TARIFF_UNAVAILABLE)
+    try:
+        await resolve_key_renewal_scope(session, key, tariff)
+    except ServiceError as exc:
+        raise ValueError(exc.message) from exc
     period = int(tariff.get("duration_days") or 0)
     if period <= 0:
         raise ValueError(texts.YOOKASSA_AUTOPAY_SERVICE_INVALID_TARIFF_PERIOD)
@@ -455,7 +468,11 @@ async def _save_provider_result(attempt_id: str, data: dict) -> PipelineResult:
                 payment_id=data["id"],
                 status="pending",
                 currency="RUB",
-                metadata={"autopay_attempt_id": attempt_id, **({YOOKASSA_AMOUNTS: quote.metadata()} if quote else {})},
+                metadata={
+                    "autopay_attempt_id": attempt_id,
+                    **checkout_operation_metadata((attempt.intent or {}).get("checkout")),
+                    **({YOOKASSA_AMOUNTS: quote.metadata()} if quote else {}),
+                },
             )
         await _commit(session)
     return await reconcile_payment(data["id"])
@@ -519,7 +536,7 @@ async def _submit_attempt(attempt_id: str) -> PipelineResult:
 
 async def _complete_attempt(
     session: AsyncSession, owner: UserId, amount: float, payment_row, *, attempt_id: str, verified: dict
-) -> None:
+) -> CheckoutCompletion | str | None:
     attempt = await dal.lock_attempt(session, attempt_id)
     if attempt is None or int(attempt.user_id) != int(owner):
         raise ValueError("Владелец оплаты изменился")
@@ -530,6 +547,8 @@ async def _complete_attempt(
     await dal.update_attempt_result(session, attempt_id, status="succeeded")
     await _restore_reservation(session, attempt)
     intent = attempt.intent or {}
+    completed_flow = None
+    completed_client_id = None
     if intent.get("fulfillment_unavailable"):
         await _paid_review(session, owner, attempt, str(intent["fulfillment_unavailable"]))
         return
@@ -614,6 +633,7 @@ async def _complete_attempt(
         except ServiceError as exc:
             await _paid_review(session, owner, attempt, str(exc))
             return
+        completed_flow, completed_client_id = "key_renewal", key.client_id
         next_date = datetime.utcfromtimestamp(final_expiry / 1000) - timedelta(
             days=int(YOOKASSA_AUTOPAY_CONFIG.get("DAYS_BEFORE_EXPIRY", 3))
         )
@@ -627,6 +647,7 @@ async def _complete_attempt(
         except ServiceError as exc:
             await _paid_review(session, owner, attempt, str(exc))
             return
+        completed_flow, completed_client_id = checkout_flow(checkout), created_client
         metadata = intent.get("metadata") or {}
         flow = str(metadata.get("payment_flow") or (checkout.get("data") or {}).get("payment_flow") or "")
         if (
@@ -652,7 +673,9 @@ async def _complete_attempt(
                     await dal.mark_attempt_applied(session, attempt_id)
                     if attempt.payment_id:
                         await dal.mark_payment_status(session, attempt.payment_id, "succeeded")
-                    return
+                    if completed_client_id and completed_flow in {"tariff_purchase", "trial_purchase", "key_renewal"}:
+                        return CheckoutCompletion(completed_flow, completed_client_id)
+                    return completed_flow if completed_flow != "balance_topup" else None
                 consent = {"accepted": True, "source": "paid_checkout"}
                 if approved is not None:
                     consent["amount"] = approved
@@ -667,6 +690,10 @@ async def _complete_attempt(
         await dal.mark_attempt_applied(session, attempt_id)
     if attempt.payment_id:
         await dal.mark_payment_status(session, attempt.payment_id, "succeeded")
+
+    if completed_client_id and completed_flow in {"tariff_purchase", "trial_purchase", "key_renewal"}:
+        return CheckoutCompletion(completed_flow, completed_client_id)
+    return completed_flow if completed_flow != "balance_topup" else None
 
 
 async def _paid_review(session: AsyncSession, owner: UserId, attempt, reason: str) -> None:
@@ -716,7 +743,7 @@ async def reconcile_payment(payment_id: str) -> PipelineResult:
     if data.get("status") == "succeeded" and data.get("paid") is True:
 
         async def completion(session, owner, amount, row):
-            await _complete_attempt(session, owner, amount, row, attempt_id=attempt.id, verified=data)
+            return await _complete_attempt(session, owner, amount, row, attempt_id=attempt.id, verified=data)
 
         processed = await process_success_payment(
             "YOOKASSA_AUTOPAY", parsed, completion=completion, use_temporary_checkout=False
@@ -950,9 +977,15 @@ async def _emit_notices(attempt_id: str, bot=None) -> None:
         if bot is not None and chat_id is not None and owner_id is not None and _addons_notifier is not None:
             try:
                 async with async_session_maker() as session:
-                    await _addons_notifier(bot, session, owner_id, str(checkout_data.get("client_id") or ""))
+                    await _addons_notifier(
+                        bot,
+                        session,
+                        owner_id,
+                        str(checkout_data.get("client_id") or ""),
+                        pack_mode=bool(checkout_data.get("pack_mode")),
+                    )
             except Exception as exc:
-                logger.warning("[Autopay] Не удалось отправить карточку после докупки {}: {}", attempt_id, exc)
+                logger.warning("[Autopay] Не удалось подтвердить докупку {}: {}", attempt_id, exc)
         return
     if kind in {"manual_review", "paid_review"}:
         details = (
@@ -1096,7 +1129,7 @@ async def _reconcile_legacy(legacy) -> PipelineResult:
             attempt_id = existing.id
 
     async def completion(session, owner, amount, row):
-        await _complete_attempt(session, owner, amount, row, attempt_id=attempt_id, verified=data)
+        return await _complete_attempt(session, owner, amount, row, attempt_id=attempt_id, verified=data)
 
     return await process_success_payment(
         "YOOKASSA_AUTOPAY", parsed, completion=completion, use_temporary_checkout=False

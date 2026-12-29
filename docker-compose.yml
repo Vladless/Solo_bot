@@ -48,6 +48,12 @@ services:
       - "127.0.0.1:3001:3001"
       - "127.0.0.1:3004:3004"
     volumes:
+      - type: bind
+        source: /etc/machine-id
+        target: /run/solo-host-id
+        read_only: true
+        bind:
+          create_host_path: false
       - ./settings/config.py:/app/settings/config.py
       - ./settings/texts.py:/app/settings/texts.py
       - bot_logs:/app/logs

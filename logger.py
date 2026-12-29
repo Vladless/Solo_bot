@@ -34,7 +34,8 @@ LEVELS = {
 
 PANEL_XUI = "<green>[3x-ui]</green>"
 PANEL_REMNA = "<blue>[Remnawave]</blue>"
-CLOGGER = logger.opt(colors=True)
+colored_logger = logger.opt(colors=True)
+CLOGGER = colored_logger
 
 
 def _lvl(v, default="info"):

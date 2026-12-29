@@ -3,7 +3,7 @@ import os
 import subprocess
 import sys
 
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from typing import Literal
 
 import psutil
@@ -16,6 +16,7 @@ from pydantic import BaseModel
 
 from core.executor import run_io
 from core.settings.modes_config import resolve_protect_content
+from database.broadcasts import RegistrationPeriod
 from database.models import ScheduledBroadcast
 from handlers.admin.sender.scheduled_service import ensure_utc_datetime, prepare_broadcast_payload
 from settings.config import API_TOKEN, BOT_SERVICE
@@ -29,14 +30,30 @@ class DomainChange(BaseModel):
     domain: str
 
 
+BroadcastAudience = Literal[
+    "all", "subscribed", "unsubscribed", "untrial", "trial", "hotleads", "cluster", "joined_since"
+]
+
+
 class BroadcastLaunchPayload(BaseModel):
-    send_to: Literal["all", "subscribed", "unsubscribed", "untrial", "trial", "hotleads", "cluster"] = "all"
+    send_to: BroadcastAudience = "all"
     channel: Literal["bot", "site", "both"] = "both"
     text: str
     photo: str | None = None
     cluster_name: str | None = None
+    joined_since: date | None = None
+    joined_until: date | None = None
     workers: int = 5
     messages_per_second: int = 35
+
+    @property
+    def audience_value(self) -> str | None:
+        """Возвращает параметр выбранной аудитории."""
+        if self.send_to == "joined_since":
+            return RegistrationPeriod(self.joined_since, self.joined_until).encode()
+        if self.joined_since is not None or self.joined_until is not None:
+            raise ValueError("Для отбора по дате выберите аудиторию «Период регистрации».")
+        return self.cluster_name
 
 
 class ScheduledBroadcastCreatePayload(BroadcastLaunchPayload):
@@ -44,11 +61,13 @@ class ScheduledBroadcastCreatePayload(BroadcastLaunchPayload):
 
 
 class ScheduledBroadcastUpdatePayload(BaseModel):
-    send_to: Literal["all", "subscribed", "unsubscribed", "untrial", "trial", "hotleads", "cluster"] | None = None
+    send_to: BroadcastAudience | None = None
     channel: Literal["bot", "site", "both"] | None = None
     text: str | None = None
     photo: str | None = None
     cluster_name: str | None = None
+    joined_since: date | None = None
+    joined_until: date | None = None
     workers: int | None = None
     messages_per_second: int | None = None
     scheduled_for: datetime | None = None
@@ -82,11 +101,24 @@ def resolve_update_payload(payload: ScheduledBroadcastUpdatePayload, current: Sc
     """Поля отложенной рассылки после правки: незаданное берётся из текущей записи."""
     fields = payload.model_fields_set
     text_changed = "text" in fields
+    send_to = payload.send_to if "send_to" in fields else current.send_to
+    if not send_to:
+        raise ValueError("Выберите аудиторию рассылки.")
+    value = current.cluster_name if send_to == current.send_to else None
+    if send_to == "joined_since":
+        previous = RegistrationPeriod.parse(value) if value else None
+        since = previous.since if previous and "joined_since" not in fields else payload.joined_since
+        until = previous.until if previous and "joined_until" not in fields else payload.joined_until
+        value = RegistrationPeriod(since, until).encode()
+    elif payload.joined_since is not None or payload.joined_until is not None:
+        raise ValueError("Для отбора по дате выберите аудиторию «Период регистрации».")
+    elif "cluster_name" in fields:
+        value = payload.cluster_name
     prepared = prepare_broadcast_payload(
-        send_to=payload.send_to if "send_to" in fields else current.send_to,
+        send_to=send_to,
         text=payload.text if "text" in fields else current.text,
         photo=payload.photo if "photo" in fields else current.photo,
-        cluster_name=payload.cluster_name if "cluster_name" in fields else current.cluster_name,
+        cluster_name=value,
         workers=payload.workers if "workers" in fields else current.workers,
         messages_per_second=(
             payload.messages_per_second if "messages_per_second" in fields else current.messages_per_second

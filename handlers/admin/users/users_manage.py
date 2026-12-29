@@ -20,7 +20,7 @@ from aiogram.types import (
     WebAppInfo,
 )
 from aiogram.utils.keyboard import InlineKeyboardBuilder
-from sqlalchemy import exists, func, or_, select, update
+from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.constants import PAYMENT_SYSTEMS_EXCLUDED
@@ -41,6 +41,8 @@ from database.web_notifications import notify_web
 from filters.admin import HasPermission, IsAdminFilter
 from filters.permissions import PERM_USERS
 from logger import logger
+from services.profile_transfer import can_transfer_profile
+from services.trial_restore import queue_trial_restored, restore_trials_without_keys, trial_notifications_enabled
 from settings.config import USERNAME_BOT
 from utils.csv_export import export_referrals_csv
 
@@ -573,9 +575,11 @@ async def handle_trial_restore(
 ):
     user_id = callback_data.user_id
 
-    await update_trial(session, user_id, 0)
+    restored = await update_trial(session, user_id, 0)
+    if restored:
+        await queue_trial_restored(session, [restored])
     await callback_query.message.edit_text(
-        text=menu_text("Клиент", "✅ Триал восстановлен."),
+        text=menu_text("Клиент", "✅ Триал восстановлен." if restored else "Пробный период уже доступен."),
         reply_markup=build_editor_kb(user_id),
     )
 
@@ -598,6 +602,9 @@ async def confirm_restore_trials(callback_query: types.CallbackQuery):
                 "Клиент",
                 "⚠️ Вернуть клиентам пробный период?",
                 quote("Только тем, у кого нет подписок — ни активных, ни истёкших."),
+                "Бот отправит уведомления в Telegram при наличии пробного тарифа."
+                if trial_notifications_enabled()
+                else "Уведомления отключены.",
             )
         ),
         reply_markup=builder.as_markup(),
@@ -609,21 +616,13 @@ async def confirm_restore_trials(callback_query: types.CallbackQuery):
     IsAdminFilter(),
 )
 async def restore_trials(callback_query: types.CallbackQuery, session: AsyncSession):
-    stmt = (
-        update(User)
-        .where(
-            User.trial == 1,
-            ~exists(select(Key.user_id).where(Key.user_id == User.id)),
-        )
-        .values(trial=0)
-    )
-    result = await session.execute(stmt)
+    restored = await restore_trials_without_keys(session)
 
     builder = InlineKeyboardBuilder()
     builder.row(build_admin_back_btn())
 
     await callback_query.message.edit_text(
-        text=menu_text("Клиент", f"✅ Пробный период вернули {result.rowcount} клиентам без подписок."),
+        text=menu_text("Клиент", f"✅ Пробный период вернули {restored} клиентам без подписок."),
         reply_markup=builder.as_markup(),
     )
 
@@ -714,7 +713,7 @@ async def process_user_search(
         ref_tg = ref_row[1] if ref_row else None
         ref_label = int(ref_tg) if ref_tg is not None else int(referrer_uid)
         if ref_username:
-            referrer_text = f"Пригласил: @{ref_username} ({ref_label})"
+            referrer_text = f"Пригласил: <code>@{html.escape(ref_username)}</code> (<code>{ref_label}</code>)"
         else:
             referrer_text = f"Пригласил: {ref_label}"
 
@@ -763,7 +762,7 @@ async def process_user_search(
 
     money = [f"Баланс: {balance} ₽"]
     if topups_amount:
-        money.append(f"Пополнил: {topups_sum} ₽ ({topups_amount})")
+        money.append(f"Пополнил: <code>{topups_sum} ₽</code> (<code>{topups_amount}</code>)")
 
     activity = [f"Пришёл: {created_at_str}", f"Активен: {updated_at_str}"]
     if referral_count:
@@ -795,6 +794,7 @@ async def process_user_search(
         has_email=has_email,
         has_tg=has_tg,
         legacy_tg_id=real_tg_id,
+        can_transfer=bool(effective_actor_tg_id and await can_transfer_profile(session, effective_actor_tg_id)),
     )
 
     screen = menu_text(

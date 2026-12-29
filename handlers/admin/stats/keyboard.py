@@ -4,17 +4,21 @@ from aiogram.utils.keyboard import InlineKeyboardBuilder
 from ..panel.keyboard import AdminPanelCallback, build_admin_back_btn
 
 
-def build_audit_refresh_kb(source: str = "db") -> InlineKeyboardMarkup:
+def build_audit_refresh_kb(source: str = "db", page: int = 1) -> InlineKeyboardMarkup:
     """Клавиатура под сообщением аудита: выбор источника данных."""
     builder = InlineKeyboardBuilder()
     redis_text = "• Redis raw" if source == "redis" else "Redis raw"
     db_text = "• БД вчера" if source == "db" else "БД вчера"
     reset_text = "Сбросить Redis" if source == "redis" else "Сбросить БД"
-    builder.button(text=redis_text, callback_data=AdminPanelCallback(action="audit_refresh_redis").pack())
-    builder.button(text=db_text, callback_data=AdminPanelCallback(action="audit_refresh_db").pack())
+    builder.button(text=redis_text, callback_data=AdminPanelCallback(action="audit_refresh_redis", page=page).pack())
+    builder.button(text=db_text, callback_data=AdminPanelCallback(action="audit_refresh_db", page=page).pack())
+    builder.button(
+        text="← Сводка" if page == 2 else "Шаги и воронка →",
+        callback_data=AdminPanelCallback(action=f"audit_refresh_{source}", page=1 if page == 2 else 2).pack(),
+    )
     builder.button(text=reset_text, callback_data=AdminPanelCallback(action=f"audit_reset_ask_{source}").pack())
     builder.button(text="Администратор", callback_data=AdminPanelCallback(action="admin").pack())
-    builder.adjust(2, 1, 1)
+    builder.adjust(2, 1, 1, 1)
     return builder.as_markup()
 
 

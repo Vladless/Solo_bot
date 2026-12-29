@@ -1,7 +1,7 @@
-from datetime import datetime
-
 from sqlalchemy import BigInteger, Boolean, Column, Date, DateTime, Float, Index, Integer, String, text
 from sqlalchemy.dialects.postgresql import JSONB
+
+from database.timestamps import utc_now_naive
 
 from ._base import Base, DictLikeMixin
 
@@ -30,7 +30,7 @@ class SubscriptionEvent(DictLikeMixin, Base):
     source = Column(String(32), nullable=True)
     metadata_ = Column("metadata", JSONB, nullable=True)
     created_at = Column(
-        DateTime, nullable=False, default=datetime.utcnow, server_default=text("CURRENT_TIMESTAMP"), index=True
+        DateTime, nullable=False, default=utc_now_naive, server_default=text("CURRENT_TIMESTAMP"), index=True
     )
 
 
@@ -48,4 +48,4 @@ class DailySubscriptionMetric(DictLikeMixin, Base):
     revenue_rub = Column(Float, nullable=False, server_default=text("0"))
     by_tariff = Column(JSONB, nullable=True)
     by_server = Column(JSONB, nullable=True)
-    created_at = Column(DateTime, nullable=False, default=datetime.utcnow, server_default=text("CURRENT_TIMESTAMP"))
+    created_at = Column(DateTime, nullable=False, default=utc_now_naive, server_default=text("CURRENT_TIMESTAMP"))

@@ -1,30 +1,32 @@
 import asyncio
+import uuid
 
 from datetime import datetime, timezone
 from typing import Any
 
 from aiogram import F, types
 from aiogram.types import CallbackQuery
-from sqlalchemy import delete, select, update
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.bootstrap import MODES_CONFIG
 from database import get_servers
 from database.access.resolution import UserId, panel_identity_fields
-from database.keys import get_key_by_server, update_key_link
+from database.keys import invalidate_key_details, update_key_link
 from database.models import Key, Server, Tariff, User
 from filters.admin import IsAdminFilter
 from logger import logger
 from panels import remnawave as remnawave_panel
-from panels._3xui import get_inbound_node, get_xui_instance
+from panels._3xui import _get_inbound_cached, _panel_request, get_inbound_node, get_xui_instance
 from services.cluster_access import is_server_configured, resolve_tariff_servers
-from services.operations import (
-    create_client_on_server,
-    create_key_on_cluster,
-    delete_key_from_cluster,
-)
+from services.hwid_limits import saved_device_limit, sync_user_limits
+from services.operations import create_client_on_server
 from services.operations.aggregated_links import make_aggregated_link
-from services.subscription_links import preserve_saved_public_link
+from services.subscription_links import (
+    key_panel_subscription_url,
+    panel_subscription_short_uuid,
+    preserve_saved_public_link,
+)
 from settings.config import (
     PUBLIC_LINK,
     REMNAWAVE_LOGIN,
@@ -42,17 +44,17 @@ from .keyboard import AdminClusterCallback, build_availability_kb, build_sync_cl
 SYNC_CONCURRENCY = 200
 
 
-async def _preserve_synced_public_link(session: AsyncSession, key: dict) -> None:
-    recreated = await get_key_by_server(session, UserId(key["user_id"]), key["client_id"])
-    if recreated is None:
-        return
-    link = preserve_saved_public_link(recreated.key, key.get("key"), key["email"], PUBLIC_LINK)
-    if link != recreated.key:
-        await update_key_link(session, recreated.email, link)
-
-
-async def _fetch_all_panel_uuids(remna: "remnawave_panel.RemnawaveAPI") -> set[str]:
+async def _fetch_all_panel_uuids(remna: "remnawave_panel.RemnawaveAPI", subscriptions: list | None = None) -> set[str]:
     uuids: set[str] = set()
+    observed_uuids: set[str] = set()
+    expected_total = None
+    bound_subscriptions: dict[str, list[str]] = {}
+    for key in subscriptions or []:
+        client_id = str(key["client_id"])
+        username = key.get("email")
+        remna.bind_subscription(client_id, username, key_panel_subscription_url(key))
+        if username:
+            bound_subscriptions.setdefault(username, []).append(client_id)
     page_size = 1000
     start = 0
 
@@ -61,32 +63,54 @@ async def _fetch_all_panel_uuids(remna: "remnawave_panel.RemnawaveAPI") -> set[s
             r = await remna._request("GET", "/users", params={"size": page_size, "start": start})
         except Exception as e:
             logger.error(f"[Sync] GET /users error at start={start}: {e}")
-            break
+            raise ValueError("Не удалось получить полный список клиентов Remnawave") from e
 
         if r.status_code != 200:
             logger.error(f"[Sync] GET /users returned {r.status_code}: {r.text[:200]}")
-            break
+            raise ValueError("Не удалось получить полный список клиентов Remnawave")
 
         try:
             raw = r.json()
         except Exception as e:
             logger.error(f"[Sync] GET /users JSON parse error: {e}")
-            break
+            raise ValueError("Некорректный список клиентов Remnawave") from e
 
-        body = raw.get("response") or raw.get("data") or raw
-        users = body.get("users") or []
-        total = int(body.get("total") or 0)
+        body = (raw.get("response") or raw.get("data") or raw) if isinstance(raw, dict) else None
+        users = body.get("users") if isinstance(body, dict) else None
+        total = body.get("total") if isinstance(body, dict) else None
+        if not isinstance(users, list) or type(total) is not int or total < 0:
+            raise ValueError("Некорректный список клиентов Remnawave")
+        if expected_total is None:
+            expected_total = total
+        elif total != expected_total:
+            raise ValueError("Список клиентов Remnawave изменился во время чтения")
+        if total < start + len(users):
+            raise ValueError("Некорректное число клиентов Remnawave")
 
         if not users:
+            if total > start:
+                raise ValueError("Получен неполный список клиентов Remnawave")
             break
 
         for u in users:
+            if not isinstance(u, dict):
+                raise ValueError("Некорректные данные клиента Remnawave")
             uid = u.get("vlessUuid") or u.get("uuid")
-            if uid:
-                uuids.add(str(uid))
+            if not isinstance(uid, str) or not uid.strip():
+                raise ValueError("UUID клиента Remnawave не получен")
+            uid = uid.lower()
+            if uid in observed_uuids:
+                raise ValueError("Повторяющийся клиент в списке Remnawave")
+            observed_uuids.add(uid)
+            uuids.add(uid)
+            for client_id in bound_subscriptions.get(u.get("username"), []):
+                if remna._matches_subscription_binding(client_id, u):
+                    uuids.add(client_id)
 
         start += len(users)
-        if len(users) < page_size or (total and start >= total):
+        if total and start >= total:
+            break
+        if not total and len(users) < page_size:
             break
 
     return uuids
@@ -204,8 +228,8 @@ async def handle_cluster_availability(
             if panel_type == "3x-ui":
                 xui = await get_xui_instance(server["api_url"])
                 inbound_id = int(server["inbound_id"])
-                online_clients = await xui.client.online()
-                inbound = await xui.inbound.get_by_id(inbound_id)
+                online_clients = await _panel_request(xui, "panel/api/clients/onlines", method="POST", data={}) or []
+                inbound = await _get_inbound_cached(xui, inbound_id, refresh=True)
                 inbound_emails = {client.email for client in inbound.settings.clients}
                 online_inbound_users = len(set(online_clients) & inbound_emails)
 
@@ -334,6 +358,7 @@ async def handle_sync_server(
     session: AsyncSession,
 ):
     from panels.remnawave_runtime import remnawave_api
+    from services.tariffs.traffic_reset import traffic_strategy
 
     server_name = callback_data.data
 
@@ -375,7 +400,7 @@ async def handle_sync_server(
                 )
                 .join(Key, Server.server_name == Key.server_id)
                 .join(User, Key.user_id == User.id)
-                .where(Server.server_name == server_name)
+                .where(Server.server_name == server_name, Key.is_frozen.is_(False))
             )
         else:
             stmt = (
@@ -400,7 +425,7 @@ async def handle_sync_server(
                 )
                 .join(Key, Server.cluster_name == Key.server_id)
                 .join(User, Key.user_id == User.id)
-                .where(Server.server_name == server_name)
+                .where(Server.server_name == server_name, Key.is_frozen.is_(False))
             )
 
         result = await session.execute(stmt)
@@ -469,6 +494,10 @@ async def handle_sync_server(
                     logger.warning(f"[Sync] Ключ {key['client_id']} пропущен: сервер {server_name} не настроен")
                     continue
 
+                traffic_limit_bytes, hwid_limit, expire_iso, _ = _compute_user_fields(
+                    key, tariff, cluster_servers, use_country_selection, binding_scope=binding_scope
+                )
+
                 if str(target_server.get("panel_type") or key["panel_type"]).lower() == "remnawave":
                     inbound_ids = list(
                         dict.fromkeys(
@@ -484,52 +513,33 @@ async def handle_sync_server(
                         logger.warning(f"[Sync] Ключ {key['client_id']} пропущен: разрешённые squads не определены")
                         continue
 
-                    expire_iso = (
-                        datetime.utcfromtimestamp(key["expiry_time"] / 1000).replace(tzinfo=timezone.utc).isoformat()
-                    )
-
                     async with remnawave_api(panel_api_url) as remna:
                         if not await remna.login(REMNAWAVE_LOGIN, REMNAWAVE_PASSWORD):
                             logger.error(f"Не удалось авторизоваться в Remnawave для сервера {server_name}")
                             failed_count += 1
                             continue
 
-                        traffic_limit_bytes = 0
-                        hwid_limit = 0
-
-                        current_device_limit_from_key = key.get("current_device_limit")
-                        current_traffic_limit_gb_from_key = key.get("current_traffic_limit")
-                        selected_device_limit_from_key = key.get("selected_device_limit")
-                        selected_traffic_limit_gb_from_key = key.get("selected_traffic_limit")
-
-                        if tariff:
-                            if current_traffic_limit_gb_from_key is not None:
-                                traffic_limit_bytes = int(current_traffic_limit_gb_from_key * 1024**3)
-                            elif selected_traffic_limit_gb_from_key is not None:
-                                traffic_limit_bytes = int(selected_traffic_limit_gb_from_key * 1024**3)
-                            elif tariff.get("traffic_limit") is not None:
-                                traffic_limit_bytes = int(tariff.get("traffic_limit") * 1024**3)
-
-                            if current_device_limit_from_key is not None:
-                                hwid_limit = int(current_device_limit_from_key)
-                            elif selected_device_limit_from_key is not None:
-                                hwid_limit = int(selected_device_limit_from_key)
-                            else:
-                                hwid_limit = tariff.get("device_limit")
-
                         _ptg, _pemail = await panel_identity_fields(session, UserId(key["user_id"]))
-                        success = await remna.update_user(
+                        remna.bind_subscription(key["client_id"], key.get("email"), key_panel_subscription_url(key))
+                        success = await sync_user_limits(
+                            remna,
                             uuid=key["client_id"],
                             lookup_username=key.get("email"),
                             expire_at=expire_iso,
                             telegram_id=_ptg,
                             email=_pemail or None,
                             active_user_inbounds=inbound_ids,
+                            traffic_limit_strategy=traffic_strategy(tariff),
                             traffic_limit_bytes=traffic_limit_bytes,
-                            hwid_device_limit=hwid_limit,
+                            hwid_device_limit=saved_device_limit(key, tariff),
                         )
 
                         if success:
+                            await session.execute(
+                                update(Key)
+                                .where(Key.user_id == key["user_id"], Key.client_id == key["client_id"])
+                                .values(location_revision=str(uuid.uuid4()))
+                            )
                             try:
                                 sub = await remna.get_subscription_by_username(key["email"])
                                 if sub:
@@ -545,6 +555,9 @@ async def handle_sync_server(
                                             tg_id=UserId(key["user_id"]),
                                             remna_link_override=None,
                                             plan=tariff,
+                                        )
+                                        key_value = preserve_saved_public_link(
+                                            key_value, key.get("key"), key["email"], PUBLIC_LINK
                                         )
 
                                         await session.execute(
@@ -571,7 +584,8 @@ async def handle_sync_server(
                         semaphore,
                         plan=key["tariff_id"],
                         session=session,
-                        reuse_existing=True,
+                        total_traffic_limit_bytes=traffic_limit_bytes,
+                        device_limit_value=hwid_limit,
                     )
                     if confirmed is not True:
                         raise ValueError(f"Синхронизация ключа {key['client_id']} не подтверждена")
@@ -615,6 +629,8 @@ async def handle_sync_cluster(
     callback_data: AdminClusterCallback,
     session: AsyncSession,
 ):
+    from services.tariffs.traffic_reset import traffic_strategy
+
     cluster_name = callback_data.data
 
     try:
@@ -741,7 +757,7 @@ async def handle_sync_cluster(
                         )
                     )
                 )
-                panel_uuids = await _fetch_all_panel_uuids(remna)
+                panel_uuids = await _fetch_all_panel_uuids(remna, keys_to_sync)
                 logger.info(f"[Sync] В панели {cluster_name}: {len(panel_uuids)} юзеров")
 
                 to_update: list = []
@@ -756,13 +772,14 @@ async def handle_sync_cluster(
 
                 semaphore = asyncio.Semaphore(SYNC_CONCURRENCY)
                 pending_db_updates: list[dict] = []
+                pending_revisions: list[dict] = []
                 pending_lock = asyncio.Lock()
 
                 async def process_update(key):
                     async with semaphore:
                         try:
                             tariff = tariffs_cache.get(key["tariff_id"]) if key["tariff_id"] else None
-                            traffic_limit_bytes, hwid_limit, expire_iso, inbound_ids = _compute_user_fields(
+                            traffic_limit_bytes, _hwid_limit, expire_iso, inbound_ids = _compute_user_fields(
                                 key,
                                 tariff,
                                 cluster_servers,
@@ -780,21 +797,26 @@ async def handle_sync_cluster(
                                 return
 
                             _ptg, _pemail = await panel_identity_fields(session, UserId(key["user_id"]))
-                            success = await remna.update_user(
+                            success = await sync_user_limits(
+                                remna,
                                 uuid=key["client_id"],
                                 lookup_username=key.get("email"),
                                 expire_at=expire_iso,
                                 telegram_id=_ptg,
                                 email=_pemail or None,
                                 active_user_inbounds=inbound_ids,
+                                traffic_limit_strategy=traffic_strategy(tariff),
                                 traffic_limit_bytes=traffic_limit_bytes,
-                                hwid_device_limit=hwid_limit,
+                                hwid_device_limit=saved_device_limit(key, tariff),
                             )
 
                             if not success:
                                 stats["failed"] += 1
                                 logger.warning(f"[Sync] update_user failed for {key.get('email')}")
                                 return
+
+                            async with pending_lock:
+                                pending_revisions.append(key)
 
                             sub = await remna.get_subscription_by_username(key["email"])
                             new_link = sub.get("subscriptionUrl") if sub else None
@@ -844,7 +866,7 @@ async def handle_sync_cluster(
                                 "username": key["email"],
                                 "expireAt": expire_iso,
                                 "status": "ACTIVE",
-                                "trafficLimitStrategy": "NO_RESET",
+                                "trafficLimitStrategy": traffic_strategy(tariff),
                                 "trafficLimitBytes": traffic_limit_bytes,
                                 "hwidDeviceLimit": hwid_limit,
                                 "activeInternalSquads": inbound_ids,
@@ -854,9 +876,11 @@ async def handle_sync_cluster(
                                 payload["telegramId"] = _ptg
                             if _pemail:
                                 payload["email"] = _pemail
-                            stored_link = key.get("remnawave_link")
-                            if stored_link and "/" in stored_link:
-                                payload["shortUuid"] = stored_link.rstrip("/").split("/")[-1]
+                            short_uuid = panel_subscription_short_uuid(
+                                key_panel_subscription_url(key), key.get("email")
+                            )
+                            if short_uuid:
+                                payload["shortUuid"] = short_uuid
 
                             r = await remna._request("POST", "/users", json=remna._normalize_user_payload(payload))
                             if r.status_code not in (200, 201):
@@ -865,6 +889,9 @@ async def handle_sync_cluster(
                                     f"[Sync] create failed for {key.get('email')}: {r.status_code} {r.text[:200]}"
                                 )
                                 return
+
+                            async with pending_lock:
+                                pending_revisions.append(key)
 
                             sub = await remna.get_subscription_by_username(key["email"])
                             new_link = sub.get("subscriptionUrl") if sub else None
@@ -955,6 +982,7 @@ async def handle_sync_cluster(
                             remna_link_override=None,
                             plan=item["tariff"],
                         )
+                        key_value = preserve_saved_public_link(key_value, key.get("key"), key["email"], PUBLIC_LINK)
                         bulk_updates.append({
                             "user_id": key["user_id"],
                             "client_id": key["client_id"],
@@ -987,14 +1015,19 @@ async def handle_sync_cluster(
                             except Exception as e:
                                 logger.error(f"[Sync] Fallback ошибка {upd['client_id']}: {e}")
                                 await session.rollback()
+                for key in pending_revisions:
+                    await session.execute(
+                        update(Key)
+                        .where(Key.user_id == key["user_id"], Key.client_id == key["client_id"])
+                        .values(location_revision=str(uuid.uuid4()))
+                    )
             finally:
                 await remna.aclose()
 
         else:
+            semaphore = asyncio.Semaphore(2)
             for key in keys_to_sync:
                 try:
-                    traffic_limit_bytes = 0
-                    hwid_limit = 0
                     tariff = tariffs_cache.get(key["tariff_id"]) if key["tariff_id"] else None
                     allowed_servers = _allowed_sync_servers(
                         key, tariff, cluster_servers, use_country_selection, binding_scope=binding_scope
@@ -1012,56 +1045,127 @@ async def handle_sync_cluster(
                         )
                         continue
 
-                    current_device_limit_from_key = key.get("current_device_limit")
-                    current_traffic_limit_gb_from_key = key.get("current_traffic_limit")
-                    selected_device_limit_from_key = key.get("selected_device_limit")
-                    selected_traffic_limit_gb_from_key = key.get("selected_traffic_limit")
-
-                    if tariff:
-                        if current_traffic_limit_gb_from_key is not None:
-                            traffic_limit_bytes = int(current_traffic_limit_gb_from_key * 1024**3)
-                        elif selected_traffic_limit_gb_from_key is not None:
-                            traffic_limit_bytes = int(selected_traffic_limit_gb_from_key * 1024**3)
-                        elif tariff.get("traffic_limit") is not None:
-                            traffic_limit_bytes = int(tariff.get("traffic_limit") * 1024**3)
-                        else:
-                            traffic_limit_bytes = 0
-
-                        if current_device_limit_from_key is not None:
-                            hwid_limit = int(current_device_limit_from_key)
-                        elif selected_device_limit_from_key is not None:
-                            hwid_limit = int(selected_device_limit_from_key)
-                        else:
-                            hwid_limit = tariff.get("device_limit")
-
-                    await delete_key_from_cluster(cluster_name, key["email"], key["client_id"], session)
-
+                    traffic_limit_bytes, hwid_limit, expire_iso, _ = _compute_user_fields(
+                        key, tariff, cluster_servers, use_country_selection, binding_scope=binding_scope
+                    )
+                    new_remnawave_link = key.get("remnawave_link")
+                    confirmations = []
+                    for server in allowed_servers:
+                        if str(server.get("panel_type") or "").lower() != "3x-ui":
+                            continue
+                        try:
+                            confirmations.append(
+                                await create_client_on_server(
+                                    server,
+                                    UserId(key["user_id"]),
+                                    key["client_id"],
+                                    key["email"],
+                                    key["expiry_time"],
+                                    semaphore,
+                                    session=session,
+                                    total_traffic_limit_bytes=traffic_limit_bytes,
+                                    device_limit_value=hwid_limit,
+                                )
+                            )
+                        except Exception as e:
+                            confirmations.append(False)
+                            logger.warning(f"[Sync] Сервер {server['server_name']} недоступен для {key['email']}: {e}")
+                    if allowed_remna_urls:
+                        api_url = next(iter(allowed_remna_urls))
+                        _, _, _, inbound_ids = _compute_user_fields(
+                            key,
+                            tariff,
+                            cluster_servers,
+                            use_country_selection,
+                            binding_scope=binding_scope,
+                            api_url=api_url,
+                        )
+                        remna = remnawave_panel.RemnawaveAPI(api_url)
+                        try:
+                            if not await remna.login(REMNAWAVE_LOGIN, REMNAWAVE_PASSWORD):
+                                raise ValueError("Не удалось авторизоваться в Remnawave")
+                            saved_panel_link = key_panel_subscription_url(key)
+                            remna.bind_subscription(key["client_id"], key.get("email"), saved_panel_link)
+                            existing = await remna.get_user_by_uuid(key["client_id"], username=key["email"])
+                            _ptg, _pemail = await panel_identity_fields(session, UserId(key["user_id"]))
+                            if existing:
+                                if (
+                                    str(existing.get("vlessUuid") or existing.get("uuid") or "")
+                                    != str(key["client_id"])
+                                    and not remna._matches_subscription_binding(key["client_id"], existing)
+                                ) or existing.get("username") != key["email"]:
+                                    raise ValueError("Клиент Remnawave не совпадает с подпиской")
+                                confirmed = await sync_user_limits(
+                                    remna,
+                                    uuid=key["client_id"],
+                                    lookup_username=key["email"],
+                                    expire_at=expire_iso,
+                                    telegram_id=_ptg,
+                                    email=_pemail or None,
+                                    active_user_inbounds=inbound_ids,
+                                    traffic_limit_strategy=traffic_strategy(tariff),
+                                    traffic_limit_bytes=traffic_limit_bytes,
+                                    hwid_device_limit=saved_device_limit(key, tariff),
+                                )
+                            else:
+                                payload = {
+                                    "uuid": str(key["client_id"]),
+                                    "username": key["email"],
+                                    "expireAt": expire_iso,
+                                    "status": "ACTIVE",
+                                    "trafficLimitStrategy": traffic_strategy(tariff),
+                                    "trafficLimitBytes": traffic_limit_bytes,
+                                    "hwidDeviceLimit": hwid_limit,
+                                    "activeInternalSquads": inbound_ids,
+                                }
+                                if _ptg is not None:
+                                    payload["telegramId"] = _ptg
+                                if _pemail:
+                                    payload["email"] = _pemail
+                                short_uuid = panel_subscription_short_uuid(saved_panel_link, key.get("email"))
+                                if short_uuid:
+                                    payload["shortUuid"] = short_uuid
+                                created = await remna.create_user(payload)
+                                confirmed = bool(
+                                    isinstance(created, dict)
+                                    and str(created.get("vlessUuid") or created.get("uuid") or "")
+                                    == str(key["client_id"])
+                                    and created.get("username") == key["email"]
+                                )
+                            if confirmed:
+                                subscription = await remna.get_subscription_by_username(key["email"])
+                                if subscription and subscription.get("subscriptionUrl"):
+                                    new_remnawave_link = subscription["subscriptionUrl"]
+                            confirmations.append(confirmed)
+                        finally:
+                            await remna.aclose()
+                    if not confirmations or not all(result is True for result in confirmations):
+                        raise ValueError("Синхронизация подтверждена не на всех разрешённых серверах")
                     await session.execute(
-                        delete(Key).where(Key.user_id == key["user_id"], Key.client_id == key["client_id"])
+                        update(Key)
+                        .where(Key.user_id == key["user_id"], Key.client_id == key["client_id"])
+                        .values(location_revision=str(uuid.uuid4()))
                     )
-
-                    cluster_id_for_recreate = key["server_id"] if use_country_selection else cluster_name
-                    await create_key_on_cluster(
-                        cluster_id_for_recreate,
-                        UserId(key["user_id"]),
-                        key["client_id"],
-                        key["email"],
-                        key["expiry_time"],
-                        plan=key["tariff_id"],
+                    if new_remnawave_link != key.get("remnawave_link"):
+                        await session.execute(
+                            update(Key)
+                            .where(Key.user_id == key["user_id"], Key.client_id == key["client_id"])
+                            .values(remnawave_link=new_remnawave_link)
+                        )
+                        await invalidate_key_details(key["email"])
+                    key_value = await make_aggregated_link(
                         session=session,
-                        remnawave_link=key["remnawave_link"],
-                        hwid_limit=hwid_limit,
-                        traffic_limit_bytes=traffic_limit_bytes,
-                        selected_device_limit=key.get("selected_device_limit"),
-                        selected_traffic_limit_gb=key.get("selected_traffic_limit"),
-                        current_device_limit=key.get("current_device_limit"),
-                        current_traffic_limit_gb=key.get("current_traffic_limit"),
-                        selected_price_rub=key.get("selected_price_rub"),
+                        cluster_all=allowed_servers,
+                        cluster_id=key["server_id"],
+                        email=key["email"],
+                        client_id=key["client_id"],
+                        tg_id=UserId(key["user_id"]),
+                        plan=tariff,
                     )
-                    await _preserve_synced_public_link(session, key)
+                    key_value = preserve_saved_public_link(key_value, key.get("key"), key["email"], PUBLIC_LINK)
+                    if key_value and key_value != key.get("key"):
+                        await update_key_link(session, key["email"], key_value)
                     stats["updated"] += 1
-
-                    await asyncio.sleep(0.5)
 
                 except Exception as e:
                     stats["failed"] += 1

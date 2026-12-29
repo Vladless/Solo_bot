@@ -82,6 +82,7 @@ export function DefaultTrafficUsageBlockView({ block, context }: TypedBlockViewP
           details={api.activeDetails}
           deviceOptions={[]}
           trafficOptions={trafficOptions}
+          separatePacks={Boolean(api.activeTariff?.traffic_addon_options_gb?.length)}
           checkoutSlug="checkout"
           labels={{
             ...DEFAULT_ADDONS_LABELS,

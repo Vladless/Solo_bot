@@ -14,15 +14,18 @@ from . import (
     users_audit,
     users_balance,
     users_bans,
+    users_coupons,
     users_gifts,
     users_hwid,
     users_keys,
     users_manage,
     users_subscription_keys,
     users_tariffs,
+    users_transfer,
 )
 
 
+router.include_router(users_transfer.router)
 router.include_router(users_manage.router)
 router.include_router(users_audit.router)
 router.include_router(users_balance.router)
@@ -31,4 +34,5 @@ router.include_router(users_subscription_keys.router)
 router.include_router(users_keys.router)
 router.include_router(users_bans.router)
 router.include_router(users_tariffs.router)
+router.include_router(users_coupons.router)
 router.include_router(users_gifts.router)

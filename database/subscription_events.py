@@ -17,6 +17,7 @@ from database.models import (
     SubscriptionEvent,
     User,
 )
+from database.timestamps import utc_now_naive
 from database.users import exclude_shadow_placeholders
 from logger import logger
 
@@ -28,31 +29,30 @@ _DEDUP_EVENT_TYPES = ("renewed", "created")
 _DEDUP_WINDOW_SEC = 120
 
 
-async def _already_recorded(session: AsyncSession, event_type: str, client_id, expiry_time) -> bool:
-    """Событие того же типа с тем же ключом и сроком уже записано."""
+async def _already_recorded(session: AsyncSession, event_type: str, client_id, expiry_time, tariff_id) -> bool:
+    """Проверяет повтор события с тем же ключом, сроком и тарифом."""
     if event_type not in _DEDUP_EVENT_TYPES or not client_id or expiry_time is None:
         return False
     try:
-        since = datetime.utcnow() - timedelta(seconds=_DEDUP_WINDOW_SEC)
-        for pending in session.new:
+        since = utc_now_naive() - timedelta(seconds=_DEDUP_WINDOW_SEC)
+        for pending in reversed(list(session.new)):
             if (
                 isinstance(pending, SubscriptionEvent)
                 and pending.event_type == event_type
                 and pending.client_id == str(client_id)[:128]
-                and pending.expiry_time == expiry_time
             ):
-                return True
+                return pending.expiry_time == expiry_time and pending.tariff_id == tariff_id
         found = await session.scalar(
-            select(SubscriptionEvent.id)
+            select(SubscriptionEvent)
             .where(
                 SubscriptionEvent.event_type == event_type,
                 SubscriptionEvent.client_id == str(client_id)[:128],
-                SubscriptionEvent.expiry_time == expiry_time,
                 SubscriptionEvent.created_at >= since,
             )
+            .order_by(SubscriptionEvent.created_at.desc(), SubscriptionEvent.id.desc())
             .limit(1)
         )
-        return found is not None
+        return found is not None and found.expiry_time == expiry_time and found.tariff_id == tariff_id
     except Exception:
         return False
 
@@ -72,11 +72,11 @@ async def record_subscription_event(
     was_expired: bool | None = None,
     source: str | None = None,
     metadata: dict | None = None,
-) -> None:
+) -> bool:
     """Сохраняет событие подписки без прерывания основной операции."""
     try:
-        if await _already_recorded(session, event_type, client_id, expiry_time):
-            return
+        if await _already_recorded(session, event_type, client_id, expiry_time, tariff_id):
+            return False
         add_result = session.add(
             SubscriptionEvent(
                 event_type=event_type,
@@ -95,8 +95,10 @@ async def record_subscription_event(
         )
         if inspect.isawaitable(add_result):
             await add_result
+        return True
     except Exception as e:
         logger.warning("[sub-events] не удалось записать событие {}: {}", event_type, e)
+        return False
 
 
 async def resolve_user_ref_by_client_id(session: AsyncSession, client_id: str) -> tuple[int | None, str | None]:
@@ -262,10 +264,10 @@ async def backfill_from_payments(session: AsyncSession) -> int:
 
 async def snapshot_daily_metrics(session: AsyncSession) -> None:
     """Сохраняет суточную статистику подписок."""
-    now = datetime.utcnow()
+    now = utc_now_naive()
     now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
     target_date = (now - timedelta(days=1)).date()
-    day_start = datetime(target_date.year, target_date.month, target_date.day)
+    day_start = datetime.combine(target_date, datetime.min.time())
     day_end = day_start + timedelta(days=1)
 
     active = (await session.scalar(select(func.count()).select_from(Key).where(Key.expiry_time > now_ms))) or 0
@@ -324,7 +326,7 @@ async def snapshot_daily_metrics(session: AsyncSession) -> None:
 
 async def get_subscription_dynamics(session: AsyncSession, days: int) -> dict:
     """Возвращает динамику событий и активных подписок."""
-    since = datetime.utcnow() - timedelta(days=days)
+    since = utc_now_naive() - timedelta(days=days)
 
     day = func.date_trunc("day", SubscriptionEvent.created_at).label("day")
     ev_rows = (
@@ -369,7 +371,7 @@ async def get_retention_metrics(session: AsyncSession, days: int) -> dict:
     """Рассчитывает удержание, отток и доходность клиентов."""
     from collections import defaultdict
 
-    now = datetime.utcnow()
+    now = utc_now_naive()
     since = now - timedelta(days=days)
     now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
 

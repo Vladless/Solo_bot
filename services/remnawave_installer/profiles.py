@@ -6,7 +6,7 @@ import secrets
 from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
 from cryptography.hazmat.primitives.serialization import Encoding, NoEncryption, PrivateFormat, PublicFormat
 
-from .types import InstallError, InstallSpec
+from .types import InstallError, InstallSpec, certificate_paths
 
 
 _WARP_DOMAINS = [
@@ -48,6 +48,15 @@ def _encoded(value: bytes) -> str:
     return base64.urlsafe_b64encode(value).rstrip(b"=").decode("ascii")
 
 
+def reality_public_key(private_key: str) -> str:
+    """Вычисляет открытый ключ из приватного ключа Reality."""
+    if not isinstance(private_key, str):
+        raise ValueError("Некорректный приватный ключ Reality")
+    raw = base64.urlsafe_b64decode(private_key + "=" * (-len(private_key) % 4))
+    public = X25519PrivateKey.from_private_bytes(raw).public_key()
+    return _encoded(public.public_bytes(Encoding.Raw, PublicFormat.Raw))
+
+
 def generate_keys(spec: InstallSpec) -> dict:
     """Генерирует ключи транспорта и случайный путь."""
     if spec.transport.startswith("cdn_"):
@@ -60,8 +69,10 @@ def generate_keys(spec: InstallSpec) -> dict:
             ])
             + "/"
         )
+        if spec.transport == "cdn_yandex_v2":
+            path = path.rstrip("/") + secrets.token_hex(8) + "/"
         return {"xhttp_path": path, "xhttp_extra": _cdn_extra(spec.transport, path)}
-    if spec.transport == "vless_encryption":
+    if spec.transport in {"vless_encryption", "hysteria2"}:
         return {}
     private = X25519PrivateKey.generate()
     return {
@@ -117,6 +128,27 @@ def _cdn_extra(transport: str, path: str) -> dict:
 
 def build_profile(spec: InstallSpec, artifacts: dict) -> dict:
     """Собирает профиль транспорта, каскада и дополнений."""
+    if spec.role == "haproxy_entry":
+        raise InstallError("profile", "Вход HAProxy использует профиль выходной ноды", retryable=False)
+    if spec.cascade_routes:
+        routes = spec.cascade_specs()
+        profile = build_profile(routes[0], artifacts)
+        for route in routes[1:]:
+            child = artifacts.setdefault("cascade_routes", {}).setdefault(route.exit_install_id, {})
+            suffix = "_" + artifacts["install_id"][:10] if artifacts.get("install_id") else ""
+            child.setdefault("inbound_tag", profile["inbounds"][0]["tag"] + "_" + route.exit_install_id[:10] + suffix)
+            scoped = {**artifacts, **child, "cascade": child.get("cascade") or {}}
+            extra = build_profile(route, scoped)
+            outbound = next(item for item in extra["outbounds"] if item["tag"] == "CASCADE")
+            outbound["tag"] = "CASCADE_" + route.exit_install_id[:10]
+            profile["inbounds"].extend(extra["inbounds"])
+            profile["outbounds"].append(outbound)
+            profile["routing"]["rules"].append({
+                "type": "field",
+                "inboundTag": [extra["inbounds"][0]["tag"]],
+                "outboundTag": outbound["tag"],
+            })
+        return profile
     inbound = {
         "tag": artifacts.get("inbound_tag")
         or spec.name.replace(" ", "_")
@@ -129,7 +161,22 @@ def build_profile(spec: InstallSpec, artifacts: dict) -> dict:
         "settings": {"clients": [], "decryption": "none"},
         "sniffing": {"enabled": True, "destOverride": ["http", "tls", "quic"]},
     }
-    if spec.transport.startswith("cdn_"):
+    if spec.role in {"exit", "haproxy_exit"} and spec.cascade_address:
+        inbound["listen"] = spec.cascade_address
+    if spec.transport == "hysteria2":
+        certificate, private_key = certificate_paths(spec)
+        inbound.update(protocol="hysteria", settings={"clients": [], "version": 2})
+        inbound["streamSettings"] = {
+            "network": "hysteria",
+            "security": "tls",
+            "tlsSettings": {
+                "serverName": spec.domain,
+                "alpn": ["h3"],
+                "certificates": [{"certificateFile": certificate, "keyFile": private_key}],
+            },
+            "hysteriaSettings": {"version": 2, "udpIdleTimeout": 60},
+        }
+    elif spec.transport.startswith("cdn_"):
         path = artifacts.get("xhttp_path")
         if not path:
             raise InstallError("profile", "Не сохранён путь XHTTP")
@@ -154,10 +201,11 @@ def build_profile(spec: InstallSpec, artifacts: dict) -> dict:
         if not artifacts.get("private_key") or not artifacts.get("short_id"):
             raise InstallError("keys", "Ключи Reality не сохранены")
         selfsteal = spec.transport == "vless_tcp_selfsteal"
+        server_name = spec.reality_server_name()
         reality = {
             "show": False,
-            "dest": "127.0.0.1:8443" if selfsteal else spec.reality_domain + ":443",
-            "serverNames": [spec.domain if selfsteal else spec.reality_domain],
+            "dest": "127.0.0.1:8443" if selfsteal else server_name + ":443",
+            "serverNames": [server_name],
             "privateKey": artifacts["private_key"],
             "shortIds": [artifacts["short_id"]],
         }
@@ -168,8 +216,10 @@ def build_profile(spec: InstallSpec, artifacts: dict) -> dict:
             reality["target"] = reality.pop("dest")
             reality.update(xver=0, fingerprint="firefox")
             inbound["streamSettings"].update(
-                network="xhttp", xhttpSettings={"host": spec.reality_domain, "mode": "auto", "path": "/"}
+                network="xhttp", xhttpSettings={"host": server_name, "mode": "auto", "path": "/"}
             )
+    if spec.role == "haproxy_exit":
+        inbound["streamSettings"]["tcpSettings"] = {"acceptProxyProtocol": True}
 
     domain_strategy = "UseIPv6" if spec.exit_ip and ipaddress.ip_address(spec.exit_ip).version == 6 else "UseIPv4"
     direct = {"tag": "DIRECT", "protocol": "freedom", "settings": {"domainStrategy": domain_strategy}}
@@ -219,6 +269,14 @@ def build_profile(spec: InstallSpec, artifacts: dict) -> dict:
                 },
             },
         )
+        if spec.cascade_address:
+            if ipaddress.ip_address(spec.cascade_address).version != ipaddress.ip_address(cascade["address"]).version:
+                raise InstallError(
+                    "cascade",
+                    "IP связи входа и выхода каскада должны быть одной версии: IPv4 или IPv6",
+                    retryable=False,
+                )
+            outbounds[0]["sendThrough"] = spec.cascade_address
         rules.append({"type": "field", "inboundTag": [inbound["tag"]], "outboundTag": "CASCADE"})
     profile = {
         "log": {"loglevel": "warning"},

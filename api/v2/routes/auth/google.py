@@ -21,7 +21,7 @@ from api.shared.oauth_state import STATE_TTL_SECONDS, make_state, verify_state
 
 
 _GOOGLE_NONCE_COOKIE = "g_oauth_nonce"
-from api.v2.routes.auth._common import _client_ip, safe_return_path, with_login_marker
+from api.v2.routes.auth._common import _client_ip, safe_return_path, site_callback_url, with_login_marker
 from database import identities as idb
 from logger import logger
 
@@ -66,6 +66,7 @@ def google_configured() -> bool:
 async def google_authorize(
     request: Request,
     return_to: str = Query(default=""),
+    session: AsyncSession = Depends(get_session),
 ):
     """Начинает OAuth-флоу Google: редиректит юзера на Google consent screen."""
     if not google_configured():
@@ -74,7 +75,7 @@ async def google_authorize(
     state, nonce = make_state(_GOOGLE_STATE_SECRET, safe_return)
     params = {
         "client_id": _GOOGLE_CLIENT_ID,
-        "redirect_uri": _GOOGLE_REDIRECT_URI,
+        "redirect_uri": site_callback_url(session, _GOOGLE_REDIRECT_URI),
         "response_type": "code",
         "scope": "openid email profile",
         "state": state,
@@ -131,7 +132,7 @@ async def google_callback(
                     "code": code,
                     "client_id": _GOOGLE_CLIENT_ID,
                     "client_secret": _GOOGLE_CLIENT_SECRET,
-                    "redirect_uri": _GOOGLE_REDIRECT_URI,
+                    "redirect_uri": site_callback_url(session, _GOOGLE_REDIRECT_URI),
                     "grant_type": "authorization_code",
                 },
                 headers={"Accept": "application/json"},

@@ -5,32 +5,41 @@ import time
 
 import aiohttp
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, Query, Response
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from api.depends import get_session
+from api.shared.operation_catalog import operation_versions
+from api.shared.partners import partner_feature_enabled as _partner_feature_enabled
 from core.bootstrap import BUTTONS_CONFIG, MODES_CONFIG, MONEY_CONFIG, PAYMENTS_CONFIG
 from core.defaults import DEFAULT_WEB_CONFIG
+from core.executor import run_io
 from core.settings.bonus_config import is_daily_bonus_enabled
-from core.settings.money_config import get_currency_mode
+from core.settings.buttons_config import referral_button_enabled
+from core.settings.money_config import CASHBACK_RATE_FIELDS, cashback_rate, get_currency_mode
+from core.settings.payhot_autopay_config import available_payment_methods, is_payhot_autopay_enabled
 from core.settings.web_config import (
     WEB_CONFIG,
     get_email_binding_reminder_interval_days,
     get_site_mode,
     is_email_binding_reminder_enabled,
     is_webapp_only,
+    telegram_web_app_return_base,
 )
+from logger import logger
 from mail import smtp_configured
 from services.payments.providers import (
     TELEGRAM_ONLY_PROVIDER_IDS,
     get_providers_with_hooks,
     get_web_link_provider_ids,
 )
+from services.payments.web_methods import web_methods
 from settings import (
     buttons as payment_buttons,
     texts,
 )
 from settings.config import (
+    API_TOKEN,
     BALANCE_BUTTON,
     CAPTCHA_ENABLE,
     CHANNEL_EXISTS,
@@ -50,11 +59,9 @@ from settings.config import (
     INSTRUCTIONS_BUTTON,
     PROJECT_NAME,
     REDIS_URL,
-    REFERRAL_BUTTON,
     REFERRAL_QR,
     REMNAWAVE_WEBAPP,
     REMNAWAVE_WEBAPP_OPEN_IN_BROWSER,
-    TELEGRAM_WEBAPP_DIRECT_LINK,
     TELEGRAM_WEBAPP_SHORT_NAME,
     TOP_REFERRAL_BUTTON,
     TRIAL_TIME_DISABLE,
@@ -64,34 +71,6 @@ from settings.config import (
 
 
 router = APIRouter(tags=["Root"])
-
-
-def _telegram_web_app_return_base() -> str | None:
-    direct = str(TELEGRAM_WEBAPP_DIRECT_LINK or "").strip().rstrip("/")
-    if direct:
-        if direct.lower().startswith("http://"):
-            direct = "https://" + direct[7:]
-        if direct.lower().startswith(("https://t.me/", "https://telegram.me/")):
-            return direct
-    bot = USERNAME_BOT.replace("@", "").strip()
-    sn = str(TELEGRAM_WEBAPP_SHORT_NAME or "").strip()
-    if bot and sn:
-        return f"https://telegram.me/{bot}/{sn}"
-    if bot:
-        return f"https://telegram.me/{bot}"
-    return None
-
-
-def _partner_feature_enabled() -> bool:
-    try:
-        from modules.partner_program import settings as partner_settings
-    except Exception:
-        return False
-    for key in ("PARTNER_PROGRAM_ENABLED", "PARTNER_BUTTON_ENABLED", "PARTNER_ENABLED"):
-        value = getattr(partner_settings, key, None)
-        if isinstance(value, bool):
-            return value
-    return True
 
 
 @router.get("/api", include_in_schema=False)
@@ -113,9 +92,11 @@ async def version():
 
 @router.get("/api/telegram-widget-bot", include_in_schema=True)
 async def telegram_widget_bot():
-    """Имя бота и имя проекта для веб-клиента."""
+    """Публичные параметры Telegram и имя проекта для веб-клиента."""
     bot_username = str(USERNAME_BOT or "").replace("@", "").strip()
     project_name = (PROJECT_NAME or "Solo").strip() if isinstance(PROJECT_NAME, str) else "Solo"
+    bot_id, separator, bot_secret = str(API_TOKEN or "").partition(":")
+    telegram_bot_id = bot_id if separator and bot_secret.strip() and re.fullmatch(r"[1-9][0-9]*", bot_id) else ""
     telegram_client_id = ""
     try:
         from settings.config import TELEGRAM_CLIENT_ID
@@ -127,16 +108,28 @@ async def telegram_widget_bot():
         "bot_username": bot_username,
         "project_name": project_name,
         "telegram_client_id": telegram_client_id,
+        "telegram_bot_id": telegram_bot_id,
     }
 
 
 @router.get("/api/site/init-state", include_in_schema=True)
 async def site_init_state(session: AsyncSession = Depends(get_session)):
-    """Возвращает признак завершённой первоначальной настройки сайта."""
+    """Возвращает готовность сайта и источники фреймов опубликованного дизайна."""
     from database.site_state import is_site_initialized
+    from database.web_layout import active_pack_frame_sources, active_widget_sources
 
     initialized = await is_site_initialized(session)
-    return {"initialized": bool(initialized)}
+    frame_sources = await active_pack_frame_sources(session) if initialized else []
+    state = {"initialized": bool(initialized), "frame_sources": frame_sources}
+    if initialized:
+        try:
+            sources = await active_widget_sources(session, frame_sources)
+        except Exception as exc:
+            logger.warning("[Site] Не удалось получить источники виджетов ({})", type(exc).__name__)
+        else:
+            if sources:
+                state["widget_sources"] = sources
+    return state
 
 
 @router.get("/api/site/revision", include_in_schema=True)
@@ -148,31 +141,35 @@ async def site_revision(session: AsyncSession = Depends(get_session)):
     return {"revision": int(revision)}
 
 
+@router.get("/api/payment-methods")
+async def payment_methods(response: Response) -> dict:
+    """Возвращает актуальные публичные формы подключённых веб-касс."""
+    response.headers["Cache-Control"] = "no-store"
+    return {"methods": await web_methods()}
+
+
 @router.get("/api/site-config", include_in_schema=True)
 async def site_config(session: AsyncSession = Depends(get_session)):
     """Настройки витрины и кабинета для веб-клиента (флаги из runtime-конфигов бота)."""
     bot_username = USERNAME_BOT.replace("@", "").strip()
     providers_map = await get_providers_with_hooks(dict(PAYMENTS_CONFIG or {}))
     pay_flags = {name: bool(cfg.get("enabled")) for name, cfg in providers_map.items()}
+    pay_flags["PAYHOT_AUTOPAY"] = is_payhot_autopay_enabled()
     any_pay = any(pay_flags.values())
     web_link_set = set(get_web_link_provider_ids())
     tg_only_set = set(TELEGRAM_ONLY_PROVIDER_IDS)
     web_link_provider_ids = [name for name in providers_map if name in web_link_set and pay_flags.get(name)]
     telegram_only_provider_ids = [name for name in providers_map if name in tg_only_set and pay_flags.get(name)]
     currency_mode, currency_one_screen = get_currency_mode()
-    try:
-        cb_raw = MONEY_CONFIG.get("CASHBACK", 0)
-        cashback_percent = float(cb_raw) if cb_raw not in (None, False) else 0.0
-    except (TypeError, ValueError):
-        cashback_percent = 0.0
+    cashback_rates = {operation: cashback_rate(operation) for operation in CASHBACK_RATE_FIELDS}
 
     webapp_short = str(TELEGRAM_WEBAPP_SHORT_NAME or "").strip() or None
-    webapp_return_base = _telegram_web_app_return_base()
+    webapp_return_base = telegram_web_app_return_base()
 
     from api.v2.routes.partners import partners_table_exists
-    from services.web_notify_rules import load_rules as load_notify_rules
+    from services.web.notify_rules import load_rules as load_notify_rules
 
-    partner_enabled = bool(_partner_feature_enabled()) and await partners_table_exists(session)
+    partner_enabled = await run_io(_partner_feature_enabled) and await partners_table_exists(session)
 
     from sqlalchemy import select
 
@@ -181,7 +178,7 @@ async def site_config(session: AsyncSession = Depends(get_session)):
     from database.site_revision import get_site_revision
 
     rev = await get_site_revision(session)
-    trial_key = cache_key("trial_flow_ids", rev)
+    trial_key = cache_key("trial_flow_ids", session.info.get("site_schema", "primary"), rev)
     trial_flow_ids = await cache_get(trial_key)
     if not isinstance(trial_flow_ids, list):
         trial_flow_ids = []
@@ -196,16 +193,20 @@ async def site_config(session: AsyncSession = Depends(get_session)):
                     break
         await cache_set(trial_key, trial_flow_ids, 300)
 
+    from api.v2.schemas.marketing import SETTING_KEY, public_marketing
     from database.settings import get_setting
 
+    marketing = public_marketing(await get_setting(session, SETTING_KEY))
     showcase_mode = bool(await get_setting(session, "web_showcase_mode", False))
 
     from api.v2.routes.auth.google import google_configured
     from api.v2.routes.auth.yandex import yandex_configured
 
     return {
+        **({"marketing": marketing} if marketing else {}),
         "bot_username": bot_username or None,
         "showcase_mode": showcase_mode,
+        "operation_versions": operation_versions(),
         "telegram_web_app_short_name": webapp_short,
         "telegram_web_app_return_base": webapp_return_base,
         "project_name": (PROJECT_NAME or "Solo").strip() if isinstance(PROJECT_NAME, str) else "Solo",
@@ -240,7 +241,7 @@ async def site_config(session: AsyncSession = Depends(get_session)):
             "referral_qr_enabled": bool(BUTTONS_CONFIG.get("REFERRAL_QR_BUTTON_ENABLE", REFERRAL_QR)),
             "instructions_enabled": bool(BUTTONS_CONFIG.get("INSTRUCTIONS_BUTTON_ENABLE", INSTRUCTIONS_BUTTON)),
             "gift_enabled": bool(BUTTONS_CONFIG.get("GIFT_BUTTON_ENABLE", GIFT_BUTTON)),
-            "referral_enabled": bool(BUTTONS_CONFIG.get("REFERRAL_BUTTON_ENABLED", REFERRAL_BUTTON)),
+            "referral_enabled": referral_button_enabled(),
             "top_referral_enabled": bool(BUTTONS_CONFIG.get("TOP_REFERRAL_BUTTON_ENABLE", TOP_REFERRAL_BUTTON)),
             "coupon_enabled": bool(BUTTONS_CONFIG.get("COUPON_BUTTON_ENABLE", True)),
             "qr_subscription_enabled": bool(MODES_CONFIG.get("HAPP_CRYPTOLINK_ENABLED", HAPP_CRYPTOLINK)),
@@ -266,15 +267,18 @@ async def site_config(session: AsyncSession = Depends(get_session)):
             "any_telegram_only_enabled": bool(telegram_only_provider_ids),
             "web_link_provider_ids": web_link_provider_ids,
             "provider_labels": {name: getattr(payment_buttons, name, name) for name in web_link_provider_ids},
+            "web_methods": await web_methods(providers_map),
             "payhot_phone_label": texts.PAYHOT_WEB_PHONE_LABEL,
             "payhot_phone_placeholder": texts.PAYHOT_WEB_PHONE_PLACEHOLDER,
             "payhot_phone_invalid": texts.PAYHOT_WEB_PHONE_INVALID,
+            "payhot_autopay_methods": available_payment_methods(),
             "telegram_only_provider_ids": telegram_only_provider_ids,
             "yookassa_enabled": pay_flags.get("YOOKASSA", False),
             "yoomoney_enabled": pay_flags.get("YOOMONEY", False),
             "robokassa_enabled": pay_flags.get("ROBOKASSA", False),
             "kassai_cards_enabled": pay_flags.get("KASSAI_CARDS", False),
             "kassai_sbp_enabled": pay_flags.get("KASSAI_SBP", False),
+            "kassai_sberpay_enabled": pay_flags.get("KASSAI_SBERPAY", False),
             "tribute_enabled": pay_flags.get("TRIBUTE", False),
             "heleket_enabled": pay_flags.get("HELEKET", False),
             "cryptobot_enabled": pay_flags.get("CRYPTOBOT", False),
@@ -284,8 +288,10 @@ async def site_config(session: AsyncSession = Depends(get_session)):
         "money": {
             "currency_mode": currency_mode,
             "currency_one_screen": currency_one_screen,
-            "cashback_enabled": cashback_percent > 0,
-            "cashback_percent": cashback_percent,
+            "cashback_enabled": any(cashback_rates.values()),
+            "cashback_percent": cashback_rates["balance_topup"],
+            "cashback_mode": MONEY_CONFIG.get("CASHBACK_MODE", "payments"),
+            "cashback_rates": cashback_rates,
         },
         "connect": {
             "ios": str(CONNECT_IOS or "").strip() or None,

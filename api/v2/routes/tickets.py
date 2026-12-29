@@ -1,8 +1,10 @@
 import asyncio
+import shutil
 import uuid as uuid_mod
 
 from datetime import UTC, datetime
 from pathlib import Path as FsPath
+from typing import Annotated, BinaryIO
 
 from fastapi import APIRouter, Depends, File, HTTPException, Path, Query, Request, UploadFile
 from fastapi.responses import StreamingResponse
@@ -17,6 +19,7 @@ from api.depends import (
     verify_identity_agent,
     verify_identity_token,
 )
+from api.shared.redis_stream import redis_subscription
 from core.executor import run_io
 from core.settings.modes_config import MODES_CONFIG
 from database import async_session_maker
@@ -40,6 +43,7 @@ admin_router = APIRouter()
 
 MAX_BODY = 4000
 MAX_ATTACHMENTS = 10
+MAX_TICKET_IMAGE_BYTES = 100 * 1024 * 1024
 _MESSAGE_DELIVERY_KINDS = ("telegram_forum", "telegram_client", "telegram_agent", "telegram_sync", "telegram_notice")
 
 
@@ -275,47 +279,75 @@ def _ticket_dict(t: Ticket) -> dict:
     }
 
 
-_UPLOAD_IMAGE_EXT = {".jpg", ".jpeg", ".png", ".webp", ".gif"}
-_UPLOAD_IMAGE_TYPES = {"image/jpeg", "image/png", "image/webp", "image/gif"}
+_UPLOAD_IMAGE_FORMATS = {"JPEG": ".jpg", "PNG": ".png", "WEBP": ".webp", "GIF": ".gif"}
+_UPLOAD_IMAGE_TYPES = {f"image/{image_format.lower()}": ext for image_format, ext in _UPLOAD_IMAGE_FORMATS.items()}
+
+
+def _ticket_image_extension(source: BinaryIO) -> str | None:
+    """Определяет формат загруженного изображения по содержимому."""
+    from PIL import Image
+
+    try:
+        with Image.open(source, formats=tuple(_UPLOAD_IMAGE_FORMATS)) as image:
+            extension = _UPLOAD_IMAGE_FORMATS.get(image.format)
+            image.verify()
+            return extension
+    except (OSError, ValueError, SyntaxError, Image.DecompressionBombError):
+        return None
+
+
+def _save_ticket_image(source: BinaryIO, suffix: str, content_type: str) -> str:
+    """Проверяет временный файл и сохраняет изображение без копии всего запроса в памяти."""
+    from utils.cpu_tasks import optimized_image_stream
+    from utils.web_media import WEB_UPLOAD_DIR
+
+    size = source.seek(0, 2)
+    if not size:
+        raise HTTPException(status_code=400, detail="Пустой файл")
+    if size > MAX_TICKET_IMAGE_BYTES:
+        raise HTTPException(
+            status_code=413, detail=f"Размер изображения не более {MAX_TICKET_IMAGE_BYTES // (1024 * 1024)} МБ"
+        )
+    source.seek(0)
+    ext = _ticket_image_extension(source)
+    if not ext or (suffix and ext != suffix) or _UPLOAD_IMAGE_TYPES.get(content_type, ext) != ext:
+        raise HTTPException(status_code=400, detail="Файл не похож на картинку")
+    source.seek(0)
+    optimized = None if ext == ".gif" else optimized_image_stream(source, ext, size)
+    WEB_UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+    path = WEB_UPLOAD_DIR / f"{uuid_mod.uuid4().hex}{ext}"
+    try:
+        with path.open("wb") as target:
+            if optimized is not None:
+                target.write(optimized)
+            else:
+                source.seek(0)
+                shutil.copyfileobj(source, target, length=1024 * 1024)
+    except OSError:
+        path.unlink(missing_ok=True)
+        raise
+    return f"{_ATTACHMENT_URL_PREFIX}{path.name}"
 
 
 @router.post("/tickets/upload")
 async def upload_ticket_attachment(
     request: Request,
-    file: UploadFile = File(...),
+    file: Annotated[UploadFile, File()],
     session: AsyncSession = Depends(get_session),
     identity: Identity = Depends(verify_identity_token),
 ) -> dict:
     from api.ratelimit import enforce_rate_limit
-    from utils.web_media import MAX_UPLOAD_BYTES, WEB_UPLOAD_DIR
 
     await enforce_rate_limit(request, session, bucket="ticket_upload", max_per_window=20, window_sec=60)
-    if not file.filename or "." not in file.filename:
-        raise HTTPException(status_code=400, detail="Файл должен иметь расширение")
-    ext = FsPath(file.filename).suffix.lower()
-    if ext not in _UPLOAD_IMAGE_EXT:
-        raise HTTPException(
-            status_code=400, detail=f"Разрешены только картинки: {', '.join(sorted(_UPLOAD_IMAGE_EXT))}"
-        )
-    if file.content_type and file.content_type.lower() not in _UPLOAD_IMAGE_TYPES:
+    suffix = FsPath(file.filename or "").suffix.lower()
+    if suffix == ".jpeg":
+        suffix = ".jpg"
+    if suffix and suffix not in _UPLOAD_IMAGE_FORMATS.values():
+        raise HTTPException(status_code=400, detail="Разрешены только JPG, PNG, WebP и GIF")
+    content_type = (file.content_type or "").lower()
+    if content_type not in {"", "application/octet-stream"} and content_type not in _UPLOAD_IMAGE_TYPES:
         raise HTTPException(status_code=400, detail="Файл не похож на картинку")
-    data = await file.read()
-    if not data:
-        raise HTTPException(status_code=400, detail="Пустой файл")
-    if len(data) > MAX_UPLOAD_BYTES:
-        raise HTTPException(status_code=400, detail=f"Размер не более {MAX_UPLOAD_BYTES // (1024 * 1024)} МБ")
-    if ext != ".gif":
-        try:
-            from core.executor import run_cpu
-            from utils.cpu_tasks import optimize_image_bytes
-
-            data = await run_cpu(optimize_image_bytes, data, ext)
-        except Exception:
-            pass
-    WEB_UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
-    name = f"{uuid_mod.uuid4().hex}{ext}"
-    await run_io((WEB_UPLOAD_DIR / name).write_bytes, data)
-    return {"url": f"{_ATTACHMENT_URL_PREFIX}{name}"}
+    return {"url": await run_io(_save_ticket_image, file.file, suffix, content_type)}
 
 
 @router.post("/tickets")
@@ -345,7 +377,7 @@ async def create_ticket(
             if e.reason == "too_many_open"
             else "Вы только что создали обращение — подождите немного"
         )
-        raise HTTPException(status_code=429, detail=detail)
+        raise HTTPException(status_code=429, detail=detail) from e
     await svc.notify_agents_new_ticket(session, ticket=ticket)
     return _ticket_dict(ticket)
 
@@ -463,6 +495,7 @@ async def my_ticket_delete_message(
 
 @admin_router.get("/tickets")
 async def agent_inbox(
+    identity_id: str | None = Query(None, min_length=1, max_length=36),
     status: str | None = Query(None),
     search: str | None = Query(None),
     assigned_to: int | None = Query(None),
@@ -473,7 +506,14 @@ async def agent_inbox(
     session: AsyncSession = Depends(get_session),
 ) -> dict:
     total, items = await svc.list_for_agent(
-        session, status=status, search=search, assigned_to=assigned_to, tag=tag, limit=limit, offset=offset
+        session,
+        identity_id=identity_id,
+        status=status,
+        search=search,
+        assigned_to=assigned_to,
+        tag=tag,
+        limit=limit,
+        offset=offset,
     )
     return {"total": total, "items": [_ticket_dict(t) for t in items]}
 
@@ -541,39 +581,21 @@ async def agent_canned_replies(identity=Depends(verify_identity_agent)) -> dict:
 
 def _sse_response(request: Request, channel: str) -> StreamingResponse:
     async def event_generator():
-        redis_client = None
-        pubsub = None
         try:
-            from redis.asyncio import from_url
-
-            redis_client = from_url(REDIS_URL, encoding="utf-8", decode_responses=True, max_connections=4)
-            pubsub = redis_client.pubsub(ignore_subscribe_messages=True)
-            await pubsub.subscribe(channel)
-            yield "retry: 3000\n\n"
-            yield ": connected\n\n"
-            while True:
-                if await request.is_disconnected():
-                    break
-                message = await pubsub.get_message(ignore_subscribe_messages=True, timeout=15.0)
-                if message and message.get("type") == "message":
-                    yield "data: changed\n\n"
-                    continue
-                yield ": keepalive\n\n"
-                await asyncio.sleep(0.1)
+            async with redis_subscription(REDIS_URL, channel, max_connections=4) as pubsub:
+                yield "retry: 3000\n\n"
+                yield ": connected\n\n"
+                while True:
+                    if await request.is_disconnected():
+                        break
+                    message = await pubsub.get_message(ignore_subscribe_messages=True, timeout=15.0)
+                    if message and message.get("type") == "message":
+                        yield "data: changed\n\n"
+                        continue
+                    yield ": keepalive\n\n"
+                    await asyncio.sleep(0.1)
         except Exception as e:
             logger.warning("[Site:Tickets] Поток обновлений оборвался: {}", e)
-        finally:
-            if pubsub is not None:
-                try:
-                    await pubsub.unsubscribe(channel)
-                    await pubsub.close()
-                except Exception:
-                    pass
-            if redis_client is not None:
-                try:
-                    await redis_client.aclose()
-                except Exception:
-                    pass
 
     return StreamingResponse(
         event_generator(),
@@ -639,6 +661,12 @@ async def agent_reply(
     identity=Depends(verify_identity_agent),
     session: AsyncSession = Depends(get_session),
 ) -> dict:
+    ticket, msg = await send_agent_reply(session, ticket_id, payload, getattr(identity, "tg_id", None), identity.id)
+    return (await _message_dicts(session, ticket, [msg], identity, await resolve_identity_role(session, identity)))[0]
+
+
+async def send_agent_reply(session, ticket_id, payload, agent_tg_id, identity_id=None):
+    """Сохраняет ответ оператора и запускает штатную доставку."""
     body = (payload.body or "").strip()
     attachments = _clean_attachments(payload.attachments)
     if not body and not attachments:
@@ -650,8 +678,8 @@ async def agent_reply(
         author="note" if is_note else "agent",
         body=body[:MAX_BODY],
         attachments=None if is_note else attachments,
-        agent_tg_id=getattr(identity, "tg_id", None),
-        author_identity_id=identity.id,
+        agent_tg_id=agent_tg_id,
+        author_identity_id=identity_id,
     )
     if msg is None:
         raise HTTPException(status_code=404, detail="Тикет не найден")
@@ -661,7 +689,7 @@ async def agent_reply(
     if svc.forum_enabled() and ticket is not None:
         prefix = "🔒 Заметка (веб)" if is_note else "🛟 Оператор (веб)"
         await svc.post_system(ticket, f"{prefix}:\n{body[:MAX_BODY]}", session=session, message=msg)
-    return (await _message_dicts(session, ticket, [msg], identity, await resolve_identity_role(session, identity)))[0]
+    return ticket, msg
 
 
 @admin_router.patch("/tickets/{ticket_id}/messages/{message_id}")

@@ -1,11 +1,10 @@
-from datetime import datetime
-
-from sqlalchemy import and_, case, delete, func, insert, or_, select, update
+from sqlalchemy import and_, case, delete, func, insert, literal, or_, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from database.access.resolution import UserId, resolve_user_optional
-from database.models import Coupon, CouponHold, CouponUsage
+from database.models import ArchivedCouponUsage, Coupon, CouponHold, CouponUsage
+from database.timestamps import utc_now_naive
 from logger import logger
 
 
@@ -19,8 +18,13 @@ async def create_coupon(
     percent: int | None = None,
     max_discount_amount: int | None = None,
     min_order_amount: int | None = None,
+    tariff_ids: list[int] | None = None,
 ) -> bool:
-    exists = await session.scalar(select(Coupon.id).where(Coupon.code == code))
+    if tariff_ids is not None and (
+        not percent or not tariff_ids or any(type(i) is not int or i <= 0 for i in tariff_ids)
+    ):
+        raise ValueError("Некорректный список тарифов купона")
+    exists = await session.scalar(select(Coupon.id).where(func.lower(Coupon.code) == code.lower()))
     if exists:
         logger.warning(f"[Coupon] ⚠️ Купон с кодом {code} уже существует.")
         return False
@@ -50,6 +54,7 @@ async def create_coupon(
             days=days,
             new_users_only=new_users_only,
             percent=percent,
+            tariff_ids=sorted(set(tariff_ids)) if tariff_ids else None,
             max_discount_amount=max_discount_amount,
             min_order_amount=min_order_amount,
         )
@@ -65,6 +70,13 @@ async def get_coupon_by_code_ci(session: AsyncSession, code: str) -> Coupon | No
     stmt = select(Coupon).where(func.lower(Coupon.code) == normalized.lower())
     result = await session.execute(stmt)
     return result.scalar_one_or_none()
+
+
+async def lock_coupon_for_usage(session: AsyncSession, coupon_id: int) -> Coupon | None:
+    """Блокирует купон до фиксации скидки и счётчика."""
+    return await session.scalar(
+        select(Coupon).where(Coupon.id == int(coupon_id)).with_for_update().execution_options(populate_existing=True)
+    )
 
 
 async def get_all_coupons(session: AsyncSession, page: int = 1, per_page: int = 10) -> dict:
@@ -86,18 +98,32 @@ async def get_all_coupons(session: AsyncSession, page: int = 1, per_page: int = 
     }
 
 
-async def delete_coupon(session: AsyncSession, code: str) -> bool:
-    result = await session.execute(select(Coupon).where(Coupon.code == code))
-    coupon = result.scalar_one_or_none()
-
-    if not coupon:
-        logger.info(f"❌ Купон {code} не найден")
+async def delete_coupon(session: AsyncSession, code: str, *, coupon_id: int | None = None) -> bool:
+    """Сохраняет активации и удаляет купон в одной транзакции."""
+    query = select(Coupon.id).where(Coupon.code == code)
+    if coupon_id is not None:
+        query = query.where(Coupon.id == coupon_id)
+    locked_id = await session.scalar(query.with_for_update())
+    if locked_id is None:
         return False
 
-    await session.execute(delete(CouponUsage).where(CouponUsage.coupon_id == coupon.id))
-
-    await session.delete(coupon)
-    logger.info(f"🗑 Купон {code} удалён вместе с его использованиями")
+    activations = (
+        select(
+            CouponUsage.user_id, Coupon.id, Coupon.code, Coupon.amount, Coupon.days, Coupon.percent, CouponUsage.used_at
+        )
+        .select_from(CouponUsage)
+        .join(Coupon, Coupon.id == CouponUsage.coupon_id)
+        .where(Coupon.id == locked_id)
+    )
+    await session.execute(
+        insert(ArchivedCouponUsage).from_select(
+            ["user_id", "coupon_id", "code", "amount", "days", "percent", "used_at"], activations
+        )
+    )
+    await session.execute(delete(CouponUsage).where(CouponUsage.coupon_id == locked_id))
+    await session.execute(delete(CouponHold).where(CouponHold.coupon_id == locked_id))
+    await session.execute(delete(Coupon).where(Coupon.id == locked_id))
+    logger.info("Удалён купон ID {}, история активаций сохранена", locked_id)
     return True
 
 
@@ -113,6 +139,44 @@ async def _coupon_usage_billing_match(session: AsyncSession, legacy_user_ref: in
     return and_(CouponUsage.user_id.is_(None), CouponUsage.tg_id == legacy_user_ref)
 
 
+async def list_coupon_activations(session: AsyncSession, user_id: UserId, *, page: int, limit: int) -> tuple[list, int]:
+    """Возвращает использованные промокоды клиента без отложенных скидок."""
+    owner = await _coupon_usage_billing_match(session, user_id)
+    current = (
+        select(
+            Coupon.id,
+            Coupon.code,
+            Coupon.amount,
+            Coupon.days,
+            Coupon.percent,
+            CouponUsage.used_at,
+            literal(None, type_=ArchivedCouponUsage.id.type).label("archive_id"),
+        )
+        .select_from(CouponUsage)
+        .join(Coupon, Coupon.id == CouponUsage.coupon_id)
+        .where(owner)
+    )
+    archive = ArchivedCouponUsage
+    archived = select(
+        archive.coupon_id,
+        archive.code,
+        archive.amount,
+        archive.days,
+        archive.percent,
+        archive.used_at,
+        archive.id,
+    ).where(archive.user_id == user_id)
+    history = current.union_all(archived).subquery()
+    total = await session.scalar(select(func.count()).select_from(history))
+    rows = await session.execute(
+        select(history)
+        .order_by(history.c.used_at.desc().nulls_last(), history.c.id.desc(), history.c.archive_id.desc())
+        .offset(page * limit)
+        .limit(limit)
+    )
+    return list(rows.all()), int(total or 0)
+
+
 async def create_coupon_usage(session: AsyncSession, coupon_id: int, user_id: int) -> bool:
     u = await resolve_user_optional(session, user_id)
     if u is None:
@@ -124,7 +188,7 @@ async def create_coupon_usage(session: AsyncSession, coupon_id: int, user_id: in
             coupon_id=coupon_id,
             user_id=uid,
             tg_id=u.tg_id,
-            used_at=datetime.utcnow(),
+            used_at=utc_now_naive(),
         )
         .on_conflict_do_nothing(index_elements=["coupon_id", "user_id"])
     )
@@ -149,12 +213,12 @@ async def claim_coupon_slot(session: AsyncSession, coupon_id: int) -> bool:
         update(Coupon)
         .where(
             Coupon.id == coupon_id,
-            or_(Coupon.usage_limit.is_(None), used < Coupon.usage_limit),
+            or_(Coupon.usage_limit.is_(None), Coupon.usage_limit <= 0, used < Coupon.usage_limit),
         )
         .values(
             usage_count=used + 1,
             is_used=case(
-                (and_(Coupon.usage_limit.isnot(None), used + 1 >= Coupon.usage_limit), True),
+                (and_(Coupon.usage_limit > 0, used + 1 >= Coupon.usage_limit), True),
                 else_=False,
             ),
         )
@@ -167,6 +231,39 @@ async def claim_coupon_slot(session: AsyncSession, coupon_id: int) -> bool:
     return claimed
 
 
+async def reserve_coupon_usage(
+    session: AsyncSession, coupon_id: int, user_ref: int, *, honor_paid_quote: bool = False
+) -> bool:
+    """Однократно резервирует скидку в текущей транзакции."""
+    user = await resolve_user_optional(session, user_ref)
+    if user is None:
+        return False
+    coupon = await lock_coupon_for_usage(session, coupon_id)
+    if coupon is None or await check_coupon_usage(session, coupon_id, UserId(user.id)):
+        return False
+    async with session.begin_nested():
+        if honor_paid_quote:
+            used = func.coalesce(Coupon.usage_count, 0)
+            await session.execute(
+                update(Coupon)
+                .where(Coupon.id == coupon_id)
+                .values(
+                    usage_count=used + 1,
+                    is_used=case(
+                        (and_(Coupon.usage_limit > 0, used + 1 >= Coupon.usage_limit), True),
+                        else_=False,
+                    ),
+                )
+            )
+        elif not await claim_coupon_slot(session, coupon_id):
+            return False
+        if not await create_coupon_usage(session, coupon_id, UserId(user.id)):
+            await release_coupon_slot(session, coupon_id)
+            return False
+        await clear_coupon_hold(session, UserId(user.id), coupon_id)
+    return True
+
+
 async def release_coupon_slot(session: AsyncSession, coupon_id: int) -> None:
     """Возвращает занятый слот, если активация дальше не состоялась."""
     used = func.coalesce(Coupon.usage_count, 0)
@@ -176,7 +273,7 @@ async def release_coupon_slot(session: AsyncSession, coupon_id: int) -> None:
         .values(
             usage_count=used - 1,
             is_used=case(
-                (and_(Coupon.usage_limit.isnot(None), used - 1 >= Coupon.usage_limit), True),
+                (and_(Coupon.usage_limit > 0, used - 1 >= Coupon.usage_limit), True),
                 else_=False,
             ),
         )
@@ -195,10 +292,10 @@ async def set_coupon_hold(session: AsyncSession, legacy_user_ref: int, coupon_id
         return False
     stmt = (
         pg_insert(CouponHold)
-        .values(user_id=int(u.id), coupon_id=int(coupon_id), created_at=datetime.utcnow())
+        .values(user_id=int(u.id), coupon_id=int(coupon_id), created_at=utc_now_naive())
         .on_conflict_do_update(
             index_elements=["user_id"],
-            set_={"coupon_id": int(coupon_id), "created_at": datetime.utcnow()},
+            set_={"coupon_id": int(coupon_id), "created_at": utc_now_naive()},
         )
     )
     await session.execute(stmt)
@@ -229,35 +326,7 @@ async def clear_coupon_hold(session: AsyncSession, legacy_user_ref: int, coupon_
 
 
 async def mark_coupon_used(session: AsyncSession, coupon_id: int, legacy_user_ref: int):
-    u = await resolve_user_optional(session, legacy_user_ref)
-    if u is None:
-        return
-    uid = u.id
-    match = await _coupon_usage_billing_match(session, UserId(uid))
-    existing = await session.execute(
-        select(CouponUsage)
-        .where(
-            CouponUsage.coupon_id == int(coupon_id),
-            match,
-        )
-        .limit(1)
-    )
-    if existing.scalar_one_or_none() is not None:
-        return
-    await session.execute(
-        insert(CouponUsage).values(
-            coupon_id=coupon_id,
-            user_id=uid,
-            tg_id=u.tg_id,
-            used_at=datetime.utcnow(),
-        )
-    )
-    if not await claim_coupon_slot(session, int(coupon_id)):
-        logger.warning(
-            f"⚠️ Купон {coupon_id} исчерпан между оформлением и оплатой (клиент {legacy_user_ref}): "
-            "скидка уже применена, счётчик не увеличен"
-        )
-    await clear_coupon_hold(session, UserId(uid), coupon_id)
+    await reserve_coupon_usage(session, coupon_id, legacy_user_ref, honor_paid_quote=True)
 
 
 def apply_percent_coupon(price_rub: int, coupon: Coupon) -> tuple[int, int]:

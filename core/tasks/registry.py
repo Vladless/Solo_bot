@@ -41,7 +41,10 @@ from core.tasks.loop_tasks import (
     backup_loop,
     backup_thread_loop,
     blocked_drain_loop,
+    kassai_autopay_loop,
     notifications_loop,
+    overpay_autopay_loop,
+    payhot_autopay_loop,
     remnawave_installer_loop,
     remnawave_monitor_loop,
     scheduled_broadcasts_loop_task,
@@ -52,6 +55,10 @@ from core.tasks.loop_tasks import (
 )
 from core.tasks.module_tasks import discover_module_loop_tasks
 from core.tasks.periodic_manager import periodic_task_manager
+from services.hwid_audit import hwid_audit_loop
+from services.key_panel_cleanup import key_panel_cleanup_loop
+from services.monthly_traffic import monthly_traffic_loop
+from services.payments.payred.worker import reconcile_loop as payred_reconcile_loop
 
 
 _TASKS_REGISTERED = False
@@ -83,7 +90,13 @@ def register_periodic_tasks() -> None:
     else:
         periodic_task_manager.register_thread_loop_task("backup", backup_thread_loop)
 
+    from api.mcp.approvals import cleanup_loop
+
+    periodic_task_manager.register_loop_task("mcp_approvals", cleanup_loop)
     periodic_task_manager.register_loop_task("blocked_drain", blocked_drain_loop)
+    periodic_task_manager.register_loop_task("key_panel_cleanup", key_panel_cleanup_loop)
+    periodic_task_manager.register_loop_task("hwid_audit", hwid_audit_loop)
+    periodic_task_manager.register_loop_task("monthly_traffic", monthly_traffic_loop)
 
     if process_budget > 0:
         periodic_task_manager.register_process_loop_task("server_checks", server_checks_loop)
@@ -95,6 +108,10 @@ def register_periodic_tasks() -> None:
     periodic_task_manager.register_loop_task("remnawave_installer", remnawave_installer_loop)
     periodic_task_manager.register_loop_task("tickets_delivery", tickets_delivery_loop)
     periodic_task_manager.register_loop_task("yookassa_autopay", yookassa_autopay_loop)
+    periodic_task_manager.register_loop_task("kassai_autopay", kassai_autopay_loop)
+    periodic_task_manager.register_loop_task("overpay_autopay", overpay_autopay_loop)
+    periodic_task_manager.register_loop_task("payhot_autopay", payhot_autopay_loop)
+    periodic_task_manager.register_loop_task("payred_reconcile", payred_reconcile_loop)
     periodic_task_manager.register_loop_task("yookassa_refunds", yookassa_refunds_loop)
     for task_id, runner in discover_module_loop_tasks():
         periodic_task_manager.register_loop_task(task_id, runner)

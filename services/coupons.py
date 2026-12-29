@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from database.access.resolution import UserId, resolve_user_optional
@@ -11,13 +12,15 @@ from database.coupons import (
     create_coupon_usage,
     get_coupon_by_code_ci,
     get_coupon_hold,
+    lock_coupon_for_usage,
     release_coupon_slot,
+    reserve_coupon_usage,
     set_coupon_hold,
 )
 from database.keys import count_active_keys_for_user
 from database.models import Coupon
 from database.payments import add_payment, count_successful_payments
-from database.users import update_balance
+from database.users import get_locked_balance, update_balance
 from logger import logger
 
 from .errors import LimitExceededError, NotFoundError, ServiceError, ValidationError
@@ -27,22 +30,37 @@ if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession
 
 
+def coupon_matches_tariff(coupon: Coupon, tariff_id: int | None) -> bool:
+    """Проверяет целевой тариф заказа без расходования купона."""
+    allowed = getattr(coupon, "tariff_ids", None)
+    if allowed is None:
+        return True
+    return isinstance(allowed, list) and type(tariff_id) is int and tariff_id in allowed
+
+
 async def resolve_percent_coupon(
     session: AsyncSession,
     billing_user_id: int,
     base_price_rub: int,
     coupon_code: str | None,
+    *,
+    tariff_id: int | None = None,
+    cleanup_invalid_hold: bool = True,
 ) -> tuple[int, int, int | None, str | None]:
     """Рассчитывает скидку по введённому или закреплённому купону."""
     normalized = (coupon_code or "").strip()
     if not normalized:
-        return await _resolve_held_coupon(session, billing_user_id, base_price_rub)
+        return await _resolve_held_coupon(
+            session, billing_user_id, base_price_rub, tariff_id=tariff_id, cleanup_invalid_hold=cleanup_invalid_hold
+        )
 
     coupon = await get_coupon_by_code_ci(session, normalized)
     if coupon is None:
         raise NotFoundError("Купон не найден")
 
     await _check_percent_coupon(session, coupon, billing_user_id)
+    if not coupon_matches_tariff(coupon, tariff_id):
+        raise ValidationError("Купон не действует для этого заказа")
 
     discounted_price, discount_rub = apply_percent_coupon(int(base_price_rub), coupon)
     if int(discount_rub) <= 0:
@@ -56,6 +74,9 @@ async def resolve_percent_coupon_soft(
     billing_user_id: int,
     base_price_rub: int,
     coupon_code: str | None,
+    *,
+    tariff_id: int | None = None,
+    cleanup_invalid_hold: bool = True,
 ) -> tuple[int, int, int | None, str | None]:
     """Возвращает цену со скидкой, а при непригодном купоне — базовую цену."""
     try:
@@ -64,9 +85,11 @@ async def resolve_percent_coupon_soft(
             billing_user_id=billing_user_id,
             base_price_rub=base_price_rub,
             coupon_code=coupon_code,
+            tariff_id=tariff_id,
+            cleanup_invalid_hold=cleanup_invalid_hold,
         )
     except ServiceError as e:
-        logger.info("[Coupon] купон '{}' не применён ({}): {}", coupon_code, e.code, e.message)
+        logger.info("[Coupon] Купон не применён ({}): {}", e.code, e.message)
         return int(base_price_rub), 0, None, None
 
 
@@ -74,16 +97,20 @@ async def _resolve_held_coupon(
     session: AsyncSession,
     billing_user_id: int,
     base_price_rub: int,
+    *,
+    tariff_id: int | None = None,
+    cleanup_invalid_hold: bool,
 ) -> tuple[int, int, int | None, str | None]:
     """Применяет закреплённый купон или снимает непригодную скидку."""
     coupon = await get_coupon_hold(session, billing_user_id)
-    if coupon is None:
+    if coupon is None or not coupon_matches_tariff(coupon, tariff_id):
         return int(base_price_rub), 0, None, None
 
     try:
         await _check_percent_coupon(session, coupon, billing_user_id)
     except ServiceError:
-        await clear_coupon_hold(session, billing_user_id)
+        if cleanup_invalid_hold:
+            await clear_coupon_hold(session, billing_user_id)
         return int(base_price_rub), 0, None, None
 
     discounted_price, discount_rub = apply_percent_coupon(int(base_price_rub), coupon)
@@ -93,30 +120,54 @@ async def _resolve_held_coupon(
     return int(discounted_price), int(discount_rub), int(coupon.id), str(coupon.code or "")
 
 
-async def _check_percent_coupon(session: AsyncSession, coupon: Coupon, billing_user_id: int) -> None:
-    """Проверяет пригодность процентного купона для клиента."""
+async def check_coupon_eligibility(session: AsyncSession, coupon: Coupon, billing_user_id: int) -> None:
+    """Проверяет доступность купона без расходования активации."""
     _check_coupon_limits(coupon)
-
     if await check_coupon_usage(session, int(coupon.id), billing_user_id):
         raise LimitExceededError("Вы уже использовали этот купон")
-
-    if getattr(coupon, "percent", None) is None:
-        raise ValidationError("Поддерживаются только процентные купоны")
-
     if bool(getattr(coupon, "new_users_only", False)):
         await _check_new_user(session, billing_user_id)
 
 
-class CouponHoldResult:
-    __slots__ = ("coupon_code", "percent", "max_discount_amount", "min_order_amount")
+async def _check_percent_coupon(session: AsyncSession, coupon: Coupon, billing_user_id: int) -> None:
+    """Проверяет пригодность процентного купона для клиента."""
+    await check_coupon_eligibility(session, coupon, billing_user_id)
+    if getattr(coupon, "percent", None) is None:
+        raise ValidationError("Поддерживаются только процентные купоны")
 
-    def __init__(
-        self, coupon_code: str, percent: int, max_discount_amount: int | None, min_order_amount: int | None
-    ) -> None:
-        self.coupon_code = coupon_code
-        self.percent = percent
-        self.max_discount_amount = max_discount_amount
-        self.min_order_amount = min_order_amount
+
+async def reserve_percent_coupon(
+    session: AsyncSession,
+    coupon_id: int,
+    billing_user_id: UserId,
+    *,
+    tariff_id: int | None = None,
+    paid_quote: bool = False,
+) -> None:
+    """Закрепляет одно использование скидки до обращения к панели."""
+    coupon = await lock_coupon_for_usage(session, coupon_id)
+    if coupon is None:
+        raise NotFoundError("Купон не найден")
+    if not coupon_matches_tariff(coupon, tariff_id):
+        raise ValidationError("Купон не действует для этого заказа")
+    if paid_quote:
+        if coupon.percent is None:
+            raise ValidationError("Поддерживаются только процентные купоны")
+        if await check_coupon_usage(session, coupon_id, billing_user_id):
+            raise LimitExceededError("Вы уже использовали этот купон")
+    else:
+        await _check_percent_coupon(session, coupon, billing_user_id)
+    if not await reserve_coupon_usage(session, coupon_id, billing_user_id, honor_paid_quote=paid_quote):
+        raise LimitExceededError("Купон уже использован или лимит активаций исчерпан")
+
+
+@dataclass(slots=True, eq=False, repr=False, match_args=False)
+class CouponHoldResult:
+    coupon_code: str
+    percent: int
+    max_discount_amount: int | None
+    min_order_amount: int | None
+    tariff_ids: list[int] | None = None
 
 
 async def hold_percent_coupon(session: AsyncSession, user_id: int, code: str) -> CouponHoldResult:
@@ -135,6 +186,7 @@ async def hold_percent_coupon(session: AsyncSession, user_id: int, code: str) ->
         raise ValidationError("Не удалось сохранить скидку")
 
     return CouponHoldResult(
+        tariff_ids=getattr(coupon, "tariff_ids", None),
         coupon_code=str(coupon.code or normalized),
         percent=int(getattr(coupon, "percent", 0) or 0),
         max_discount_amount=(
@@ -159,6 +211,7 @@ async def peek_percent_hold(session: AsyncSession, user_id: int) -> CouponHoldRe
         return None
 
     return CouponHoldResult(
+        tariff_ids=getattr(coupon, "tariff_ids", None),
         coupon_code=str(coupon.code or ""),
         percent=int(getattr(coupon, "percent", 0) or 0),
         max_discount_amount=(
@@ -175,13 +228,11 @@ async def drop_percent_coupon(session: AsyncSession, user_id: int) -> None:
     await clear_coupon_hold(session, user_id)
 
 
+@dataclass(slots=True, eq=False, repr=False, match_args=False)
 class CouponApplyResult:
-    __slots__ = ("coupon_code", "amount", "balance")
-
-    def __init__(self, coupon_code: str, amount: int, balance: float) -> None:
-        self.coupon_code = coupon_code
-        self.amount = amount
-        self.balance = balance
+    coupon_code: str
+    amount: int
+    balance: float
 
 
 async def apply_fixed_coupon(
@@ -201,15 +252,14 @@ async def apply_fixed_coupon(
         normalized = code.strip()
         if not normalized:
             raise ValidationError("Введите код купона")
+        if await get_locked_balance(session, user_id) is None:
+            raise NotFoundError("Пользователь не найден")
 
         coupon = await get_coupon_by_code_ci(session, normalized)
         if coupon is None:
             raise NotFoundError("Купон не найден")
 
-        _check_coupon_limits(coupon)
-
-        if await check_coupon_usage(session, int(coupon.id), user_id):
-            raise LimitExceededError("Вы уже использовали этот купон")
+        await check_coupon_eligibility(session, coupon, user_id)
 
         percent = getattr(coupon, "percent", None)
         if percent is not None:
@@ -222,9 +272,6 @@ async def apply_fixed_coupon(
         amount = int(getattr(coupon, "amount", 0) or 0)
         if amount <= 0:
             raise ValidationError("Купон недействителен")
-
-        if bool(getattr(coupon, "new_users_only", False)):
-            await _check_new_user(session, user_id)
 
         async with session.begin_nested():
             if not await claim_coupon_slot(session, int(coupon.id)):

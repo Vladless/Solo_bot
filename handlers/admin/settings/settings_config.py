@@ -1,6 +1,7 @@
 from typing import Final
 
-from settings.buttons import KASSA2328, YOOKASSA_SBP
+from core.settings.autopay_locations import AUTOPAY_MANAGEMENT_OPTIONS
+from settings.buttons import KASSA2328, PAYRED, YOOKASSA_SBP
 
 
 BUTTON_TITLES: Final[dict[str, str]] = {
@@ -33,11 +34,21 @@ NOTIFICATION_TITLES: Final[dict[str, str]] = {
     "TRAFFIC_WARNING_LEVEL_1_ENABLED": "Трафик: первый порог",
     "TRAFFIC_WARNING_LEVEL_2_ENABLED": "Трафик: второй порог",
     "TRAFFIC_EXHAUSTED_ENABLED": "Трафик: лимит исчерпан",
+    "ABANDONED_CHECKOUT_ENABLED": "Напоминания о незавершённой оплате",
+    "TRIAL_RESTORED_ENABLED": "Возврат пробного периода",
 }
 
 ADMIN_NOTIFICATION_TITLES: Final[dict[str, str]] = {
     "ADMIN_NEW_USER_ENABLED": "Новый пользователь",
     "ADMIN_PAYMENT_ENABLED": "Успешная оплата",
+    "ADMIN_BACKUP_S3_ENABLED": "Выгрузка бэкапов в S3",
+    "ADMIN_GROUP_COPY_ENABLED": "Копия в личные сообщения",
+}
+
+ADMIN_ROUTE_TITLES: Final[dict[str, str]] = {
+    "ADMIN_GROUP_ID": "ID группы для регистраций и оплат",
+    "ADMIN_NEW_USER_TOPIC_ID": "ID темы регистраций",
+    "ADMIN_PAYMENT_TOPIC_ID": "ID темы оплат",
 }
 
 NOTIFICATION_TIME_FIELDS: Final[dict[str, str]] = {
@@ -67,6 +78,7 @@ PAYMENT_PROVIDER_TITLES: Final[dict[str, str]] = {
     "ROBOKASSA": "Robokassa",
     "KASSAI_CARDS": "KassaAI карты",
     "KASSAI_SBP": "KassaAI СБП",
+    "KASSAI_AUTOPAY": "KassaAI · автоплатёж СБП",
     "WATA_RU": "WATA карты РФ / СБП",
     "WATA_INT": "WATA международные",
     "PARITYPAY_SBP": "ParityPay СБП",
@@ -76,6 +88,7 @@ PAYMENT_PROVIDER_TITLES: Final[dict[str, str]] = {
     "PLATEGA_CRYPTO": "Platega крипто",
     "OVERPAY_CARDS": "Overpay карты",
     "OVERPAY_SBP": "Overpay СБП",
+    "OVERPAY_AUTOPAY": "OverPay · автоплатёж по карте",
     "TRIBUTE": "Tribute",
     "HELEKET": "Heleket",
     "CRYPTOBOT": "CryptoBot",
@@ -87,6 +100,13 @@ PAYMENT_PROVIDER_TITLES: Final[dict[str, str]] = {
     "PAYHOT_CARDS": "PayHOT карты",
     "PAYHOT_SBP": "PayHOT СБП",
     "PAYHOT_SBERPAY": "PayHOT SberPay",
+    "PAYHOT_AUTOPAY": "PayHOT · автоплатёж карты / СБП",
+    "PAYRED": PAYRED,
+    "WATA_CARDS": "WATA карты РФ · отдельный терминал",
+    "PARITYPAY_CRYPTO": "ParityPay криптовалюта",
+    "PARITYPAY_FORM": "ParityPay · выбор на сайте",
+    "YOOKASSA_SMART": "ЮКасса · Умный платёж",
+    "KASSAI_SBERPAY": "KassaAI SberPay",
 }
 
 PAYMENT_CASHBOX_TITLES: Final[dict[str, str]] = {
@@ -105,24 +125,26 @@ PAYMENT_CASHBOX_TITLES: Final[dict[str, str]] = {
     "STARS": "Telegram Stars",
     "KASSA2328": "2328 (криптовалюта)",
     "PAYHOT": "PayHOT",
+    "PAYRED": "PayRed",
 }
 
 PAYMENT_CASHBOX_GROUPS: Final[dict[str, tuple[str, ...]]] = {
-    "YOOKASSA": ("YOOKASSA", "YOOKASSA_SBP", "YOOKASSA_AUTOPAY"),
+    "YOOKASSA": ("YOOKASSA_SMART", "YOOKASSA", "YOOKASSA_SBP", "YOOKASSA_AUTOPAY"),
     "YOOMONEY": ("YOOMONEY",),
     "ROBOKASSA": ("ROBOKASSA",),
-    "KASSAI": ("KASSAI_CARDS", "KASSAI_SBP"),
-    "WATA": ("WATA_RU", "WATA_INT"),
-    "PARITYPAY": ("PARITYPAY_SBP",),
+    "KASSAI": ("KASSAI_CARDS", "KASSAI_SBP", "KASSAI_AUTOPAY", "KASSAI_SBERPAY"),
+    "WATA": ("WATA_RU", "WATA_CARDS", "WATA_INT"),
+    "PARITYPAY": ("PARITYPAY_SBP", "PARITYPAY_CRYPTO", "PARITYPAY_FORM"),
     "PLATEGA": ("PLATEGA_SBP", "PLATEGA_CARDS", "PLATEGA_INT", "PLATEGA_CRYPTO"),
-    "OVERPAY": ("OVERPAY_CARDS", "OVERPAY_SBP"),
+    "OVERPAY": ("OVERPAY_CARDS", "OVERPAY_SBP", "OVERPAY_AUTOPAY"),
     "TRIBUTE": ("TRIBUTE",),
     "HELEKET": ("HELEKET",),
     "CRYPTOBOT": ("CRYPTOBOT",),
     "FREEKASSA": ("FREEKASSA",),
     "STARS": ("STARS",),
     "KASSA2328": ("KASSA2328",),
-    "PAYHOT": ("PAYHOT_CARDS", "PAYHOT_SBP", "PAYHOT_SBERPAY"),
+    "PAYHOT": ("PAYHOT_CARDS", "PAYHOT_SBP", "PAYHOT_SBERPAY", "PAYHOT_AUTOPAY"),
+    "PAYRED": ("PAYRED",),
 }
 
 MODES_TITLES: Final[dict[str, str]] = {
@@ -152,20 +174,49 @@ MODES_TITLES: Final[dict[str, str]] = {
     "KEYWORD_REPLIES_ENABLED": "Горячие слова",
     "WEBAPP_ONLY_MODE": "Только веб-приложение",
     "SINGLE_SUBSCRIPTION_OPEN_PROFILE": "После создания: кабинет",
+    "ALWAYS_CHOOSE_PAYMENT": "Всегда выбирать способ оплаты",
 }
 
 SINGLE_SUBSCRIPTION_TITLES: Final[dict[str, str]] = {
     key: MODES_TITLES[key] for key in ("SINGLE_SUBSCRIPTION_MODE", "SINGLE_SUBSCRIPTION_OPEN_PROFILE")
 }
 
+REFERRAL_RATE_TITLES: Final[dict[str, str]] = {
+    "REFERRAL_LINK_REWARD_RATES": "Ставки по реферальной ссылке",
+    "REFERRAL_GIFT_REWARD_RATES": "Ставки по подарочной ссылке",
+}
+
 MONEY_FIELDS: Final[dict[str, str]] = {
     "FX_MARKUP": "Наценка FX (%)",
     "RUB_TO_USD": "Курс USD/RUB",
-    "CASHBACK": "Кэшбэк (%)",
+    "CASHBACK": "Пополнение баланса (%)",
+    "CASHBACK_MODE": "Начислять кэшбэк",
+    "CASHBACK_TARIFF_PERCENT": "Покупка тарифа (%)",
+    "CASHBACK_RENEWAL_PERCENT": "Продление (%)",
+    "CASHBACK_GIFT_PERCENT": "Покупка подарка (%)",
+    "CASHBACK_ADDONS_PERCENT": "Докупка опций (%)",
+    "CASHBACK_GIFT_RULE": "Начисление за подарок",
+    "REFERRAL_REWARD_NEW_ONLY": "Реферальный бонус только за новых клиентов",
+    "REFERRAL_NEW_CLIENT_SOURCE": "Как пришёл новый реферал",
+    **REFERRAL_RATE_TITLES,
+}
+
+REFERRAL_NEW_CLIENT_SOURCE_TITLES: Final[dict[str, str]] = {
+    "link_or_gift": "Ссылка или подарок",
+    "link": "Только реферальная ссылка",
+    "gift": "Только подарочная ссылка",
+}
+
+GIFT_CASHBACK_RULE_TITLES: Final[dict[str, str]] = {
+    "purchase": "При покупке",
+    "activation": "При активации любым получателем",
+    "new_activation": "При активации новым клиентом",
 }
 
 TARIFFS_TITLES: Final[dict[str, str]] = {
     "ALLOW_DOWNGRADE": "Разрешить даунгрейд",
+    "SUBSCRIPTION_TRANSFER_PRICE": "Перенос подписки, ₽",
+    "TARIFF_SWITCH_COOLDOWN_DAYS": "Интервал смены тарифа, дней",
     "KEY_ADDONS_PACK_MODE": "Режим докупки опций",
     "KEY_ADDONS_PRICE_BASE_MODE": "База цены докупки",
     "KEY_ADDONS_RECALC_PRICE": "Перерасчёт цены докупки",
@@ -200,9 +251,18 @@ WEB_TITLES: Final[dict[str, str]] = {
     "EMAIL_RESET_BODY": "Сброс пароля — текст",
     "EMAIL_LINK_SUBJECT": "Привязка email — тема",
     "EMAIL_LINK_BODY": "Привязка email — текст",
+    "EMAIL_VERIFY_SUBJECT": "Подтверждение email — тема",
+    "EMAIL_VERIFY_BODY": "Подтверждение email — текст",
+    "EMAIL_SUPPORT_REPLY_SUBJECT": "Ответ поддержки — тема",
+    "EMAIL_SUPPORT_REPLY_BODY": "Ответ поддержки — текст",
+    "EMAIL_FROM_NAME": "Имя отправителя писем",
+    "EMAIL_REPLY_TO": "Адрес для ответа на письма",
+    "EMAIL_BROADCAST_SUBJECT": "Письмо рассылки — тема",
+    "EMAIL_BROADCAST_TEMPLATE": "Письмо рассылки — HTML-шаблон",
 }
 
 REMNAWAVE_TITLES: Final[dict[str, str]] = {
+    "AUTO_MAINTENANCE_ENABLED": "Автотехрежим при потере связи",
     "NODE_HEALTH_ENABLED": "Мониторинг нод",
     "NODE_HEALTH_INTERVAL_MIN": "Интервал проверки (мин)",
     "HOST_AUTO_DISABLE_ON_NODE_DOWN": "Авто-отключение хостов",
@@ -218,6 +278,11 @@ MANAGEMENT_TITLES: Final[dict[str, str]] = {
 YOOKASSA_TITLES: Final[dict[str, str]] = {
     "MARKUP_ENABLED": "Наценка ЮКассы",
     "MARKUP_PERCENT": "Наценка ЮКассы (%)",
+    "PAGE_ENABLED": "Своя страница оплаты ЮКассы",
+    "PAGE_TEST_USERS": "Telegram ID для проверки страницы",
+    "PAGE_METHODS": "Способы на странице по порядку",
+    "PAGE_LINK_TTL_MINUTES": "Срок ссылки на страницу (мин)",
+    "PAGE_PUBLIC_URL": "Внешний адрес страницы оплаты",
 }
 
 YOOKASSA_AUTOPAY_TITLES: Final[dict[str, str]] = {
@@ -239,9 +304,35 @@ YOOKASSA_AUTOPAY_TITLES: Final[dict[str, str]] = {
     "PAYMENT_SUBJECT": "Код предмета расчёта ЮКассы",
 }
 YOOKASSA_AUTOPAY_OPTIONS: Final[dict[str, list[dict[str, str]]]] = {
-    "MANAGE_BUTTON_LOCATION": [
-        {"value": "profile", "label": "В профиле"},
-        {"value": "pay_menu", "label": "В меню оплаты"},
-        {"value": "both", "label": "В профиле и меню оплаты"},
-    ]
+    "MANAGE_BUTTON_LOCATION": AUTOPAY_MANAGEMENT_OPTIONS
 }
+
+KASSAI_AUTOPAY_TITLES: Final[dict[str, str]] = {
+    "DAYS_BEFORE_EXPIRY": "Начинать автопродление за (дни)",
+    "MAX_RETRY_ATTEMPTS": "Максимум попыток списания",
+    "RETRY_INTERVAL_HOURS": "Интервал повторных попыток (часы)",
+    "MIN_PAYMENT_AMOUNT": "Минимальная сумма списания (₽)",
+    "MANAGE_BUTTON_LOCATION": "Кнопка управления автоплатежами",
+    "API_TIMEOUT": "Ожидание ответа KassaAI (секунды)",
+}
+KASSAI_AUTOPAY_OPTIONS: Final[dict[str, list[dict[str, str]]]] = {"MANAGE_BUTTON_LOCATION": AUTOPAY_MANAGEMENT_OPTIONS}
+
+OVERPAY_AUTOPAY_TITLES: Final[dict[str, str]] = {
+    "DAYS_BEFORE_EXPIRY": "Начинать автопродление за (дни)",
+    "MAX_RETRY_ATTEMPTS": "Максимум попыток списания",
+    "RETRY_INTERVAL_HOURS": "Интервал повторных попыток (часы)",
+    "MIN_PAYMENT_AMOUNT": "Минимальная сумма списания (₽)",
+    "MANAGE_BUTTON_LOCATION": "Кнопка управления автоплатежами",
+    "API_TIMEOUT": "Ожидание ответа OverPay (секунды)",
+}
+OVERPAY_AUTOPAY_OPTIONS: Final[dict[str, list[dict[str, str]]]] = {"MANAGE_BUTTON_LOCATION": AUTOPAY_MANAGEMENT_OPTIONS}
+
+
+PAYHOT_AUTOPAY_TITLES: Final[dict[str, str]] = {
+    "DAYS_BEFORE_EXPIRY": "Начинать автопродление за (дни)",
+    "MAX_RETRY_ATTEMPTS": "Максимум попыток списания",
+    "RETRY_INTERVAL_HOURS": "Интервал повторных попыток (часы)",
+    "MIN_PAYMENT_AMOUNT": "Минимальная сумма списания (₽)",
+    "MANAGE_BUTTON_LOCATION": "Кнопка управления автоплатежами",
+}
+PAYHOT_AUTOPAY_OPTIONS: Final[dict[str, list[dict[str, str]]]] = {"MANAGE_BUTTON_LOCATION": AUTOPAY_MANAGEMENT_OPTIONS}

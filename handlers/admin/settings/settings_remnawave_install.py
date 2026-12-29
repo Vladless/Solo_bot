@@ -4,6 +4,7 @@ import ipaddress
 import json
 import logging
 import re
+import unicodedata
 
 from html import escape
 from typing import Any
@@ -19,8 +20,18 @@ from aiogram.utils.keyboard import InlineKeyboardBuilder
 from core.telegram_sensitivity import register_sensitive_states
 from middlewares.session import release_session_early
 from services.remnawave_installer import jobs
+from services.remnawave_installer.naming import node_name_from_host, node_name_length
 from services.remnawave_installer.progress import job_actions, job_status_text
-from services.remnawave_installer.types import ADDONS, DELETABLE_STATUSES, ROLES, TRANSPORTS, InstallError, InstallSpec
+from services.remnawave_installer.types import (
+    ADDONS,
+    CERTIFICATE_TRANSPORTS,
+    DELETABLE_STATUSES,
+    ROLES,
+    TRANSPORTS,
+    AccessRecoveryError,
+    InstallError,
+    InstallSpec,
+)
 
 from ..panel.keyboard import AdminPanelCallback
 
@@ -44,11 +55,11 @@ class InstallCallback(CallbackData, prefix="rwi"):
 
 
 FIELDS = {
-    "nm": ("name", "Название ноды", "3–30 символов: латиница, цифры, пробел, дефис и подчёркивание."),
-    "ip": ("address", "IP сервера", "Укажите IPv4 или IPv6 сервера."),
+    "nm": ("name", "Название ноды", "3–30 символов, включая кириллицу; без управляющих символов."),
+    "ip": ("address", "IP сервера", "Укажите IPv4 или IPv6 для подключения бота к серверу по SSH."),
     "us": ("ssh_username", "SSH-логин", "Например: root."),
     "sp": ("ssh_port", "SSH-порт", "Целое число от 1 до 65535."),
-    "np": ("node_port", "Порт управления нодой", "Обычно 2222; должен отличаться от SSH и клиентского порта."),
+    "np": ("node_port", "Порт управления нодой", "Обычно 2222/TCP; должен отличаться от SSH-порта."),
     "ps": (
         "panel_sources",
         "Адреса панели",
@@ -59,7 +70,12 @@ FIELDS = {
         "Доверенные адреса SSH",
         "IP/CIDR через пробел; «-» разрешает SSH без ограничения по источнику.",
     ),
-    "cp": ("client_port", "Порт клиентов", "Обычно 443; должен отличаться от SSH и порта управления."),
+    "hs": (
+        "haproxy_sources",
+        "IP входных серверов HAProxy",
+        "Точные IPv4/IPv6 входных серверов через пробел. Порт выхода будет доступен только этим адресам; сети и открытый доступ запрещены.",
+    ),
+    "cp": ("client_port", "Порт клиентов", "Обычно 443; Hysteria2 использует UDP, остальные транспорты — TCP."),
     "rd": ("reality_domain", "Домен Reality", "Домен сайта-донора без протокола и пути."),
     "dm": ("domain", "Домен сайта / origin", "Домен без протокола и пути; его DNS должен указывать на IP сервера."),
     "cd": ("cdn_domain", "Домен CDN", "Отдельный домен для CDN, отличный от origin."),
@@ -69,9 +85,23 @@ FIELDS = {
         "Имя Config Profile",
         "2–29 символов: латиница, цифры, пробел, дефис и подчёркивание; «-» создаст имя автоматически.",
     ),
-    "hr": ("host_remark", "Название хоста", "До 100 символов; «-» использует название ноды."),
-    "ei": ("exit_ip", "Выходной IP", "Дополнительный IP сервера; «-» использует основной адрес."),
-    "ef": ("exit_interface", "Интерфейс выходного IP", "Например: eth0; «-» для автоматического определения."),
+    "hr": (
+        "host_remark",
+        "Название хоста",
+        "До 100 символов; «-» использует название ноды. Имя новой ноды создаётся из названия хоста без эмодзи и сокращается до 30 символов.",
+    ),
+    "ei": (
+        "exit_ip",
+        "IP для подключения к сайтам",
+        "Дополнительный IP этого сервера для подключения к сайтам; это не адрес другой ноды. "
+        "«-» оставляет обычный выход сервера.",
+    ),
+    "ef": ("exit_interface", "Интерфейс IP для сайтов", "Например: eth0; «-» для автоматического определения."),
+    "ca": (
+        "cascade_address",
+        "IP связи между нодами",
+        "Собственный IPv4 или IPv6 этого сервера, уже назначенный ему у провайдера.",
+    ),
     "fd": ("folder_id", "Каталог Яндекс Cloud", "ID каталога; «-» выберет первый доступный каталог."),
     "vp": (
         "project_id",
@@ -135,6 +165,16 @@ STATUSES = {
 BASIC_STEPS = {"1": "Сервер", "2": "Транспорт / CDN", "3": "Сквад и хост", "4": "Дополнения"}
 STEP_NAMES = {
     **BASIC_STEPS,
+    "type": "Схема установки",
+    "cascade_type": "Тип каскада",
+    "routes": "Выходы и страны",
+    "cascade_target": "Нода 2 — выход HAProxy",
+    "cascade_link": "Связь между серверами",
+    "cascade_entry_address": "Адрес входа для каскада",
+    "cascade_exit_address": "Адрес выхода для каскада",
+    "cascade_exit_setup": "Настройки выхода",
+    "cascade_review": "Проверка каскада",
+    "ssh_return": "Вернуться к шагу каскада",
     "advanced": "Дополнительные настройки",
     "ssh": "Настройки SSH",
     "server": "Доступ и название",
@@ -145,6 +185,8 @@ STEP_NAMES = {
 EDITABLE_STATUSES = {"draft"}
 SETTINGS_EDIT_STATUSES = {"draft", "failed", "waiting_dns", "paused", "succeeded", "warning"}
 SECRET_EDIT_STATUSES = SETTINGS_EDIT_STATUSES
+INSTALL_PAGE_SIZE = 8
+INSTALL_SELECTION_LIMIT = 100
 
 
 def _button(builder, text: str, action: str, job: str = "", value: str = "") -> None:
@@ -156,7 +198,10 @@ def _button(builder, text: str, action: str, job: str = "", value: str = "") -> 
 
 def _params(job: dict) -> dict:
     """Дополняет безопасные параметры значениями по умолчанию."""
-    return {**InstallSpec().to_dict(), **(job.get("pending_params") or job.get("params") or {})}
+    params = {**InstallSpec().to_dict(), **(job.get("pending_params") or job.get("params") or {})}
+    if params["transport"] == "cdn_yandex_v2":
+        params["cdn_domain"] = params["domain"]
+    return params
 
 
 def _display(value) -> str:
@@ -191,6 +236,9 @@ def _missing_screen(error: TelegramBadRequest) -> bool:
 
 async def _send(event, text: str, builder: InlineKeyboardBuilder, *, state: FSMContext) -> Message | None:
     """Обновляет единственное меню после кнопки или текстового ввода."""
+    if hasattr(type(event), "render_installer"):
+        event.render_installer(text, builder.as_markup())
+        return None
     callback = isinstance(event, CallbackQuery)
     source = event.message if callback else event
     data = await state.get_data()
@@ -224,7 +272,19 @@ async def _send(event, text: str, builder: InlineKeyboardBuilder, *, state: FSMC
 async def _clear_input(state: FSMContext) -> None:
     """Сбрасывает ввод, сохраняя адрес единственного меню."""
     data = await state.get_data()
-    context = {key: data[key] for key in ("_screen_chat_id", "_screen_message_id", "_progress_job_id") if key in data}
+    context = {
+        key: data[key]
+        for key in (
+            "_screen_chat_id",
+            "_screen_message_id",
+            "_progress_job_id",
+            "_install_list_page",
+            "install_selected",
+            "install_selecting",
+            "extra_parent_context",
+        )
+        if key in data
+    }
     await state.clear()
     await state.update_data(**context)
 
@@ -243,7 +303,14 @@ async def _detach_progress(state: FSMContext, owner: int, job_id: str = "") -> N
 
 
 async def _report_error(
-    event, state: FSMContext, text: str, job_id: str = "", *, host_key_changed: bool = False, deleting: bool = False
+    event,
+    state: FSMContext,
+    text: str,
+    job_id: str = "",
+    *,
+    host_key_changed: bool = False,
+    deleting: bool = False,
+    checking_server: bool = False,
 ) -> None:
     """Показывает ошибку внутри меню, сохраняя возможность повторить ввод."""
     data = await state.get_data()
@@ -270,12 +337,165 @@ async def _report_error(
         if deleting
         else "<b>Изменился ключ сервера</b>"
         if host_key_changed
+        else "<b>Проверка SSH и готовности сервера</b>"
+        if checking_server
         else "<b>Не удалось сохранить настройку</b>",
         escape(text[:1000]),
     ]
     if prompt and await state.get_state():
         lines.extend(["", "Поле: " + escape(str(prompt[1])), "Отправьте исправленное значение ещё раз."])
     await _send(event, "\n".join(lines), builder, state=state)
+
+
+async def _access_recovery_prompt(event, state: FSMContext, job: dict, code: str = "pw", notice: str = "") -> None:
+    """Запрашивает новый доступ к конкретной сохранённой ноде."""
+    data = await state.get_data()
+    recovery = data.get("access_recovery") or {}
+    if recovery.get("job_id") != job["id"] or code not in {"pw", "pk", "pp"}:
+        raise ValueError("Запрос восстановления устарел. Откройте нужную ноду заново")
+    params = {**InstallSpec().to_dict(), **(job.get("params") or {})}
+    await state.set_state(RemnaInstallState.secret)
+    await state.update_data(job_id=job["id"], field=code)
+    title, hint = SECRET_FIELDS[code][1:]
+    lines = [
+        "<b>Восстановление доступа по SSH</b>",
+        "Нода: " + _copyable(params["name"] or params["address"]),
+        f"Сервер: {_copyable(params['address'])}, логин {_copyable(params['ssh_username'])}, порт {_copyable(params['ssh_port'])}.",
+    ]
+    if notice:
+        lines.extend(["", escape(notice[:1000])])
+    else:
+        lines.extend([
+            "",
+            "Сохранённый доступ недоступен. Введите его заново: бот проверит SSH и восстановит настройки из действующей установки.",
+        ])
+    lines.extend(["", "<b>" + escape(title) + "</b>", escape(hint)])
+    lines.append("Сообщение с доступом будет скрыто в журналах и удалено после обработки.")
+    builder = InlineKeyboardBuilder()
+    if code != "pw":
+        _button(builder, "Войти по паролю", "accessfield", job["id"], "pw")
+    if code != "pk":
+        _button(builder, "Войти приватным ключом", "accessfield", job["id"], "pk")
+    if code != "pp" and recovery.get("credential_kind") == "pk":
+        _button(builder, "Ввести пароль ключа", "accessfield", job["id"], "pp")
+    _button(builder, "Отмена", "accesscancel", job["id"])
+    await _send(event, "\n".join(lines), builder, state=state)
+
+
+async def _access_recovery_blocked(event, state: FSMContext, job: dict, notice: str) -> None:
+    """Отделяет успешный SSH от ошибки восстановления настроек."""
+    data = await state.get_data()
+    recovery = data.get("access_recovery") or {}
+    if recovery.get("job_id") != job["id"]:
+        raise ValueError("Запрос восстановления устарел. Откройте нужную ноду заново")
+    params = {**InstallSpec().to_dict(), **(job.get("params") or {})}
+    await state.set_state(None)
+    builder = InlineKeyboardBuilder()
+    field = "pp" if recovery.get("credential_kind") == "pk" and recovery.get("credential_envelope") else "pw"
+    _button(builder, "Повторить восстановление", "accessfield", job["id"], field)
+    _button(builder, "Карточка установки", "show", recovery["source_job_id"])
+    _button(builder, "Отмена", "accesscancel", job["id"])
+    lines = [
+        "<b>SSH-доступ подтверждён</b>",
+        f"Сервер: {_copyable(params['address'])}. Подключение и вход выполнены.",
+        "",
+        "Не удалось завершить восстановление настроек:",
+        escape(notice[:1000]),
+        "",
+        "Проверьте указанные настройки и повторите восстановление. Работающая конфигурация не изменена.",
+    ]
+    await _send(event, "\n".join(lines), builder, state=state)
+
+
+async def _begin_access_recovery(
+    event, state: FSMContext, error, source_job_id: str, action: str, value: str = ""
+) -> None:
+    """Сохраняет исходный переход и запрашивает доступ к нужной ноде."""
+    identifier = getattr(error, "job_id", "")
+    if not re.fullmatch(r"[a-f0-9]{32}", identifier) or not re.fullmatch(r"[a-f0-9]{32}", source_job_id):
+        raise ValueError("Не удалось определить ноду для восстановления доступа")
+    job = await jobs.get_job(identifier, event.from_user.id)
+    await jobs.get_job(source_job_id, event.from_user.id)
+    if job["status"] not in SECRET_EDIT_STATUSES or job.get("deletion"):
+        return await _report_error(event, state, "Сначала дождитесь остановки операции с этой нодой", source_job_id)
+    data = await state.get_data()
+    recovery = data.get("access_recovery") or {}
+    if recovery.get("job_id") != identifier:
+        recovery = {
+            "job_id": identifier,
+            "source_job_id": source_job_id,
+            "action": action,
+            "value": value,
+            "restore_fields": recovery.get("restore_fields")
+            or {key: data[key] for key in ("job_id", "field", "step", "wizard_step", "server_field") if key in data},
+        }
+    await state.update_data(access_recovery=recovery)
+    await _access_recovery_prompt(event, state, job)
+
+
+async def _new_extra_exit(event, state: FSMContext, job: dict) -> None:
+    """Открывает новую выходную ноду с сохранением черновика входа."""
+    job_id, owner = job["id"], event.from_user.id
+    context = await state.get_data()
+    editing = context.get("edit_mode") and context.get("edit_job") == job_id
+    params = _params(job)
+    if params["role"] != "haproxy_entry" or job["status"] not in SETTINGS_EDIT_STATUSES or job["status"] == "draft":
+        raise ValueError("Откройте добавление выхода у установленного входного сервера HAProxy")
+    source = event.message if getattr(event, "message", None) is not None else event
+    target = await jobs.create_extra_exit_draft(job_id, owner, source.chat.id)
+    target = await jobs.prepare_extra_exit_attachment(target["id"], owner)
+    saved = context.get("extra_parent_context") or {}
+    stored_params = _params(await jobs.get_job(job_id, owner))
+    pending = (
+        saved.get("pending_params")
+        if not editing and saved.get("job_id") == job_id and saved.get("base_params") == stored_params
+        else params
+    )
+    await state.update_data(
+        extra_parent_context={"job_id": job_id, "base_params": stored_params, "pending_params": pending}
+    )
+    await _clear_input(state)
+    return await _step(event, state, target, "1")
+
+
+async def _finish_access_recovery(event, state: FSMContext, recovery: dict, *, canceled: bool = False) -> None:
+    """Возвращает к исходной настройке после проверки нового доступа."""
+    data = await state.get_data()
+    current = data.get("access_recovery") or {}
+    if current != recovery or data.get("job_id") != recovery.get("job_id"):
+        raise ValueError("Запрос восстановления устарел. Откройте нужную ноду заново")
+    for key in ("access_recovery", "job_id", "field", "server_field"):
+        data.pop(key, None)
+    data.update(recovery.get("restore_fields") or {})
+    await state.set_state(None)
+    await state.set_data(data)
+    source = await _effective_job(await jobs.get_job(recovery["source_job_id"], event.from_user.id), state)
+    if not canceled and recovery["action"] == "newrouteexit":
+        try:
+            return await _new_extra_exit(event, state, source)
+        except AccessRecoveryError as error:
+            return await _begin_access_recovery(
+                event, state, error, recovery["source_job_id"], recovery["action"], recovery.get("value", "")
+            )
+        except (ValueError, PermissionError, LookupError) as error:
+            notice = escape(str(error)[:1000])
+        except Exception as error:
+            _log_unexpected(error, "newrouteexit", recovery["source_job_id"])
+            notice = "Не удалось открыть создание выхода. Повторите действие."
+        builder = InlineKeyboardBuilder()
+        _button(builder, "Продолжить добавление выхода", "newrouteexit", recovery["source_job_id"])
+        _button(builder, "Карточка установки", "show", recovery["source_job_id"])
+        return await _send(event, "<b>Доступ восстановлен</b>\n" + notice, builder, state=state)
+    if canceled:
+        return await _step(event, state, source, (recovery.get("restore_fields") or {}).get("step", "1"))
+    if recovery["action"] == "input":
+        return await _step(event, state, source, (recovery.get("restore_fields") or {}).get("step", "1"))
+    builder = InlineKeyboardBuilder()
+    _button(builder, "Продолжить настройку", recovery["action"], recovery["source_job_id"], recovery.get("value", ""))
+    _button(builder, "Карточка установки", "show", recovery["source_job_id"])
+    await _send(
+        event, "<b>Доступ восстановлен</b>\nSSH проверен. Можно продолжить выбранную настройку.", builder, state=state
+    )
 
 
 def _log_unexpected(error: Exception, action: str, job_id: str = "") -> None:
@@ -310,8 +530,16 @@ async def _reset_input(state: FSMContext, **values: Any) -> None:
             "preview_token",
             "wizard_step",
             "squad_label",
+            "exit_label",
             "server_field",
             "vk_auth_setup",
+            "route_exit_id",
+            "routes_page",
+            "cascade_family",
+            "cascade_family_job",
+            "ssh_return_job",
+            "ssh_return_step",
+            "ssh_return_field",
         )
         if key in data
     }
@@ -329,6 +557,24 @@ async def _effective_job(job: dict, state: FSMContext) -> dict:
     label = data.get("squad_label") or {}
     if label.get("job_id") == job["id"] and label.get("uuid") == _params(job)["squad_uuid"]:
         job = {**job, "squad_name": label.get("name")}
+    exit_label = data.get("exit_label") or {}
+    if exit_label.get("job_id") == job["id"] and exit_label.get("exit_install_id") == _params(job)["exit_install_id"]:
+        job = {**job, "haproxy": exit_label}
+    pair = job.get("cascade_pair") or {}
+    if pair.get("entry_id") == job["id"]:
+        target = await jobs.get_job(pair["exit_id"], state.key.user_id)
+        params = _params(target)
+        job = {
+            **job,
+            "cascade_exit": target,
+            "haproxy": {
+                "exit_install_id": target["id"],
+                "name": params["name"],
+                "address": params["cascade_address"] or params["address"],
+                "port": params["client_port"],
+                "squad_uuid": params["squad_uuid"],
+            },
+        }
     return job
 
 
@@ -337,14 +583,23 @@ async def _save(job: dict, owner: int, values: dict, state: FSMContext) -> dict:
     params = {**_params(job), **values}
     if any(key in values and values[key] != _params(job).get(key) for key in ("address", "ssh_port")):
         params["host_fingerprint"] = ""
-    if params["transport"].startswith("cdn_") or params["role"] == "exit":
+    if (
+        params["transport"].startswith("cdn_")
+        or params["transport"] == "hysteria2"
+        or params["role"] in {"exit", "haproxy_entry", "haproxy_exit"}
+    ):
         params["shaping"] = {}
     data = await state.get_data()
     if job["status"] == "draft" and not data.get("edit_mode") and {"ssh_port", "transport"}.intersection(values):
         reserved = {params["ssh_port"], params["client_port"], 80, 443, 4443, 7443, 8443}
         if params["node_port"] == 2222 and params["ssh_port"] == 2222:
             params["node_port"] = next(port for port in range(2223, 2232) if port not in reserved)
-        if params["client_port"] == 443 and params["ssh_port"] == 443 and not params["transport"].startswith("cdn_"):
+        if (
+            params["client_port"] == 443
+            and params["ssh_port"] == 443
+            and not params["transport"].startswith("cdn_")
+            and params["transport"] != "hysteria2"
+        ):
             params["client_port"] = next(port for port in (9443, 10443, 11443) if port != params["node_port"])
     if data.get("edit_mode") and data.get("edit_job") == job["id"]:
         params = InstallSpec.from_dict(params, complete=False).to_dict()
@@ -371,6 +626,53 @@ def _secret_status(job: dict, field: str) -> str:
 def _vk_auth_fields(params: dict) -> tuple[str, ...]:
     """Выбирает поля доступа VK Cloud для текущего режима."""
     return ("vd", "vu", "vw") if params["cloud"].get("auth_mode", "token") == "service_account" else ("vk",)
+
+
+def _deletion_secret_codes(job: dict) -> tuple[str, ...]:
+    """Разрешает обновить только доступы для сохранённых целей удаления."""
+    params = _params(job)
+    resources = [(job.get("resources") or {}).get("cdn"), *(job.get("retained_resources") or [])]
+    providers = {
+        resource["provider"]
+        for resource in resources
+        if isinstance(resource, dict) and resource.get("provider") in ("vk", "yandex")
+    }
+    providers.update(provider for provider in job.get("cloud_providers") or [] if provider in ("vk", "yandex"))
+    if params["transport"] == "cdn_vk":
+        providers.add("vk")
+    if params["transport"] in {"cdn_yandex", "cdn_yandex_v2"}:
+        providers.add("yandex")
+    if job.get("has_cloud_resources") and not providers:
+        providers.update({"vk", "yandex"})
+    return (
+        "pw",
+        "pk",
+        "pp",
+        *(("vk", "vd", "vu", "vw") if "vk" in providers else ()),
+        *(("ya",) if "yandex" in providers else ()),
+    )
+
+
+async def _deletion_credentials_screen(event, state: FSMContext, job: dict) -> None:
+    """Показывает доступы для очистки без изменения целевых ресурсов."""
+    await _clear_input(state)
+    await state.update_data(
+        job_id=job["id"],
+        deletion_credentials=bool(job.get("deletion")),
+        deletion_prep_job=None if job.get("deletion") else job["id"],
+    )
+    builder = InlineKeyboardBuilder()
+    for code in _deletion_secret_codes(job):
+        _button(builder, SECRET_FIELDS[code][1], "s", job["id"], code)
+    _button(builder, "← Карточка установки", "show", job["id"])
+    await _send(
+        event,
+        "<b>Доступы для удаления</b>\n"
+        f"Сервер: {_copyable(_params(job)['address'])}\n"
+        "Обновите SSH-доступ или учётные данные облака. Целевой сервер и список ресурсов сохранятся. Затем откройте удаление из карточки.",
+        builder,
+        state=state,
+    )
 
 
 def _vk_missing_auth(job: dict) -> tuple[str, bool]:
@@ -406,30 +708,410 @@ async def _vk_auth_setup(event, state: FSMContext, job: dict) -> None:
     return await _step(event, state, job, "2")
 
 
+def _cascade_address_title(params: dict) -> str:
+    """Различает исходящий адрес входа и адрес назначения выхода."""
+    return "IP входа для каскада" if params["role"] in {"entry", "haproxy_entry"} else "IP выхода для каскада"
+
+
+def _client_port_title(params: dict) -> str:
+    """Различает клиентский порт входа и служебный порт выхода."""
+    if params["role"] == "haproxy_exit":
+        return "Порт связи с входом"
+    return "Порт клиентов на входе" if params["role"] == "haproxy_entry" else "Порт клиентов"
+
+
+def _new_cascade_route(params: dict, option: dict) -> dict:
+    """Выбирает свободный порт для нового направления входа."""
+    reserved = {params["ssh_port"], params["node_port"], params["client_port"], 80}
+    reserved.update(route["client_port"] for route in params.get("cascade_routes") or [])
+    if params["transport"] == "vless_tcp_selfsteal":
+        reserved.add(8443)
+    port = next((port for port in range(8443, 65536, 1000) if port not in reserved), None)
+    if port is None:
+        port = next(port for port in range(20000, 65536) if port not in reserved)
+    return {"exit_install_id": option["id"], "client_port": port, "host_remark": option["name"][:100]}
+
+
 def _field_button(builder, lines: list[str], params: dict, job_id: str, code: str) -> None:
     """Добавляет текущее значение и кнопку изменения поля."""
     field, title, _ = FIELDS[code]
+    if code == "dm" and params["transport"] == "hysteria2":
+        title = "Домен Hysteria2"
+    elif code == "dm" and params["transport"] == "vless_tcp_selfsteal":
+        title = "Собственный домен Selfsteal"
+    elif code == "dm" and params["transport"] == "cdn_yandex_v2":
+        title = "Общий домен сайта и CDN"
+    if code == "ca":
+        title = _cascade_address_title(params)
+    elif code == "cp":
+        title = _client_port_title(params)
     value = params["cloud"].get(field) if code in {"fd", "vp"} else params[field]
+    if code == "ca" and not value:
+        value = params["address"]
     lines.append(f"{title}: {_copyable(value)}")
     _button(builder, title, "f", job_id, code)
+
+
+def _cascade_address_field(builder, lines: list[str], params: dict, job_id: str) -> None:
+    """Показывает отдельный адрес связи между серверами каскада."""
+    _field_button(builder, lines, params, job_id, "ca")
+    entry = params["role"] in {"entry", "haproxy_entry"}
+    lines.append(
+        "Это IP входа, с которого он подключается к выходу. "
+        "Для связи по IPv6 укажите IPv6 входного сервера; IPv6 выхода задаётся на ноде 2."
+        if entry
+        else "Это IP выхода, к которому подключается вход. "
+        "Для связи по IPv6 укажите IPv6 выходного сервера, а не входа."
+    )
+    if entry and not params["cascade_address"]:
+        lines.append(
+            "Без отдельного адреса для доступа к выходу ожидается основной IP входа. Для отдельного IPv6 укажите его явно."
+        )
+    lines.append(
+        "Основной IPv4 для SSH и подключения клиентов можно оставить. "
+        "IP для подключения к сайтам — отдельная настройка."
+    )
+
+
+def _haproxy_draft(job: dict, data: dict) -> bool:
+    """Выбирает пошаговый мастер только для нового каскада."""
+    return (
+        job["status"] == "draft"
+        and not data.get("edit_mode")
+        and _params(job)["role"] in {"haproxy_entry", "haproxy_exit"}
+    )
+
+
+async def _cascade_family(job: dict, state: FSMContext) -> int | None:
+    """Получает выбранную версию связи из входа или текущего шага."""
+    pair = job.get("cascade_pair") or {}
+    if job.get("extra_exit_for"):
+        entry = await jobs.get_job(job["extra_exit_for"], state.key.user_id)
+        params = _params(entry)
+        address = params["cascade_address"] or params["address"]
+        return ipaddress.ip_address(address).version if address else None
+    if pair.get("exit_id") == job["id"]:
+        entry = await jobs.get_job(pair["entry_id"], state.key.user_id)
+        address = _params(entry)["cascade_address"]
+        return ipaddress.ip_address(address).version if address else None
+    data = await state.get_data()
+    if data.get("cascade_family_job") == job["id"] and data.get("cascade_family") in {4, 6}:
+        return data["cascade_family"]
+    address = _params(job)["cascade_address"]
+    return ipaddress.ip_address(address).version if address else None
+
+
+async def _after_server_access(event, state: FSMContext, job: dict) -> None:
+    """Ведёт от SSH к адресам связи, сохраняя обычный мастер."""
+    data = await state.get_data()
+    if _haproxy_draft(job, data):
+        return await _step(
+            event,
+            state,
+            job,
+            "cascade_exit_address"
+            if (job.get("cascade_pair") or {}).get("exit_id") == job["id"] or job.get("extra_exit_for")
+            else "cascade_link",
+        )
+    return await _step(event, state, job, "2")
+
+
+async def _save_cascade_transit(event, state: FSMContext, job: dict, address: str) -> None:
+    """Сохраняет собственный адрес только выбранной версии связи."""
+    family = await _cascade_family(job, state)
+    if not address or family is None:
+        raise ValueError("Выберите IPv4 или IPv6 и укажите собственный IP сервера; шлюз и подсеть не подходят")
+    if ipaddress.ip_address(address).version != family:
+        raise ValueError(f"Для этого каскада выбрана связь по IPv{family}. Введите собственный IPv{family} сервера")
+    job = await _save(job, state.key.user_id, {"cascade_address": address}, state)
+    return await _step(
+        event, state, job, "cascade_target" if _params(job)["role"] == "haproxy_entry" else "cascade_exit_setup"
+    )
+
+
+async def _haproxy_step(event, state: FSMContext, job: dict, step: str) -> None:
+    """Разделяет SSH, адреса каскада, выход и общую проверку."""
+    params = _params(job)
+    pair = job.get("cascade_pair") or {}
+    builder = InlineKeyboardBuilder()
+    if step == "cascade_link":
+        await _reset_input(state, job_id=job["id"], step=step, wizard_step="2")
+        _button(builder, "IPv4", "linkfamily", job["id"], "4")
+        _button(builder, "IPv6", "linkfamily", job["id"], "6")
+        _button(builder, "← Доступ по SSH", "step", job["id"], "1")
+        text = (
+            "<b>Каскад HAProxy · 2/6 · Связь между серверами</b>\n\n"
+            "Клиенты → вход → выход → сайты.\n"
+            "Выберите IPv4 или IPv6 только для соединения входа с выходом. Оба сервера должны поддерживать выбранную версию.\n\n"
+            "SSH и подключение клиентов можно оставить на IPv4. Далее бот отдельно запросит собственный адрес входа и собственный адрес выхода."
+        )
+    elif step in {"cascade_entry_address", "cascade_exit_address"}:
+        family = await _cascade_family(job, state)
+        if family is None:
+            if job.get("extra_exit_for"):
+                raise ValueError(
+                    "У входного сервера не указан IP связи; проверьте его настройки перед установкой выхода"
+                )
+            if pair.get("exit_id") == job["id"]:
+                entry = await jobs.get_job(pair["entry_id"], state.key.user_id)
+                return await _step(event, state, entry, "cascade_link")
+            return await _step(event, state, job, "cascade_link")
+        await _reset_input(state, job_id=job["id"], step=step, wizard_step="2")
+        return await _prompt(event, state, job, "ca")
+    elif step == "cascade_exit_setup":
+        family = await _cascade_family(job, state)
+        if not params["cascade_address"] or family != ipaddress.ip_address(params["cascade_address"]).version:
+            return await _step(event, state, job, "cascade_exit_address")
+        await _reset_input(state, job_id=job["id"], step=step, wizard_step="2")
+        lines = [
+            "<b>Каскад HAProxy · 5/6 · Настройки выхода</b>",
+            f"SSH выхода: {_copyable(params['address'])}, порт {_copyable(params['ssh_port'])}",
+            f"IP выхода для каскада: {_copyable(params['cascade_address'])}",
+            "",
+        ]
+        if params["transport"] == "vless_tcp_selfsteal":
+            lines.append(
+                "Selfsteal использует ваш домен и сертификат на выходном сервере. DNS A/AAAA домена должен указывать на IPv4 и/или назначенный IPv6 выхода, а не входа."
+            )
+        if params["role"] != "haproxy_entry" and params["transport"] in CERTIFICATE_TRANSPORTS:
+            for code in ("dm", "em"):
+                _field_button(builder, lines, params, job["id"], code)
+        _field_button(builder, lines, params, job["id"], "cp")
+        lines.extend([
+            "Selfsteal по умолчанию: каскад → 9443/TCP; сайт HTTPS → 443/TCP; проверка сертификата → 80/TCP; внутренний TLS сайта → 8443 на этом сервере."
+            if params["transport"] == "vless_tcp_selfsteal"
+            else "Выбран VLESS TCP Reality.",
+            f"Клиентский сквад: {_copyable(job.get('squad_name') or params['squad_uuid'])}",
+        ])
+        if job.get("extra_exit_for"):
+            lines.append(
+                "Клиентский сквад унаследован от входа и сохраняется для подключения нового выхода к этому каскаду."
+            )
+        else:
+            _button(builder, "Выбрать клиентский сквад", "squads", job["id"])
+        _button(
+            builder,
+            "Проверить и подключить новый выход"
+            if job.get("extra_exit_attachment")
+            else "Проверить и установить выход"
+            if job.get("extra_exit_for")
+            else "Продолжить к проверке каскада →",
+            "entrysetup" if pair else "summary",
+            job["id"],
+        )
+        if job.get("extra_exit_for"):
+            _button(builder, "← К входу: список выходов", "routeparent", job["id"])
+        _button(builder, "← IP выхода для каскада", "step", job["id"], "cascade_exit_address")
+        _button(builder, "Дополнения", "step", job["id"], "4")
+        text = "\n".join(lines)
+    else:
+        target = job.get("cascade_exit")
+        paired_target = target is not None
+        if not target and not params["exit_install_id"]:
+            return await _step(event, state, job, "cascade_target")
+        if not params["cascade_address"]:
+            return await _step(event, state, job, "cascade_link")
+        if not target:
+            target = await jobs.get_job(params["exit_install_id"], state.key.user_id)
+        await _reset_input(state, job_id=job["id"], step="cascade_review", wizard_step="3")
+        target_params = _params(target)
+        target_info = job.get("haproxy") or {}
+        destination = target_params.get("cascade_address") or target_params.get("address") or target_info.get("address")
+        port = target_params.get("client_port") or target_info.get("port")
+        lines = [
+            "<b>Каскад HAProxy · 6/6 · Вход и проверка схемы</b>",
+            "Выход: " + _copyable(target_params["name"] or target_params["address"]),
+            f"Клиенты → {_copyable(params['address'])}:{params['client_port']} (вход)",
+            f"Вход {_copyable(params['cascade_address'])} → {_copyable(destination)}:{port} (выход)",
+            "Выход → сайты в интернете",
+            "",
+            "Домен и сертификат на входе не нужны: HAProxy передаёт соединение на выход.",
+        ]
+        _field_button(builder, lines, params, job["id"], "hr")
+        _field_button(builder, lines, params, job["id"], "cp")
+        server_name = InstallSpec.from_dict(target_params, complete=False).reality_server_name()
+        if server_name:
+            lines.append("SNI выхода: " + _copyable(server_name))
+        lines.append(
+            "После установки проверим каждое направление реальным тестовым подключением: клиент → вход → выход → интернет."
+        )
+        _button(builder, "Показать общую сводку", "summary", job["id"])
+        if paired_target:
+            _button(builder, "Изменить настройки выхода", "step", target["id"], "cascade_exit_setup")
+        else:
+            _button(builder, "Выбрать другой готовый выход", "exits", job["id"])
+        _button(builder, "← Связь IPv4 / IPv6", "step", job["id"], "cascade_link")
+        _button(builder, "Дополнения входа", "step", job["id"], "4")
+        text = "\n".join(lines)
+    _button(builder, "⚙️ Настройки SSH", "step", job["id"], "ssh")
+    _button(builder, "Сохранить и закрыть", "show", job["id"])
+    return await _send(event, text, builder, state=state)
 
 
 async def _step(event, state: FSMContext, job: dict, step: str = "1") -> None:
     """Показывает основной шаг или отдельный раздел настроек."""
     job = await _effective_job(job, state)
+    params = _params(job)
+    pair = job.get("cascade_pair") or {}
+    data = await state.get_data()
+    guided = _haproxy_draft(job, data)
+    if step == "ssh_return" and guided and data.get("ssh_return_job") == job["id"]:
+        origin = data.get("ssh_return_step")
+        field = data.get("ssh_return_field")
+        if origin in STEP_NAMES and origin != "ssh_return":
+            await _reset_input(state, job_id=job["id"], step=origin)
+            if field in FIELDS or field in SECRET_FIELDS:
+                return await _prompt(event, state, job, field, secret=field in SECRET_FIELDS)
+            return await _step(event, state, job, origin)
+        return await _step(event, state, job, "1")
+    if guided and step in {
+        "cascade_link",
+        "cascade_entry_address",
+        "cascade_exit_address",
+        "cascade_exit_setup",
+        "cascade_review",
+    }:
+        return await _haproxy_step(event, state, job, step)
+    if guided and step in {"2", "3"}:
+        if params["role"] == "haproxy_exit":
+            return await _haproxy_step(event, state, job, "cascade_exit_setup")
+        return await _haproxy_step(
+            event, state, job, "cascade_review" if params["exit_install_id"] or pair else "cascade_link"
+        )
+    if guided and step == "4" and params["role"] == "haproxy_entry" and not (params["exit_install_id"] or pair):
+        return await _step(event, state, job, "cascade_target" if params["cascade_address"] else "cascade_link")
+    if guided and step == "4" and params["role"] == "haproxy_exit":
+        if not params["cascade_address"]:
+            return await _step(event, state, job, "cascade_exit_address")
+        for required in ("2", "3"):
+            if await _missing_input(event, state, job, required):
+                return
+    if step == "type":
+        if pair:
+            return await _step(event, state, job, "1")
+        await _reset_input(state, job_id=job["id"], step=step, wizard_step="1", server_field="ip")
+        builder = InlineKeyboardBuilder()
+        _button(builder, "Одиночная нода", "role", job["id"], "normal")
+        _button(builder, "Каскад", "step", job["id"], "cascade_type")
+        _button(builder, "← Все установки", "list")
+        return await _send(
+            event,
+            "<b>Установка ноды · Выберите схему</b>\n\n"
+            "<b>Одиночная нода</b> — один сервер для подключения клиентов.\n\n"
+            "<b>Каскад</b> — два сервера: нода 1 принимает подключения клиентов, "
+            "нода 2 подключается к сайтам. Далее выберите HAProxy или VLESS.",
+            builder,
+            state=state,
+        )
+    if step == "cascade_type":
+        if pair:
+            return await _step(event, state, job, "1")
+        await _reset_input(state, job_id=job["id"], step=step, wizard_step="1", server_field="ip")
+        builder = InlineKeyboardBuilder()
+        _button(builder, "HAProxy", "haproxy", job["id"])
+        _button(builder, "VLESS", "vless", job["id"])
+        _button(builder, "← Выбрать схему установки", "step", job["id"], "type")
+        return await _send(
+            event,
+            "<b>Каскад · Выберите тип</b>\nНода 1 — вход → нода 2 — выход.\n\n"
+            "<b>HAProxy</b> — вход передаёт TCP-подключения на выход с сохранением IP клиента. "
+            "Мастер запросит оба сервера по порядку.\n\n"
+            "<b>VLESS</b> — соединение между входом и выходом через VLESS. "
+            "Можно установить вход или выход; для подключения входа понадобится готовый выход.\n\n"
+            "Клиенты → вход → выход → сайты. Связь входа с выходом может работать по IPv6, "
+            "а SSH и подключение клиентов — по IPv4. Адреса связи между серверами задаются отдельно.",
+            builder,
+            state=state,
+        )
+    if step == "cascade_target":
+        if params["role"] != "haproxy_entry":
+            return await _step(event, state, job, "2")
+        if guided and not params["cascade_address"]:
+            return await _step(event, state, job, "cascade_link")
+        await _reset_input(state, job_id=job["id"], step=step, wizard_step="2", server_field="ip")
+        builder = InlineKeyboardBuilder()
+        lines = [
+            "<b>Каскад HAProxy · 3/6 · Выбор выхода</b>",
+            f"Нода 1 — вход (SSH и клиенты): {_copyable(params['address'])}",
+            "",
+            "<b>1. Адрес входа для связи с выходом</b>",
+        ]
+        _cascade_address_field(builder, lines, params, job["id"])
+        lines.extend([
+            "",
+            "<b>2. Нода 2 — выход</b>",
+            "Установите новый выход или выберите готовый. На ноде 2 укажите её собственный IP для каскада.",
+            "",
+            "Пример связи по IPv6: <code>IPv6 входа → IPv6 выхода</code>. "
+            "На входе нужен свой IPv6 как источник соединения; на выходе он должен быть разрешён в списке входных IP.",
+        ])
+        if pair:
+            _button(builder, "Настроить ноду 2 — выход", "newexit", job["id"])
+        else:
+            _button(builder, "Установить новую ноду 2", "newexit", job["id"])
+            _button(builder, "Выбрать готовый выход", "exits", job["id"])
+        _button(builder, "← Нода 1 — вход", "step", job["id"], "1")
+        _button(builder, "⚙️ Настройки SSH", "step", job["id"], "ssh")
+        _button(builder, "Сохранить и закрыть", "show", job["id"])
+        return await _send(
+            event,
+            "\n".join(lines),
+            builder,
+            state=state,
+        )
+    if step == "routes":
+        if params["role"] not in {"entry", "haproxy_entry"}:
+            return await _step(event, state, job, "3")
+        data = await state.get_data()
+        routes = params.get("cascade_routes") or []
+        page = min(max(0, int(data.get("routes_page") or 0)), max(0, (len(routes) - 1) // 5))
+        await _reset_input(state, job_id=job["id"], step=step, routes_page=page, route_exit_id=None)
+        builder = InlineKeyboardBuilder()
+        lines = [
+            "<b>Выходы и страны</b>",
+            f"Общий вход: {_copyable(params['address'])}",
+            f"Основной хост: {_copyable(params['host_remark'] or params['name'])}, порт {params['client_port']}",
+            "",
+            "Каждое направление использует отдельный порт входа и свой хост в подписке клиента.",
+        ]
+        for index in range(page * 5, min(len(routes), (page + 1) * 5)):
+            route = routes[index]
+            _button(builder, f"{route['host_remark'][:45]} · {route['client_port']}", "route", job["id"], str(index))
+        if not routes:
+            lines.append("Дополнительные выходы пока не добавлены.")
+        if page:
+            _button(builder, "← Предыдущие страны", "routepage", job["id"], str(page - 1))
+        if (page + 1) * 5 < len(routes):
+            _button(builder, "Следующие страны →", "routepage", job["id"], str(page + 1))
+        _button(builder, "Добавить выход", "routeadd", job["id"])
+        _button(builder, "Основной хост и выход", "step", job["id"], "3")
+        if data.get("edit_mode"):
+            _button(builder, "Показать изменения", "preview", job["id"])
+        _button(builder, "← Сквад и хост", "step", job["id"], "3")
+        return await _send(event, "\n".join(lines), builder, state=state)
     if step not in BASIC_STEPS:
         return await _advanced(event, state, job, step)
     await _reset_input(state, job_id=job["id"], step=step, wizard_step=step, vk_auth_setup=False)
-    editing = (await state.get_data()).get("edit_mode", False)
+    data = await state.get_data()
+    editing = data.get("edit_mode") and data.get("edit_job") == job["id"]
+    if (
+        step == "2"
+        and job["status"] == "draft"
+        and not editing
+        and params["role"] == "haproxy_entry"
+        and not (params["exit_install_id"] or pair)
+    ):
+        return await _step(event, state, job, "cascade_target")
     if step == "1" and job["status"] == "draft" and not editing:
         data = await state.get_data()
         return await _server_input(event, state, job, data.get("server_field", "ip"))
-    params = _params(job)
     builder = InlineKeyboardBuilder()
     job_id = job["id"]
     lines = [
         f"<b>{'Настройки ноды' if editing else 'Установка ноды'} · {step}/{len(BASIC_STEPS)} · {BASIC_STEPS[step]}</b>"
     ]
+    if pair:
+        lines.append("Нода 1 — вход HAProxy" if pair["entry_id"] == job_id else "Нода 2 — выход HAProxy")
     if step == "1":
         lines.extend([
             f"IP сервера: {_copyable(params['address'])}",
@@ -445,19 +1127,40 @@ async def _step(event, state: FSMContext, job: dict, step: str = "1") -> None:
         lines.append("Укажите IP и пароль сервера. Обычно логин — root, порт — 22. Подключение проверим при установке.")
     elif step == "2":
         lines.append(f"Выбрано: {TRANSPORTS[params['transport']]}")
-        _choices(
-            builder,
-            [
-                (("✅ " if transport == params["transport"] else "") + title, "tr", str(index))
-                for index, (transport, title) in enumerate(TRANSPORTS.items())
-            ],
-            job_id,
-        )
-        if params["transport"] in {"vless_tcp_selfsteal", "cdn_vk", "cdn_yandex"}:
+        if params["role"] != "normal":
+            _cascade_address_field(builder, lines, params, job_id)
+        if params["role"] in {"haproxy_entry", "haproxy_exit"}:
+            lines.append("Роль: " + ROLES[params["role"]])
+            lines.append("HAProxy передаёт Reality-соединение на выход и сохраняет IP клиента через PROXY protocol.")
+            _field_button(builder, lines, params, job_id, "cp")
+            if params["role"] == "haproxy_exit":
+                _field_button(builder, lines, params, job_id, "hs")
+                lines.append(
+                    "IP ноды 1 разрешает ей передавать подключения на выход. Выберите клиентский сквад на следующем шаге."
+                    if pair
+                    else "Укажите IP входных серверов, которым разрешено передавать подключения на выход."
+                )
+            else:
+                lines.append(
+                    "HAProxy передаёт соединения на выбранный выход; профиль и ключи Reality берутся с выхода."
+                )
+        else:
+            _choices(
+                builder,
+                [
+                    (("✅ " if transport == params["transport"] else "") + title, "tr", str(index))
+                    for index, (transport, title) in enumerate(TRANSPORTS.items())
+                ],
+                job_id,
+            )
+        if not pair:
+            _button(builder, "Каскад через HAProxy", "haproxy", job_id)
+        if params["role"] != "haproxy_entry" and params["transport"] in CERTIFICATE_TRANSPORTS:
             for code in ("dm", "em"):
                 _field_button(builder, lines, params, job_id, code)
         if params["transport"].startswith("cdn_"):
-            _field_button(builder, lines, params, job_id, "cd")
+            if params["transport"] != "cdn_yandex_v2":
+                _field_button(builder, lines, params, job_id, "cd")
             if params["transport"] == "cdn_vk":
                 _field_button(builder, lines, params, job_id, "vp")
                 _vk_auth_choices(builder, params, job_id)
@@ -471,8 +1174,20 @@ async def _step(event, state: FSMContext, job: dict, step: str = "1") -> None:
             for code in codes:
                 lines.append(SECRET_FIELDS[code][1] + ": " + _secret_status(job, SECRET_FIELDS[code][0]))
                 _button(builder, SECRET_FIELDS[code][1], "s", job_id, code)
+            if params["transport"] == "cdn_yandex_v2":
+                lines.extend([
+                    "Один домен для сайта и CDN. Сначала направьте его A-запись на IPv4 сервера; порты 80/TCP и 7443/TCP должны быть доступны.",
+                    "Бот выпустит сертификаты через HTTP. Затем замените A-запись на CNAME, который покажет установка; отдельная запись _acme-challenge не нужна.",
+                    "Хост появится после проверки сертификата CDN и настоящей передачи данных через XHTTP. Старые DNS-кэши обходятся служебным адресом CDN с вашим SNI.",
+                    "Если домашний роутер использует VPN, добавьте для домена этого подключения DIRECT на TCP/443. Общие IP CDN исключать не нужно.",
+                ])
+            else:
+                lines.append(
+                    "Укажите два домена: origin с A/AAAA на IP сервера и домен CDN. После создания CDN бот покажет нужную запись CNAME и дождётся DNS."
+                )
+        elif params["transport"] == "hysteria2":
             lines.append(
-                "Укажите два домена: origin с A/AAAA на IP сервера и домен CDN. После создания CDN бот покажет нужную запись CNAME и дождётся DNS."
+                "Hysteria2 работает через UDP. Укажите домен с A/AAAA на IP сервера и email для сертификата. Порт 80/TCP нужен для выпуска и продления сертификата."
             )
         elif params["transport"] == "vless_tcp_selfsteal":
             _button(
@@ -486,26 +1201,64 @@ async def _step(event, state: FSMContext, job: dict, step: str = "1") -> None:
     elif step == "3":
         if params["role"] == "exit":
             lines.append("Для выхода каскада клиентский сквад и хост не создаются. Можно продолжить.")
-        else:
-            lines.append(f"Название хоста: {_copyable(params['host_remark'] or params['name'])}")
-            _button(builder, "Название хоста", "f", job_id, "hr")
+        elif params["role"] == "haproxy_exit":
             lines.append(f"Сквад: {_copyable(job.get('squad_name') or params['squad_uuid'])}")
             _button(builder, "Выбрать сквад", "squads", job_id)
-            _button(builder, ("✅ " if params["publish_host"] else "⬜ ") + "Создать хост", "flag", job_id, "host")
             lines.append(
-                "Выберите сквад, в подписках которого должна появиться нода. Если оставить без сквада, инбаунд можно привязать позже."
+                "Выберите клиентский сквад выхода. Вход HAProxy унаследует его и опубликует хост; хост самого выхода не создаётся."
             )
+        else:
+            lines.append(f"Название хоста: {_copyable(params['host_remark'] or params['name'])}")
+            if job.get("status") == "draft" and params["name"]:
+                lines.append(f"Имя ноды: {_copyable(node_name_from_host(params['host_remark'], params['name']))}")
+            _button(builder, "Название хоста", "f", job_id, "hr")
+            if params["role"] == "haproxy_entry":
+                target = job.get("haproxy") or {}
+                lines.append(f"Выход HAProxy: {_copyable(target.get('name') or params['exit_install_id'])}")
+                if target.get("address"):
+                    lines.append(
+                        f"IP выхода для каскада: {_copyable(target['address'])}, порт {_copyable(target.get('port'))}"
+                    )
+                if pair:
+                    if not editing and job["cascade_exit"]["status"] == "draft":
+                        _button(builder, "Настройки ноды 2 — выхода", "step", pair["exit_id"], "2")
+                    else:
+                        _button(builder, "Карточка ноды 2 — выхода", "partner", job_id)
+                else:
+                    _button(builder, "Выбрать выход HAProxy", "exits", job_id)
+                _field_button(builder, lines, params, job_id, "cp")
+                lines.append("Клиентский сквад и настройки Reality наследуются от выбранного выхода.")
+            else:
+                lines.append(f"Сквад: {_copyable(job.get('squad_name') or params['squad_uuid'])}")
+                _button(builder, "Выбрать сквад", "squads", job_id)
+                if params["role"] == "entry":
+                    lines.append(f"Выходная нода: {_copyable(params['exit_install_id'])}")
+                    _button(builder, "Выбрать выход каскада", "exits", job_id)
+            _button(builder, ("✅ " if params["publish_host"] else "⬜ ") + "Создать хост", "flag", job_id, "host")
+            if params["role"] != "haproxy_entry":
+                lines.append(
+                    "Выберите сквад, в подписках которого должна появиться нода. Если оставить без сквада, инбаунд можно привязать позже."
+                )
+            if params["role"] in {"entry", "haproxy_entry"}:
+                lines.append(f"Направлений каскада: {1 + len(params.get('cascade_routes') or [])}")
+                _button(builder, "Выходы и страны", "routes", job_id)
     else:
         lines.append("Выберите нужные дополнения или продолжите без них.")
         choices = [
-            (("✅ " if name in params["addons"] else "⬜ ") + title, "add", name) for name, title in ADDONS.items()
+            (("✅ " if name in params["addons"] else "⬜ ") + title, "add", name)
+            for name, title in ADDONS.items()
+            if params["role"] != "haproxy_entry" or name in {"bbr", "fail2ban", "ufw"}
         ]
-        shaping_available = not params["transport"].startswith("cdn_") and params["role"] != "exit"
+        shaping_available = (
+            not params["transport"].startswith("cdn_")
+            and params["transport"] != "hysteria2"
+            and params["role"] not in {"exit", "haproxy_entry", "haproxy_exit"}
+        )
         shaping_enabled = bool(params["shaping"].get("enabled", bool(params["shaping"])))
         if shaping_available:
             choices.append((("✅ " if shaping_enabled else "⬜ ") + "Шейпинг скорости", "add", "shape"))
         else:
-            lines.append("Шейпинг скорости недоступен для CDN и выхода каскада.")
+            lines.append("Шейпинг скорости недоступен для Hysteria2, CDN, HAProxy и выхода каскада.")
         _choices(
             builder,
             choices,
@@ -522,8 +1275,12 @@ async def _step(event, state: FSMContext, job: dict, step: str = "1") -> None:
     if step == "4":
         _button(
             builder,
-            "Показать изменения" if editing else "Проверить и установить",
-            "preview" if editing else "summary",
+            "Показать изменения"
+            if editing
+            else "Продолжить к ноде 1 →"
+            if pair.get("exit_id") == job_id
+            else "Проверить и установить",
+            "preview" if editing else "entrysetup" if pair.get("exit_id") == job_id else "summary",
             job_id,
         )
     else:
@@ -546,8 +1303,10 @@ async def _advanced(event, state: FSMContext, job: dict, section: str) -> None:
     if section == "advanced":
         lines.append("Обычная установка не требует изменений здесь.")
         for key in ("server", "network", "profile", "cascade"):
+            if key == "profile" and params["role"] == "haproxy_entry":
+                continue
             _button(builder, STEP_NAMES[key], "step", job_id, key)
-        if params["transport"] == "cdn_yandex":
+        if params["transport"] in {"cdn_yandex", "cdn_yandex_v2"}:
             _field_button(builder, lines, params, job_id, "fd")
         elif params["transport"] == "cdn_vk":
             _field_button(builder, lines, params, job_id, "vp")
@@ -574,26 +1333,63 @@ async def _advanced(event, state: FSMContext, job: dict, section: str) -> None:
                     "Ключ сервера проверяется отдельно от пароля и ключа для входа. После переустановки VPS здесь можно подтвердить его замену."
                 )
         elif section == "network":
-            for code in ("np", "cp", "ps", "ss"):
+            for code in ("cp", "ss") if params["role"] == "haproxy_entry" else ("np", "cp", "ps", "ss"):
                 _field_button(builder, lines, params, job_id, code)
-            if params["transport"] in {"vless_tcp_reality", "vless_xhttp_reality"}:
+            if params["role"] == "haproxy_exit":
+                _field_button(builder, lines, params, job_id, "hs")
+            if params["role"] != "haproxy_entry" and params["transport"] in {
+                "vless_tcp_reality",
+                "vless_xhttp_reality",
+            }:
                 _field_button(builder, lines, params, job_id, "rd")
-            lines.append(
-                "Ограничение по IP необязательно. Управление нодой проверяет сертификат панели и токен доступа."
-            )
+            if params["role"] == "haproxy_entry":
+                lines.append("Клиентский порт принимает TCP и передаёт соединения на выход HAProxy.")
+            else:
+                lines.append(
+                    "Ограничение по IP необязательно. Управление нодой проверяет сертификат панели и токен доступа."
+                )
         elif section == "profile":
-            _field_button(builder, lines, params, job_id, "pn")
-            lines.append("Профиль создаётся автоматически. Здесь можно задать собственное имя.")
+            if params["role"] == "haproxy_entry":
+                lines.append("Вход HAProxy использует профиль выбранного выхода.")
+            else:
+                _field_button(builder, lines, params, job_id, "pn")
+                lines.append("Профиль создаётся автоматически. Здесь можно задать собственное имя.")
         elif section == "cascade":
             lines.append(f"Роль: {ROLES[params['role']]}")
-            _button(builder, "Роль ноды", "roles", job_id)
-            if params["role"] == "entry":
-                lines.append(f"Выходная нода: {_copyable(params['exit_install_id'])}")
-                _button(builder, "Выходная нода каскада", "exits", job_id)
-            for code in ("ei", "ef"):
-                _field_button(builder, lines, params, job_id, code)
+            if params["role"] != "normal":
+                _cascade_address_field(builder, lines, params, job_id)
+            if params["transport"] == "hysteria2":
+                lines.append("Hysteria2 устанавливается как обычная нода.")
+            elif not job.get("cascade_pair"):
+                _button(builder, "Роль ноды", "roles", job_id)
+            if params["role"] in {"entry", "haproxy_entry"}:
+                target = job.get("haproxy") or {}
+                lines.append(f"Выходная нода: {_copyable(target.get('name') or params['exit_install_id'])}")
+                if job.get("cascade_pair"):
+                    if not data.get("edit_mode") and job["cascade_exit"]["status"] == "draft":
+                        _button(builder, "Настройки ноды 2 — выхода", "step", job["cascade_pair"]["exit_id"], "2")
+                    else:
+                        _button(builder, "Карточка ноды 2 — выхода", "partner", job_id)
+                else:
+                    _button(builder, "Выходная нода каскада", "exits", job_id)
+            if params["role"] == "haproxy_exit":
+                _field_button(builder, lines, params, job_id, "hs")
+            if params["role"] != "haproxy_entry":
+                for code in ("ei", "ef"):
+                    _field_button(builder, lines, params, job_id, code)
         if section == "ssh":
-            _button(builder, "← Назад к вводу" if not data.get("edit_mode") else "← Сервер", "step", job_id, "1")
+            return_to_cascade = _haproxy_draft(job, data) and data.get("ssh_return_job") == job_id
+            _button(
+                builder,
+                "← К шагу каскада"
+                if return_to_cascade
+                else "← Назад к вводу"
+                if not data.get("edit_mode")
+                else "← Сервер",
+                "step",
+                job_id,
+                "ssh_return" if return_to_cascade else "1",
+            )
         elif section == "server" and data.get("wizard_step") == "1" and data.get("server_field"):
             _button(builder, "← Настройки SSH", "step", job_id, "ssh")
         else:
@@ -610,43 +1406,119 @@ def _summary(job: dict) -> str:
     if params["shaping"].get("enabled", bool(params["shaping"])):
         addons.append("Шейпинг скорости")
     lines = [
-        "<b>Всё готово к установке</b>",
+        "<b>Нода 1 — вход HAProxy</b>"
+        if (job.get("cascade_pair") or {}).get("entry_id") == job["id"]
+        else "<b>Нода 2 — выход HAProxy</b>"
+        if job.get("cascade_pair")
+        else "<b>Всё готово к установке</b>",
         f"Сервер: {_copyable(params['address'])}",
         f"SSH: {_copyable(params['ssh_username'])}, порт {_copyable(params['ssh_port'])}",
         f"Транспорт: {TRANSPORTS[params['transport']]}",
         "Дополнения: " + (", ".join(addons) or "без дополнений"),
     ]
+    if params["name"]:
+        name = (
+            node_name_from_host(params["host_remark"], params["name"])
+            if job.get("status") == "draft"
+            else params["name"]
+        )
+        lines.insert(2, f"Имя ноды: {_copyable(name)}")
     if params["role"] != "normal":
         lines.append("Роль: " + ROLES[params["role"]])
+        lines.append(_cascade_address_title(params) + ": " + _copyable(params["cascade_address"] or params["address"]))
+    if params["role"] == "haproxy_entry":
+        target = job.get("haproxy") or {}
+        lines.append(
+            f"Каскад: {_copyable(params['name'] or params['address'])}:{params['client_port']} → "
+            f"{_copyable(target.get('name') or params['exit_install_id'])}:{_copyable(target.get('port'))}"
+        )
+        if target.get("address"):
+            lines.append("IP выхода для каскада: " + _copyable(target["address"]))
+    elif params["role"] == "haproxy_exit":
+        lines.append("Доверенные входы HAProxy: " + _copyable(params["haproxy_sources"]))
+    if params["exit_ip"]:
+        lines.append("IP для подключения к сайтам: " + _copyable(params["exit_ip"]))
     if params["client_port"] != 443 and not params["transport"].startswith("cdn_"):
-        lines.append(f"Порт клиентов: {_copyable(params['client_port'])}")
-    if params["transport"] in {"vless_tcp_selfsteal", "cdn_vk", "cdn_yandex"}:
+        lines.append(f"{_client_port_title(params)}: {_copyable(params['client_port'])}")
+    if params["role"] != "haproxy_entry" and params["transport"] in CERTIFICATE_TRANSPORTS:
         lines.extend([
-            f"Домен / origin: {_copyable(params['domain'])}",
+            f"{'Общий домен сайта и CDN' if params['transport'] == 'cdn_yandex_v2' else 'Домен / origin'}: {_copyable(params['domain'])}",
             f"Email сертификата: {_copyable(params['email'])}",
         ])
     if params["transport"].startswith("cdn_"):
-        lines.extend([
-            f"Домен CDN: {_copyable(params['cdn_domain'])}",
-            "Ресурсы CDN оплачиваются у провайдера и сохраняются при отмене установки.",
-        ])
+        if params["transport"] != "cdn_yandex_v2":
+            lines.append(f"Домен CDN: {_copyable(params['cdn_domain'])}")
+        else:
+            lines.append(
+                "DNS: сначала A-запись на IPv4 сервера, затем CNAME по инструкции бота. Сертификаты подтверждаются через HTTP."
+            )
+        lines.append("Ресурсы CDN оплачиваются у провайдера и сохраняются при отмене установки.")
         if params["transport"] == "cdn_vk":
             lines.append(f"ID проекта VK Cloud: {_copyable(params['cloud'].get('project_id'))}")
             lines.append(
                 "Авторизация VK Cloud: "
                 + ("сервисная учётная запись" if _vk_auth_fields(params) != ("vk",) else "готовый токен")
             )
-    if params["role"] != "exit":
+    if params["role"] not in {"exit", "haproxy_exit"}:
         lines.append(f"Название хоста: {_copyable(params['host_remark'] or params['name'])}")
         lines.append("Создать хост: " + ("да" if params["publish_host"] else "нет"))
     if params["squad_uuid"]:
         lines.append(f"Сквад: {_copyable(job.get('squad_name') or params['squad_uuid'])}")
-    elif params["role"] != "exit":
+    elif params["role"] not in {"exit", "haproxy_exit", "haproxy_entry"}:
         lines.append(
             "Сквад не выбран. После установки добавьте инбаунд в нужный сквад или выберите его на шаге «Сквад и хост»."
         )
-    lines.append("Бот подключит ноду к настроенной панели и создаст профиль. Ход установки появится в этом сообщении.")
+    if params.get("cascade_routes"):
+        lines.append("Дополнительные хосты на общем входе:")
+        lines.extend(
+            f"{_display(route['host_remark'])}: {_copyable(params['address'])}:{route['client_port']}"
+            for route in params["cascade_routes"][:12]
+        )
+        if len(params["cascade_routes"]) > 12:
+            lines.append(f"Ещё направлений: {len(params['cascade_routes']) - 12}")
+    if not job.get("cascade_pair"):
+        lines.append(
+            "Бот установит HAProxy и свяжет его с выбранным выходом. Ход установки появится в этом сообщении."
+            if params["role"] == "haproxy_entry"
+            else "Бот подключит ноду к настроенной панели и создаст профиль. Ход установки появится в этом сообщении."
+        )
+    if job.get("extra_exit_for"):
+        attachment = job.get("extra_exit_attachment") or {}
+        if attachment:
+            address = attachment["entry_address"]
+            endpoint = f"[{address}]" if ":" in address else address
+            lines.extend([
+                f"Клиентский адрес нового направления: {_copyable(endpoint)}:{attachment['client_port']}",
+                "После установки выхода бот автоматически подключит его к входному HAProxy, проверит прежние и новое направления и опубликует хост в подписках. Прежние направления сохранятся.",
+            ])
+        else:
+            lines.append(
+                "Будет установлен только новый выход. После установки нажмите «Подключить к входной ноде»: бот подготовит маршрут этого выхода и покажет изменения для подтверждения."
+            )
     return "\n".join(lines)
+
+
+async def _attachment_summary(event, state: FSMContext, job: dict) -> None:
+    """Показывает обновлённый план для уже установленного выхода."""
+    attachment = job.get("extra_exit_attachment") or {}
+    address = attachment["entry_address"]
+    endpoint = f"[{address}]" if ":" in address else address
+    builder = InlineKeyboardBuilder()
+    _button(builder, "Подключить выход", "start", job["id"], attachment.get("token", ""))
+    _button(builder, "Карточка входной ноды", "routeparent", job["id"])
+    _button(builder, "Отмена", "show", job["id"])
+    await _clear_input(state)
+    await _send(
+        event,
+        "<b>Подключить установленный выход к каскаду</b>\n\n"
+        f"Выход: {_copyable(_params(job)['address'])}\n"
+        f"Клиентский адрес нового направления: {_copyable(endpoint)}:{attachment['client_port']}\n\n"
+        "Используется уже установленная выходная нода. Бот подключит её к актуальной конфигурации входа, "
+        "проверит прежние и новое направления и опубликует хост в подписках.\n"
+        "Проверьте адрес и подтвердите подключение.",
+        builder,
+        state=state,
+    )
 
 
 async def _job_screen(event, state: FSMContext, job: dict) -> None:
@@ -655,6 +1527,8 @@ async def _job_screen(event, state: FSMContext, job: dict) -> None:
     builder = InlineKeyboardBuilder()
     for title, action, value in job_actions(job):
         _button(builder, title, action, job["id"], value)
+    if hasattr(type(event), "installer_job"):
+        event.installer_job(job)
     await _send(event, job_status_text(job), builder, state=state)
     data = await state.get_data()
     if data.get("_screen_message_id"):
@@ -738,6 +1612,23 @@ async def _changes_screen(event, state: FSMContext, job: dict, owner: int) -> No
     changes = result.get("changes") or []
     lines = ["<b>Проверка изменений</b>"]
     for change in changes:
+        if change.get("field") == "cascade_routes":
+            before = {route["exit_install_id"]: route for route in change.get("before") or []}
+            after = {route["exit_install_id"]: route for route in change.get("after") or []}
+            lines.append(f"Дополнительные направления: {len(before)} → {len(after)}")
+            for identifier in list(dict.fromkeys([*before, *after]))[:20]:
+                old, new = before.get(identifier), after.get(identifier)
+                if old == new:
+                    continue
+                lines.append(
+                    ("Добавить: " if not old else "Убрать: " if not new else "Изменить: ")
+                    + (
+                        f"{_display(old['host_remark'])}:{old['client_port']} → {_display(new['host_remark'])}:{new['client_port']}"
+                        if old and new
+                        else f"{_display((new or old)['host_remark'])}:{(new or old)['client_port']}"
+                    )
+                )
+            continue
         lines.append(
             f"{_display(change.get('label') or change.get('field'))}: {_copyable(change.get('before'))} → {_copyable(change.get('after'))}"
         )
@@ -763,38 +1654,172 @@ async def _changes_screen(event, state: FSMContext, job: dict, owner: int) -> No
     await _send(event, "\n".join(lines), builder, state=state)
 
 
-async def _show_jobs(event, state: FSMContext, owner: int) -> None:
-    """Показывает установки текущего администратора."""
+def _install_list_title(job: dict) -> str:
+    """Собирает короткую подпись установки в списке."""
+    params = _params(job)
+    status = STATUSES.get(job["status"], job["status"])
+    if job.get("deletion"):
+        status = {
+            "queued": "Ожидает удаления",
+            "running": "Удаление",
+            "failed": "Ошибка удаления",
+            "paused": "Удаление приостановлено",
+            "canceled": "Удаление остановлено",
+        }.get(job["status"], "Удаление")
+    return f"{params['name'] or params['address'] or 'Черновик'} · {status}"[:65]
+
+
+def _install_selectable(job: dict) -> bool:
+    """Проверяет возможность выбрать остановленную установку."""
+    return job["status"] in DELETABLE_STATUSES and job.get("can_delete") is not False
+
+
+async def _show_jobs(
+    event, state: FSMContext, owner: int, *, page: int | None = None, selecting: bool | None = None, notice: str = ""
+) -> None:
+    """Показывает страницу установок и выбранные записи."""
+    data = await state.get_data()
+    page = data.get("_install_list_page", 0) if page is None else page
+    selecting = bool(data.get("install_selecting")) if selecting is None else selecting
+    selected = list(dict.fromkeys(data.get("install_selected") or [])) if selecting else []
     await _clear_input(state)
+    result = await jobs.list_jobs_page(owner, page=page, page_size=INSTALL_PAGE_SIZE)
+    items = result["items"]
+    if hasattr(type(event), "installer_list"):
+        event.installer_list(result)
+    await state.update_data(
+        _install_list_page=result["page"],
+        install_selecting=selecting,
+        install_selected=selected,
+        install_page_ids=[job["id"] for job in items],
+    )
     builder = InlineKeyboardBuilder()
-    _button(builder, "➕ Установить ноду (beta)", "new")
-    for job in (await jobs.list_jobs(owner))[:30]:
-        params = _params(job)
-        status = STATUSES.get(job["status"], job["status"])
-        if job.get("deletion"):
-            status = {
-                "queued": "Ожидает удаления",
-                "running": "Удаление",
-                "failed": "Ошибка удаления",
-                "paused": "Удаление приостановлено",
-                "canceled": "Удаление остановлено",
-            }.get(job["status"], "Удаление")
-        title = f"{params['name'] or params['address'] or 'Черновик'} · {status}"
-        _button(builder, title[:65], "show", job["id"])
+    if not selecting:
+        _button(builder, "➕ Установить ноду (beta)", "new")
+    for job in items:
+        title = _install_list_title(job)
+        if selecting and _install_selectable(job):
+            builder.row(
+                InlineKeyboardButton(
+                    text=("☑ " if job["id"] in selected else "☐ ") + title,
+                    callback_data=InstallCallback(action="toggle", job=job["id"]).pack(),
+                ),
+                InlineKeyboardButton(
+                    text="Открыть", callback_data=InstallCallback(action="show", job=job["id"]).pack()
+                ),
+            )
+        else:
+            _button(builder, title, "show", job["id"])
+    navigation = []
+    if result["page"] > 0:
+        navigation.append(
+            InlineKeyboardButton(
+                text="←", callback_data=InstallCallback(action="page", value=str(result["page"] - 1)).pack()
+            )
+        )
+    if result["page"] + 1 < result["pages"]:
+        navigation.append(
+            InlineKeyboardButton(
+                text="→", callback_data=InstallCallback(action="page", value=str(result["page"] + 1)).pack()
+            )
+        )
+    if navigation:
+        builder.row(*navigation)
+    if selecting:
+        if any(_install_selectable(job) for job in items):
+            _button(builder, "Выбрать страницу", "pickpage")
+        if selected:
+            _button(builder, "Снять выбор", "unselect")
+            _button(builder, "Удалить из бота", "bulkask", value="record")
+            _button(builder, "Удалить отовсюду", "bulkask", value="full")
+        _button(builder, "← Завершить выбор", "select", value="off")
+    elif items:
+        _button(builder, "Выбрать ноды", "select")
     _button(builder, "← Remnawave", "exit")
+    lines = [
+        "<b>Установка нод Remnawave</b>",
+        f"Страница {result['page'] + 1} из {result['pages']} · Всего: {result['total']}",
+    ]
+    if notice:
+        lines.extend(["", escape(notice)])
+    if selecting:
+        lines.extend([
+            "",
+            f"Выбрано: {len(selected)} из {INSTALL_SELECTION_LIMIT}. Выбор сохраняется между страницами.",
+            "Отметьте ноды и выберите вариант удаления. Для активной установки сначала откройте карточку и остановите её.",
+        ])
+    elif not items:
+        lines.append("Установок пока нет. Нажмите «Установить ноду», чтобы создать первую.")
+    else:
+        lines.append("Здесь можно создать ноду, продолжить установку и управлять дополнениями.")
     await _send(
         event,
-        "<b>Установка нод Remnawave</b>\nЗдесь можно создать ноду, продолжить установку и управлять дополнениями.",
+        "\n".join(lines),
         builder,
         state=state,
     )
+
+
+async def _bulk_delete_preview(event, state: FSMContext, owner: int, mode: str) -> None:
+    """Показывает проверенный состав и последствия группового удаления."""
+    from secrets import token_hex
+
+    data = await state.get_data()
+    selected = list(data.get("install_selected") or [])
+    if mode not in {"record", "full"} or not data.get("install_selecting") or not selected:
+        raise ValueError("Выберите ноды в списке установок заново")
+    await _clear_input(state)
+    result = await jobs.prepare_bulk_deletion(owner, selected, remove_server=mode == "full")
+    builder = InlineKeyboardBuilder()
+    lines = [
+        "<b>Удалить выбранные ноды отовсюду?</b>" if mode == "full" else "<b>Удалить выбранные ноды из бота?</b>",
+        f"Выбрано нод: {len(selected)}",
+        "",
+    ]
+    for item in result["items"][:10]:
+        lines.append(escape(str(item.get("name") or "Черновик")[:60]) + " · " + _copyable(item.get("address")))
+    if len(result["items"]) > 10:
+        lines.append(f"И ещё нод: {len(result['items']) - 10}")
+    lines.extend([
+        "",
+        "Будут удалены созданные установщиком файлы, контейнеры и настройки нод на VPS, их собственные объекты Remnawave, ресурсы CDN, записи и сохранённые доступы из бота. Подключения через ноды перестанут работать. Сам VPS и общие объекты сохранятся."
+        if mode == "full"
+        else "Будут удалены записи и сохранённые доступы из бота. Настройки VPS, объекты Remnawave и облачные ресурсы сохранятся; CDN может продолжать оплачиваться.",
+    ])
+    errors = result.get("errors") or []
+    if errors or not result.get("token"):
+        lines.extend(["", "Удаление не начато. Исправьте причины или измените выбор:"])
+        for item in errors[:5]:
+            name = str(item.get("name") or "Нода")[:50]
+            lines.append(escape(name) + ": " + escape(str(item.get("error") or "Удаление недоступно")[:250]))
+            _button(builder, "Открыть: " + name, "show", item["id"])
+        if len(errors) > 5:
+            lines.append(f"Ещё ошибок: {len(errors) - 5}")
+    else:
+        nonce = token_hex(8)
+        await state.update_data(
+            install_delete_preview={"nonce": nonce, "ids": selected, "mode": mode, "token": result["token"]}
+        )
+        lines.extend(["", "Восстановить удалённые записи из этого меню нельзя."])
+        _button(
+            builder,
+            "Подтвердить удаление отовсюду" if mode == "full" else "Подтвердить удаление из бота",
+            "bulkdelete",
+            value=nonce,
+        )
+    _button(builder, "← К выбору нод", "list")
+    await _send(event, "\n".join(lines), builder, state=state)
 
 
 async def _shaping(event, state: FSMContext, job: dict, *, manage: bool = False) -> None:
     """Показывает настройки ограничения скорости."""
     data = await state.get_data()
     params = _params(job)
-    if params["transport"].startswith("cdn_") or params["role"] == "exit":
+    if (
+        params["transport"].startswith("cdn_")
+        or params["transport"] == "hysteria2"
+        or params["role"] in {"exit", "haproxy_entry", "haproxy_exit"}
+    ):
         raise ValueError("Шейпинг недоступен для этого транспорта или роли")
     values = data.get("shaping") if manage else params["shaping"]
     values = values if isinstance(values, dict) else {}
@@ -830,8 +1855,8 @@ def _parse_value(code: str, text: str):
         if not value.isdecimal() or not 1 <= int(value) <= 65535:
             raise ValueError("Порт должен быть от 1 до 65535")
         return int(value)
-    if code in {"ip", "ei"}:
-        if code == "ei" and not value:
+    if code in {"ip", "ei", "ca"}:
+        if code in {"ei", "ca"} and not value:
             return ""
         try:
             return str(ipaddress.ip_address(value))
@@ -843,7 +1868,26 @@ def _parse_value(code: str, text: str):
         except ValueError as error:
             raise ValueError("Укажите IP/CIDR через пробел") from error
         return result
-    if code == "nm" and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9 _-]{2,29}", value):
+    if code == "hs":
+        try:
+            result = []
+            for item in re.split(r"[\s,]+", value):
+                if not item:
+                    continue
+                network = ipaddress.ip_network(item, strict=False)
+                if network.prefixlen != network.max_prefixlen:
+                    raise ValueError
+                result.append(str(network))
+            if not result:
+                raise ValueError
+        except ValueError as error:
+            raise ValueError("Укажите точные IP входов HAProxy; сети и пустой список запрещены") from error
+        return list(dict.fromkeys(result))
+    if code == "nm" and (
+        not value.strip()
+        or any(unicodedata.category(character).startswith("C") for character in value)
+        or not 3 <= node_name_length(value) <= 30
+    ):
         raise ValueError(FIELDS[code][2])
     if code == "us" and not re.fullmatch(r"[a-z_][a-z0-9_-]{0,31}", value):
         raise ValueError("Некорректный SSH-логин")
@@ -874,24 +1918,182 @@ async def _prompt(event, state: FSMContext, job: dict, code: str, *, secret: boo
         hint = "Введите целое число."
     else:
         _, title, hint = (SECRET_FIELDS if secret else FIELDS)[code]
+    params = _params(job)
+    if code == "cp":
+        title = _client_port_title(params)
+        if params["role"] == "haproxy_exit":
+            hint = (
+                "TCP-порт на выходном сервере, к которому подключается HAProxy входа. "
+                "Для Selfsteal по умолчанию 9443. Клиенты подключаются к отдельному порту входного сервера; "
+                "443 и 8443 на выходе используются собственным сайтом и должны оставаться свободными для него."
+                if params["transport"] == "vless_tcp_selfsteal"
+                else "TCP-порт на выходном сервере, к которому подключается HAProxy входа. "
+                "Клиенты подключаются к отдельному порту входного сервера."
+            )
+        elif params["role"] == "haproxy_entry":
+            hint = (
+                "Свободный TCP-порт входного сервера для подключения клиентов, обычно 443. "
+                "HAProxy передаст соединения на порт выбранного выхода. У дополнительных направлений свои порты."
+            )
+    if code == "ca":
+        title = _cascade_address_title(params)
+        hint += (
+            " Это IP входа, с которого он соединяется с выходом. Для IPv6 укажите IPv6 входного сервера, а не выходного."
+            if params["role"] in {"entry", "haproxy_entry"}
+            else " Это IP выхода, к которому подключается вход. Для IPv6 укажите IPv6 выходного сервера, а не входного."
+        )
+        if params["role"] == "haproxy_entry":
+            hint += " На выходе этот адрес входа должен быть разрешён в списке входных IP."
+        hint += (
+            " «-» — без отдельного исходящего IP; для доступа к выходу ожидается основной IP входа. Для отдельного IPv6 задайте его явно."
+            if params["role"] in {"entry", "haproxy_entry"}
+            else " «-» использует основной IP этого выходного сервера."
+        )
+        hint += " Основной IP для SSH и подключения клиентов сохраняется; менять его на IPv6 не нужно."
+    if data.get("step") == "routes" and data.get("route_exit_id") and code in {"cp", "hr"}:
+        title = "Порт входа для страны" if code == "cp" else "Название хоста страны"
+        hint = (
+            "Укажите свободный TCP-порт на общем входном сервере. У каждой страны должен быть свой порт."
+            if code == "cp"
+            else "Название, которое клиент увидит в подписке, например: 🇩🇪 Германия."
+        )
+    if code == "ip" and params["role"] == "haproxy_exit":
+        title = "IP сервера выхода HAProxy"
+        hint = (
+            "Укажите IP ноды 2 — выходного сервера для подключения бота по SSH. "
+            "Можно оставить IPv4: IPv6 для связи с входом задаётся отдельно в поле «IP выхода для каскада». "
+            "IP ноды 1 уже добавлен в доверенные входы."
+            if job.get("cascade_pair") or job.get("extra_exit_for")
+            else "Укажите IP выходного сервера для подключения бота по SSH. Можно оставить IPv4: "
+            "IPv6 для связи с входом задаётся отдельно в поле «IP выхода для каскада». IP входных серверов будут запрошены отдельно."
+        )
+    elif code == "ip" and params["role"] == "haproxy_entry":
+        title = "IP сервера входа HAProxy"
+        hint = (
+            "Укажите основной IP входного сервера для SSH и подключения клиентов, например IPv4 сервера в России. "
+            "IPv6 для связи с выходом задаётся отдельно в поле «IP входа для каскада»; здесь можно оставить IPv4. "
+            "Затем укажите ноду 2 — выход или выберите уже установленный выход."
+        )
+    elif code == "ip" and params["role"] in {"entry", "exit"}:
+        entry = params["role"] == "entry"
+        title = "IP сервера входа VLESS" if entry else "IP сервера выхода VLESS"
+        hint = (
+            "Укажите основной IP ноды 1 для SSH и подключения клиентов. Можно оставить IPv4, "
+            "а IPv6 для связи между серверами задать отдельно в поле «IP входа для каскада». "
+            "Готовую ноду 2 — выход выберете на шаге «Сквад и хост»."
+            if entry
+            else "Укажите IP ноды 2 для подключения бота по SSH. Можно оставить IPv4, "
+            "а IPv6 для связи с входом задать отдельно в поле «IP выхода для каскада». "
+            "После установки его можно выбрать на входной ноде каскада."
+        )
+    if code == "dm" and params["transport"] == "hysteria2":
+        title = "Домен Hysteria2"
+    elif code == "dm" and params["transport"] == "vless_tcp_selfsteal":
+        title = "Собственный домен Selfsteal"
+        hint = (
+            "Укажите принадлежащий вам домен без протокола и пути. DNS A/AAAA домена должен указывать на IP этого сервера. "
+            "Бот выпустит сертификат и настроит HTTPS на 443/TCP; для проверки сертификата нужен открытый 80/TCP."
+        )
+        if params["role"] == "haproxy_exit":
+            hint += " Это домен выходного сервера. IP входа клиентов и IP связи каскада задаются отдельно."
+    elif code == "dm" and params["transport"] == "cdn_yandex_v2":
+        title = "Общий домен сайта и CDN"
+        hint = (
+            "Укажите один собственный домен без протокола и пути. Сначала добавьте A-запись на IPv4 этого сервера. "
+            "После выпуска HTTP-сертификатов бот покажет CNAME Яндекс CDN: замените им исходную запись. "
+            "Origin останется IP-адресом сервера, поэтому петли через CDN не будет."
+        )
     await state.set_state(RemnaInstallState.secret if secret else RemnaInstallState.value)
     await state.update_data(job_id=job["id"], field=code, step=data.get("step", "1"))
     builder = InlineKeyboardBuilder()
-    if code in {"ip", "pw"} and data.get("step", "1") == "1" and job["status"] == "draft" and not data.get("edit_mode"):
-        params = _params(job)
+    if code == "ca" and data.get("step") in {"cascade_entry_address", "cascade_exit_address"}:
+        family = await _cascade_family(job, state)
+        entry = params["role"] == "haproxy_entry"
+        lines = [
+            f"<b>Каскад HAProxy · {'2' if entry else '4'}/6 · {_cascade_address_title(params)}</b>",
+            f"Выбрана связь по IPv{family}. Введите собственный IPv{family} {'входного' if entry else 'выходного'} сервера.",
+            "Это должен быть адрес, назначенный самому серверу, а не шлюз и не подсеть /64. Бот не назначает адреса и не меняет настройки у провайдера.",
+            f"SSH остаётся на {_copyable(params['address'])}, порт {_copyable(params['ssh_port'])}.",
+            "С этого адреса вход подключится к выходу. Не вводите сюда адрес выходного сервера."
+            if entry
+            else "К этому адресу выхода подключится вход. Не вводите сюда адрес входного сервера.",
+        ]
+        for source, label in (("current", "Оставить сохранённый адрес"), ("main", "Использовать IP сервера для SSH")):
+            address = params["cascade_address"] if source == "current" else params["address"]
+            if address and ipaddress.ip_address(address).version == family:
+                _button(builder, label, "transituse", job["id"], source)
+                lines.append(label + ": " + _copyable(address))
+        _button(builder, "⚙️ Настройки SSH", "step", job["id"], "ssh")
+        _button(
+            builder,
+            "← Выбор IPv4 / IPv6" if entry else "← SSH выхода",
+            "step",
+            job["id"],
+            "cascade_link" if entry else "1",
+        )
+        _button(builder, "Сохранить и закрыть", "show", job["id"])
+        return await _send(event, "\n".join(lines), builder, state=state)
+    if (
+        code in {"ip", "us", "sp", "pw"}
+        and data.get("step", "1") == "1"
+        and job["status"] == "draft"
+        and not data.get("edit_mode")
+    ):
         await state.update_data(server_field=code)
-        lines = [f"<b>Установка ноды · 1/{len(BASIC_STEPS)} · Сервер</b>"]
+        guided = _haproxy_draft(job, data)
+        number = "1" if params["role"] == "haproxy_entry" else "4"
+        lines = [
+            f"<b>Каскад HAProxy · {number}/6 · Доступ по SSH</b>"
+            if guided
+            else f"<b>Установка ноды · 1/{len(BASIC_STEPS)} · Сервер</b>"
+        ]
+        if params["role"] != "normal":
+            lines.append("Роль: " + ROLES[params["role"]])
+            if job.get("cascade_pair") or params["role"] == "haproxy_entry":
+                lines.append("Нода 1 — вход" if params["role"] == "haproxy_entry" else "Нода 2 — выход")
         if code == "ip":
-            lines.extend(["", "<b>Введите IP сервера</b>", escape(FIELDS["ip"][2])])
+            lines.extend(["", f"<b>Введите {escape(title)}</b>", escape(hint)])
             if params["address"]:
                 lines.append(f"Текущий IP: {_copyable(params['address'])}")
-                _button(builder, "Оставить IP →", "servernext", job["id"], "pw")
+                _button(builder, "Оставить IP →", "servernext", job["id"], "us" if guided else "pw")
+            if not job.get("cascade_pair"):
+                _button(
+                    builder,
+                    "← Выбрать тип каскада" if params["role"] != "normal" else "← Выбрать схему установки",
+                    "step",
+                    job["id"],
+                    "cascade_type" if params["role"] != "normal" else "type",
+                )
+            elif params["role"] == "haproxy_exit":
+                _button(builder, "← Нода 1 — вход", "step", job["cascade_pair"]["entry_id"], "cascade_target")
+        elif code in {"us", "sp"}:
+            lines.extend(["", f"<b>{escape(title)}</b>", escape(hint)])
+            _button(
+                builder,
+                f"Оставить {params[FIELDS[code][0]]} →",
+                "servernext",
+                job["id"],
+                "sp" if code == "us" else "pw",
+            )
+            _button(
+                builder,
+                "← IP сервера" if code == "us" else "← SSH-логин",
+                "servernext",
+                job["id"],
+                "ip" if code == "us" else "us",
+            )
         else:
             lines.extend([f"IP сервера: {_copyable(params['address'])}", "", "<b>Введите пароль SSH</b>", escape(hint)])
             if set(job.get("credential_fields") or []).intersection({"ssh_password", "ssh_private_key"}):
                 _button(builder, "Использовать сохранённый доступ →", "servernext", job["id"], "2")
-            _button(builder, "← Изменить IP", "f", job["id"], "ip")
-        lines.append(f"Подключение: {_copyable(params['ssh_username'])}, порт {_copyable(params['ssh_port'])}.")
+            _button(
+                builder,
+                "← SSH-порт" if guided else "← Изменить IP",
+                "servernext" if guided else "f",
+                job["id"],
+                "sp" if guided else "ip",
+            )
+        lines.append(f"Подключение SSH: {_copyable(params['ssh_username'])}, порт {_copyable(params['ssh_port'])}.")
         _button(builder, "⚙️ Дополнительные настройки SSH", "step", job["id"], "ssh")
         _button(builder, "Сохранить и закрыть", "show", job["id"])
         if secret:
@@ -900,20 +2102,30 @@ async def _prompt(event, state: FSMContext, job: dict, code: str, *, secret: boo
     _button(
         builder,
         "← Назад",
-        "shape" if data.get("step") == "shape" else "step",
+        "auth"
+        if job.get("deletion")
+        else "show"
+        if data.get("deletion_prep_job") == job["id"]
+        else "shape"
+        if data.get("step") == "shape"
+        else "step",
         job["id"],
-        data.get("step", "1") if data.get("step") != "shape" else "",
+        data.get("step", "1")
+        if not job.get("deletion") and not data.get("deletion_prep_job") and data.get("step") != "shape"
+        else "",
     )
     text = f"<b>{escape(title)}</b>\n{escape(hint)}"
     if secret:
         text += "\nСообщение будет скрыто в журналах и удалено из чата после сохранения. Не отправляйте секрет в другом разделе."
+    if _haproxy_draft(job, data):
+        _button(builder, "⚙️ Настройки SSH", "step", job["id"], "ssh")
     await _send(event, text, builder, state=state)
 
 
 async def _server_input(event, state: FSMContext, job: dict, field: str = "ip") -> None:
     """Запрашивает IP или пароль без промежуточной карточки."""
-    field = field if field in {"ip", "pw"} else "ip"
-    if field == "pw" and not _params(job)["address"]:
+    field = field if field in {"ip", "us", "sp", "pw"} else "ip"
+    if field != "ip" and not _params(job)["address"]:
         field = "ip"
     await _reset_input(state, job_id=job["id"], step="1", wizard_step="1", server_field=field)
     await _prompt(event, state, job, field, secret=field == "pw")
@@ -922,6 +2134,7 @@ async def _server_input(event, state: FSMContext, job: dict, field: str = "ip") 
 async def _missing_input(event, state: FSMContext, job: dict, step: str) -> bool:
     """Запрашивает недостающее поле перед следующим шагом установки."""
     params = _params(job)
+    squad_uuid = params["squad_uuid"] or (job.get("haproxy") or {}).get("squad_uuid")
     credentials = set(job.get("credential_fields") or [])
     code, secret = "", False
     if step == "1":
@@ -930,13 +2143,13 @@ async def _missing_input(event, state: FSMContext, job: dict, step: str) -> bool
         elif not credentials.intersection({"ssh_password", "ssh_private_key"}):
             code, secret = "pw", True
     elif step == "2":
-        if params["transport"] in {"vless_tcp_selfsteal", "cdn_vk", "cdn_yandex"}:
+        if params["role"] != "haproxy_entry" and params["transport"] in CERTIFICATE_TRANSPORTS:
             for field, candidate in (("domain", "dm"), ("email", "em")):
                 if not params[field]:
                     code = candidate
                     break
         if not code and params["transport"].startswith("cdn_"):
-            if not params["cdn_domain"]:
+            if not params["cdn_domain"] and params["transport"] != "cdn_yandex_v2":
                 code = "cd"
             elif params["transport"] == "cdn_vk":
                 code, secret = _vk_missing_auth(job)
@@ -944,6 +2157,14 @@ async def _missing_input(event, state: FSMContext, job: dict, step: str) -> bool
                 provider, field = ("vk", "vk_token") if params["transport"] == "cdn_vk" else ("ya", "yandex_key")
                 if field not in credentials:
                     code, secret = provider, True
+        if params["role"] == "haproxy_exit" and not params["haproxy_sources"]:
+            code = "hs"
+    elif step == "3" and (
+        (params["role"] in {"entry", "haproxy_entry"} and not (params["exit_install_id"] or job.get("cascade_exit")))
+        or (params["role"] in {"haproxy_entry", "haproxy_exit"} and not squad_uuid)
+    ):
+        await _step(event, state, job, "3")
+        return True
     if not code:
         return False
     if (
@@ -964,7 +2185,7 @@ async def open_installer(callback: CallbackQuery, state: FSMContext, session=Non
     await callback.answer()
     await release_session_early(session)
     await _detach_progress(state, callback.from_user.id)
-    await _show_jobs(callback, state, callback.from_user.id)
+    await _show_jobs(callback, state, callback.from_user.id, page=0, selecting=False)
 
 
 @router.callback_query(InstallCallback.filter())
@@ -974,11 +2195,14 @@ async def installer_action(callback: CallbackQuery, callback_data: InstallCallba
     await release_session_early(session)
     owner = callback.from_user.id
     action, job_id, value = callback_data.action, callback_data.job, callback_data.value
+    created_exit_to_connect = ""
     try:
-        await _detach_progress(state, owner, job_id)
+        if not hasattr(type(callback), "render_installer"):
+            await _detach_progress(state, owner, job_id)
         if action == "exit":
             from . import settings_remnawave as remna_settings
 
+            await state.update_data(install_selected=[], install_selecting=False, _install_list_page=0)
             await _clear_input(state)
             markup = remna_settings.build_settings_remnawave_kb(
                 remna_settings._node_health_enabled(),
@@ -990,49 +2214,292 @@ async def installer_action(callback: CallbackQuery, callback_data: InstallCallba
             )
         if action == "list":
             return await _show_jobs(callback, state, owner)
+        if action == "page":
+            if not value.isdecimal():
+                raise ValueError("Неизвестная страница установок")
+            return await _show_jobs(callback, state, owner, page=int(value))
+        if action == "select":
+            if value not in {"", "off"}:
+                raise ValueError("Неизвестный вариант выбора нод")
+            return await _show_jobs(callback, state, owner, selecting=value != "off")
+        if action in {"toggle", "pickpage", "unselect"}:
+            data = await state.get_data()
+            if not data.get("install_selecting"):
+                raise ValueError("Откройте выбор нод в списке установок заново")
+            selected = list(data.get("install_selected") or [])
+            if action == "unselect":
+                selected = []
+            elif action == "toggle":
+                if job_id not in (data.get("install_page_ids") or []):
+                    raise ValueError("Страница изменилась. Откройте список установок заново")
+                if job_id in selected:
+                    selected.remove(job_id)
+                else:
+                    if not _install_selectable(await jobs.get_job(job_id, owner)):
+                        raise ValueError("Сначала остановите текущую операцию с этой нодой")
+                    selected.append(job_id)
+            else:
+                visible = data.get("install_page_ids") or []
+                if not visible:
+                    raise ValueError("Страница изменилась. Откройте список установок заново")
+                items = [await jobs.get_job(identifier, owner) for identifier in visible]
+                selected = list(dict.fromkeys([*selected, *[job["id"] for job in items if _install_selectable(job)]]))
+            if len(selected) > INSTALL_SELECTION_LIMIT:
+                raise ValueError(f"За один раз можно выбрать не больше {INSTALL_SELECTION_LIMIT} нод")
+            await state.update_data(install_selected=selected)
+            return await _show_jobs(callback, state, owner)
+        if action == "bulkask":
+            return await _bulk_delete_preview(callback, state, owner, value)
+        if action == "bulkdelete":
+            data = await state.get_data()
+            preview = data.get("install_delete_preview") or {}
+            if (
+                not value
+                or preview.get("nonce") != value
+                or not preview.get("token")
+                or preview.get("mode") not in {"record", "full"}
+                or preview.get("ids") != data.get("install_selected")
+                or not data.get("install_selecting")
+            ):
+                raise ValueError("Подтверждение устарело. Выберите вариант удаления заново")
+            await state.update_data(install_delete_preview=None)
+            result = await jobs.delete_jobs(
+                owner, preview["ids"], token=preview["token"], remove_server=preview["mode"] == "full"
+            )
+            notice = (
+                f"Полное удаление поставлено в очередь: {len(result['queued'])}. Ход удаления доступен в карточках нод."
+                if preview["mode"] == "full"
+                else f"Удалено из бота: {len(result['removed'])}."
+            )
+            return await _show_jobs(callback, state, owner, selecting=False, notice=notice)
         if action == "new":
+            source = None
+            if value == "vless_exit":
+                source = await jobs.get_job(job_id, owner)
+                if source["status"] != "draft" or _params(source)["role"] != "entry" or source.get("deletion"):
+                    raise ValueError("Создайте выход из мастера входной ноды VLESS")
+            await state.update_data(install_selected=[], install_selecting=False, _install_list_page=0)
             await _clear_input(state)
-            job = await jobs.create_draft(owner, callback.message.chat.id)
-            return await _step(callback, state, job)
+            job = await jobs.create_draft(
+                owner, callback.message.chat.id, **({"panel_ref": _params(source)["panel_ref"]} if source else {})
+            )
+            if source:
+                job = await _save(
+                    job, owner, {"role": "exit", "transport": "vless_tcp_selfsteal", "shaping": {}}, state
+                )
+                return await _step(callback, state, job, "1")
+            return await _step(callback, state, job, "type")
         job = await jobs.get_job(job_id, owner)
+        if action in {"accessfield", "accesscancel"}:
+            recovery = (await state.get_data()).get("access_recovery") or {}
+            if recovery.get("job_id") != job_id:
+                raise ValueError("Запрос восстановления устарел. Откройте нужную ноду заново")
+            await jobs.get_job(recovery.get("source_job_id"), owner)
+            if action == "accesscancel":
+                return await _finish_access_recovery(callback, state, recovery, canceled=True)
+            if (
+                value not in {"pw", "pk", "pp"}
+                or value == "pp"
+                and (recovery.get("credential_kind") != "pk" or not recovery.get("credential_envelope"))
+            ):
+                raise ValueError("Выберите пароль SSH или приватный ключ")
+            return await _access_recovery_prompt(callback, state, job, value)
+        if job.get("access_recovery_required") and action in {
+            "manage",
+            "routes",
+            "routepage",
+            "route",
+            "routefield",
+            "routedel",
+            "routeadd",
+            "newrouteexit",
+            "refreshattachment",
+            "routeparent",
+            "auth",
+            "preview",
+            "apply",
+            "reinst",
+            "rm",
+            "start",
+            "retry",
+            "probe",
+        }:
+            return await _begin_access_recovery(callback, state, AccessRecoveryError(job_id), job_id, action, value)
         stored_params = _params(job)
+        deletion_params = {**InstallSpec().to_dict(), **(job.get("params") or {})}
         await state.set_state(None)
         job = await _effective_job(job, state)
         context = await state.get_data()
         editing = context.get("edit_mode") and context.get("edit_job") == job_id
         params = _params(job)
-        if job.get("deletion") and action not in {"show", "res", "delask", "delete", "retry", "stopask", "stop"}:
+        if job.get("deletion") and action not in {
+            "show",
+            "partner",
+            "res",
+            "delask",
+            "delconfirm",
+            "delete",
+            "retry",
+            "auth",
+            "s",
+            "stopask",
+            "stop",
+        }:
             raise ValueError("Для этой записи уже выбрано удаление. Откройте её карточку и продолжите удаление")
         if action == "show":
             return await _job_screen(callback, state, job)
+        if action == "newrouteexit":
+            return await _new_extra_exit(callback, state, job)
+        if action == "refreshattachment":
+            job = await jobs.prepare_extra_exit_attachment(job_id, owner)
+            return await _attachment_summary(callback, state, job)
+        if action == "routeparent":
+            parent_id = job.get("extra_exit_for")
+            if not parent_id:
+                raise ValueError("Этот выход не создавался для добавления к установленному входу")
+            parent = await jobs.get_job(parent_id, owner)
+            attachment = job.get("extra_exit_attachment") or {}
+            if attachment and (
+                job["status"] in {"succeeded", "warning"}
+                or attachment.get("status") in {"pending", "queued", "succeeded", "failed"}
+            ):
+                return await _job_screen(callback, state, parent)
+            if _params(parent)["role"] != "haproxy_entry" or parent["status"] not in SETTINGS_EDIT_STATUSES:
+                raise ValueError("Дождитесь остановки входа и откройте его список выходов")
+            saved = context.get("extra_parent_context") or {}
+            stored_params = _params(parent)
+            pending = stored_params
+            if saved.get("job_id") == parent_id and saved.get("base_params") == stored_params:
+                pending = (
+                    context.get("pending_params")
+                    if context.get("edit_mode") and context.get("edit_job") == parent_id
+                    else saved.get("pending_params")
+                )
+            if job["status"] in {"succeeded", "warning"} and params["role"] == "haproxy_exit":
+                created_exit_to_connect = job_id
+            await _clear_input(state)
+            await state.update_data(
+                edit_mode=True,
+                edit_job=parent_id,
+                pending_params=pending,
+                extra_parent_context={"job_id": parent_id, "base_params": stored_params, "pending_params": pending},
+            )
+            job_id, job, params, editing, action = (
+                parent_id,
+                await _effective_job(parent, state),
+                pending,
+                True,
+                "routeadd",
+            )
+            context = await state.get_data()
+            if created_exit_to_connect and (
+                params["exit_install_id"] == created_exit_to_connect
+                or any(
+                    route["exit_install_id"] == created_exit_to_connect for route in params.get("cascade_routes") or []
+                )
+            ):
+                return await _step(callback, state, job, "routes")
+        if action == "partner":
+            pair = job.get("cascade_pair") or {}
+            if job_id not in {pair.get("entry_id"), pair.get("exit_id")}:
+                raise ValueError("У этой установки нет связанной ноды")
+            partner_id = pair["exit_id"] if pair["entry_id"] == job_id else pair["entry_id"]
+            return await _job_screen(callback, state, await jobs.get_job(partner_id, owner))
         if action == "res":
             await _clear_input(state)
             return await _resources_screen(callback, job, value, state)
         if action == "servernext":
-            if job["status"] != "draft" or editing or value not in {"pw", "2"}:
+            if job["status"] != "draft" or editing or value not in {"ip", "us", "sp", "pw", "2"}:
                 raise ValueError("Запрос устарел; откройте мастер установки заново")
             if not params["address"]:
                 return await _server_input(callback, state, job, "ip")
-            if value == "pw":
-                return await _server_input(callback, state, job, "pw")
+            if value != "2":
+                return await _server_input(callback, state, job, value)
             if await _missing_input(callback, state, job, "1"):
                 return
-            return await _step(callback, state, job, "2")
+            return await _after_server_access(callback, state, job)
+        if action == "linkfamily":
+            if not _haproxy_draft(job, context) or value not in {"4", "6"}:
+                raise ValueError("Откройте выбор связи IPv4 / IPv6 в мастере каскада")
+            if (job.get("cascade_pair") or {}).get("exit_id") == job_id or job.get("extra_exit_for"):
+                raise ValueError("Версия связи задаётся на входе каскада")
+            if (
+                params["exit_install_id"]
+                and params["cascade_address"]
+                and ipaddress.ip_address(params["cascade_address"]).version != int(value)
+            ):
+                job = await _save(job, owner, {"exit_install_id": None, "squad_uuid": None}, state)
+            await state.update_data(cascade_family=int(value), cascade_family_job=job_id)
+            return await _step(
+                callback,
+                state,
+                job,
+                "cascade_entry_address" if params["role"] == "haproxy_entry" else "cascade_exit_address",
+            )
+        if action == "transituse":
+            if (
+                not _haproxy_draft(job, context)
+                or context.get("step") not in {"cascade_entry_address", "cascade_exit_address"}
+                or value not in {"current", "main"}
+            ):
+                raise ValueError("Откройте ввод собственного IP для каскада заново")
+            return await _save_cascade_transit(
+                callback, state, job, params["cascade_address"] if value == "current" else params["address"]
+            )
+        if action == "newexit":
+            if job["status"] != "draft" or editing or params["role"] != "haproxy_entry":
+                raise ValueError("Откройте мастер нового каскада")
+            if await _missing_input(callback, state, job, "1"):
+                return
+            if not params["cascade_address"]:
+                return await _step(callback, state, job, "cascade_link")
+            target = await jobs.create_draft(
+                owner, callback.message.chat.id, panel_ref=params["panel_ref"], entry_job_id=job_id
+            )
+            await _clear_input(state)
+            return await _step(callback, state, target, "1")
+        if action == "entrysetup":
+            pair = job.get("cascade_pair") or {}
+            if job["status"] != "draft" or editing or pair.get("exit_id") != job_id:
+                raise ValueError("Откройте мастер каскада заново")
+            for step in BASIC_STEPS:
+                if await _missing_input(callback, state, job, step):
+                    return
+            InstallSpec.from_dict(params)
+            entry = await jobs.get_job(pair["entry_id"], owner)
+            await _clear_input(state)
+            return await _step(callback, state, entry, "cascade_review")
         if action == "step":
             if value not in STEP_NAMES or (
                 job["status"] not in EDITABLE_STATUSES and not (editing and job["status"] in SETTINGS_EDIT_STATUSES)
             ):
                 raise ValueError("Эту установку сейчас нельзя редактировать")
+            if context.get("job_id") != job_id:
+                await _clear_input(state)
+            if (
+                value == "ssh"
+                and context.get("job_id") == job_id
+                and _haproxy_draft(job, context)
+                and context.get("step") not in {"ssh", "server"}
+            ):
+                await state.update_data(
+                    ssh_return_job=job_id,
+                    ssh_return_step=context.get("step", "1"),
+                    ssh_return_field=context.get("field") if await state.get_state() else None,
+                )
             previous = context.get("step")
             if (
                 not editing
-                and previous in {"1", "2"}
+                and previous in {"1", "2", "3"}
                 and value == str(int(previous) + 1)
                 and await _missing_input(callback, state, job, previous)
             ):
                 return
             return await _step(callback, state, job, value)
         if action == "edit":
+            if job["status"] == "draft" and (job.get("cascade_pair") or job.get("extra_exit_for")):
+                await _clear_input(state)
+                return await _step(callback, state, job, "2")
             if job["status"] == "waiting_dns":
                 job = await jobs.pause_job(job_id, owner)
                 params = _params(job)
@@ -1076,7 +2543,28 @@ async def installer_action(callback: CallbackQuery, callback_data: InstallCallba
                 job_id, owner, params=params, token=token, message_id=callback.message.message_id
             )
             return await _job_screen(callback, state, job)
+        if action == "delauth":
+            if (
+                context.get("delete_job") != job_id
+                or not context.get("delete_token")
+                or context.get("delete_can_remove_server") is not True
+                or job.get("can_delete") is not True
+            ):
+                raise ValueError("Сначала откройте удаление ноды из её карточки")
+            return await _deletion_credentials_screen(
+                callback, state, {**job, "params": deletion_params, "pending_params": None}
+            )
         if action in {"auth", "authkeys"}:
+            if job.get("deletion"):
+                if (
+                    action != "auth"
+                    or not job.get("deletion_requires_credentials")
+                    or job.get("can_delete") is not True
+                ):
+                    raise ValueError("Сейчас доступы для удаления обновлять нельзя")
+                return await _deletion_credentials_screen(
+                    callback, state, {**job, "params": deletion_params, "pending_params": None}
+                )
             if job["status"] not in SECRET_EDIT_STATUSES:
                 raise ValueError("Сейчас учётные данные обновлять нельзя")
             if action == "authkeys":
@@ -1091,7 +2579,7 @@ async def installer_action(callback: CallbackQuery, callback_data: InstallCallba
                 _vk_auth_fields(params)
                 if params["transport"] == "cdn_vk"
                 else ("ya",)
-                if params["transport"] == "cdn_yandex"
+                if params["transport"] in {"cdn_yandex", "cdn_yandex_v2"}
                 else ()
             )
             for code in (
@@ -1125,6 +2613,18 @@ async def installer_action(callback: CallbackQuery, callback_data: InstallCallba
             job = await _save(job, owner, {"cloud": {**params["cloud"], "auth_mode": value}}, state)
             return await _vk_auth_setup(callback, state, job)
         if action in {"f", "s", "sf"}:
+            if job.get("deletion") or context.get("deletion_prep_job") == job_id:
+                if (
+                    action != "s"
+                    or (
+                        job.get("deletion")
+                        and (not context.get("deletion_credentials") or not job.get("deletion_requires_credentials"))
+                    )
+                    or job.get("can_delete") is not True
+                    or value not in _deletion_secret_codes(job)
+                ):
+                    raise ValueError("Откройте обновление доступов в карточке удаления")
+                return await _prompt(callback, state, job, value, secret=True)
             if (
                 job["status"] not in EDITABLE_STATUSES
                 and not (editing and job["status"] in SETTINGS_EDIT_STATUSES)
@@ -1133,6 +2633,10 @@ async def installer_action(callback: CallbackQuery, callback_data: InstallCallba
             ):
                 raise ValueError("Параметры выполняющейся установки менять нельзя")
             await state.update_data(vk_auth_setup=False)
+            if params["role"] == "haproxy_entry" and value in {"np", "ps", "rd", "pn", "ei", "ef", "pc", "dm", "em"}:
+                raise ValueError("Эта настройка задаётся на выходе HAProxy")
+            if value == "hs" and params["role"] != "haproxy_exit":
+                raise ValueError("IP входов задаются на выходе HAProxy")
             if action == "s" and value in {"vk", "vd", "vu", "vw"} and value not in _vk_auth_fields(params):
                 raise ValueError("Откройте настройки выбранного способа авторизации VK Cloud")
             if action == "s" and value in {"vk", "vd", "vu", "vw"} and not params["cloud"].get("project_id"):
@@ -1141,27 +2645,122 @@ async def installer_action(callback: CallbackQuery, callback_data: InstallCallba
                 await _reset_input(state, job_id=job_id, step="2", wizard_step="2")
                 return await _prompt(callback, state, job, "vp")
             return await _prompt(callback, state, job, value, secret=action == "s")
-        if action in {"roles", "tr"}:
-            if action == "roles":
+        if action == "haproxy" and context.get("step") in {"type", "cascade_type"}:
+            action, value = "role", "haproxy_entry"
+        if action in {"roles", "haproxy", "vless", "tr"}:
+            if action != "tr":
                 builder = InlineKeyboardBuilder()
-                for role, title in ROLES.items():
-                    _button(builder, title, "role", job_id, role)
+                roles = (
+                    ("haproxy_entry", "haproxy_exit")
+                    if action == "haproxy"
+                    else ("entry", "exit")
+                    if action == "vless"
+                    else ROLES
+                )
+                for role in roles:
+                    if action == "roles" and params["transport"] in {"hysteria2", "cdn_yandex_v2"} and role != "normal":
+                        continue
+                    title = (
+                        "Нода 1 — вход VLESS"
+                        if role == "entry"
+                        else "Нода 2 — выход VLESS"
+                        if role == "exit"
+                        else ROLES[role]
+                    )
+                    _button(builder, title if action == "vless" else ROLES[role], "role", job_id, role)
+                if action in {"haproxy", "vless"}:
+                    choosing_type = context.get("step") in {"type", "cascade_type"}
+                    _button(
+                        builder,
+                        "← Выбрать тип каскада" if choosing_type else "← К транспорту",
+                        "step",
+                        job_id,
+                        "cascade_type" if choosing_type else "2",
+                    )
+                else:
+                    _button(builder, "← Назад", "step", job_id, "cascade")
                 return await _send(
                     callback,
-                    "<b>Роль ноды</b>\nДля входа каскада понадобится уже установленная выходная нода.",
+                    "<b>Каскад через HAProxy</b>\nНода 1 — вход → нода 2 — выход. Выберите роль текущего сервера:\n\n"
+                    "<b>Вход HAProxy</b> — сервер, к которому подключаются клиенты, например в России. "
+                    "Выход задаётся на следующем этапе.\n\n"
+                    "<b>Выход HAProxy</b> — сервер, который подключается к сайтам, обычно за границей. "
+                    "Для него понадобятся IP входов и клиентский сквад."
+                    if action == "haproxy"
+                    else "<b>Каскад VLESS</b>\nНода 1 — вход → нода 2 — выход.\n\n"
+                    "Выберите, какой сервер устанавливаете сейчас. Вход принимает подключения клиентов; "
+                    "для него потребуется готовый выход. Выход подключается к сайтам и затем выбирается на входной ноде."
+                    if action == "vless"
+                    else "<b>Роль ноды</b>\nДля входа каскада понадобится уже установленная выходная нода.",
                     builder,
                     state=state,
                 )
             transports = list(TRANSPORTS)
             if not value.isdecimal() or int(value) >= len(transports):
                 raise ValueError("Неизвестный транспорт")
-            job = await _save(job, owner, {"transport": transports[int(value)]}, state)
+            if params["role"] in {"haproxy_entry", "haproxy_exit"} and transports[int(value)] not in {
+                "vless_tcp_reality",
+                "vless_tcp_selfsteal",
+            }:
+                raise ValueError(
+                    "Каскад HAProxy поддерживает Reality Selfsteal и VLESS TCP Reality; сначала смените роль"
+                )
+            transport = transports[int(value)]
+            values = {"transport": transport}
+            if transport == "cdn_yandex_v2":
+                values["cdn_domain"] = params["domain"]
+            elif params["transport"] == "cdn_yandex_v2":
+                values["cdn_domain"] = ""
+            job = await _save(job, owner, values, state)
             return await _step(callback, state, job, "2")
         if action == "role":
             if value not in ROLES:
                 raise ValueError("Неизвестная роль")
-            job = await _save(job, owner, {"role": value}, state)
-            return await _step(callback, state, job, "cascade")
+            if job.get("cascade_pair") and value != params["role"]:
+                raise ValueError("Роли двух серверов уже заданы в мастере каскада")
+            choosing_cascade = context.get("step") == "cascade_type"
+            if (
+                params["transport"] == "hysteria2"
+                and value not in {"normal", "haproxy_entry", "haproxy_exit"}
+                and not choosing_cascade
+            ):
+                raise ValueError("Hysteria2 устанавливается только как обычная нода")
+            values = {"role": value}
+            if value == "normal":
+                values["cascade_address"] = ""
+            if value != params["role"]:
+                values["exit_install_id"] = None
+                values["cascade_routes"] = []
+                if params["role"] in {"exit", "haproxy_exit"}:
+                    values["publish_host"] = value not in {"exit", "haproxy_exit"}
+            if (
+                choosing_cascade
+                and value in {"entry", "exit"}
+                and (params["transport"] == "hysteria2" or value == "exit")
+            ):
+                values.update(transport="vless_tcp_selfsteal", shaping={})
+            if value in {"haproxy_entry", "haproxy_exit"}:
+                values.update(shaping={})
+                if value != params["role"] or choosing_cascade:
+                    values["transport"] = "vless_tcp_selfsteal"
+                if value == "haproxy_exit":
+                    values["publish_host"] = False
+                    if params["client_port"] == 443:
+                        values["client_port"] = 9443
+                else:
+                    values["addons"] = [name for name in params["addons"] if name in {"bbr", "fail2ban", "ufw"}]
+                    values["publish_host"] = True
+                    values.update(exit_ip="", exit_interface="")
+                    if params["role"] != "haproxy_entry":
+                        values.update(squad_uuid=None, exit_install_id=None)
+                    if params["role"] == "haproxy_exit":
+                        values["client_port"] = 443
+            elif params["role"] in {"haproxy_entry", "haproxy_exit"}:
+                values.update(haproxy_sources=[], exit_install_id=None, publish_host=value != "exit")
+            job = await _save(job, owner, values, state)
+            if context.get("step") in {"type", "cascade_type"} and job["status"] == "draft" and not editing:
+                return await _step(callback, state, job, "1")
+            return await _step(callback, state, job, "2" if value in {"haproxy_entry", "haproxy_exit"} else "cascade")
         if action == "probe":
             result = await jobs.probe_host(job_id, owner, **({"params": params} if editing else {}))
             if not result.get("fingerprint"):
@@ -1178,7 +2777,9 @@ async def installer_action(callback: CallbackQuery, callback_data: InstallCallba
                 if result.get("authenticated")
                 else "Укажите пароль или приватный ключ. Подключение будет проверено при установке; его также можно проверить этой кнопкой."
             )
-            return await _send(callback, "<b>Проверка подключения</b>\n" + escape(text), builder, state=state)
+            return await _send(
+                callback, "<b>Проверка SSH и готовности сервера</b>\n" + escape(text), builder, state=state
+            )
         if action == "resetfp":
             result = await jobs.inspect_host_key(job_id, owner, params=params)
             fingerprint = result.get("fingerprint")
@@ -1262,63 +2863,254 @@ async def installer_action(callback: CallbackQuery, callback_data: InstallCallba
                 builder,
                 state=state,
             )
-        if action in {"squads", "exits"}:
+        if action in {"routes", "routepage", "route", "routefield", "routedel", "routeadd"}:
+            if params["role"] not in {"entry", "haproxy_entry"} or job["status"] not in SETTINGS_EDIT_STATUSES:
+                raise ValueError("Выходы можно менять у остановленного входного сервера каскада")
+            if not editing and job["status"] != "draft":
+                await _clear_input(state)
+                await state.update_data(edit_mode=True, edit_job=job_id, pending_params=params)
+                editing = True
+            if action in {"routes", "routepage"}:
+                if action == "routepage":
+                    if not value.isdecimal():
+                        raise ValueError("Неизвестная страница направлений")
+                    await state.update_data(routes_page=int(value))
+                return await _step(callback, state, job, "routes")
+            routes = params.get("cascade_routes") or []
+            if action == "routeadd":
+                if not (params["exit_install_id"] or job.get("cascade_pair")):
+                    return await _step(callback, state, job, "3")
+                if params["transport"].startswith("cdn_"):
+                    raise ValueError("Несколько выходов доступны для прямых транспортов каскада; сначала смените CDN")
+                if params["role"] == "haproxy_entry" and not (
+                    params["squad_uuid"] or (job.get("haproxy") or {}).get("squad_uuid")
+                ):
+                    raise ValueError("Сначала выберите клиентский сквад основного выхода HAProxy")
+            else:
+                index_text, _, code = value.partition(":")
+                if not index_text.isdecimal() or int(index_text) >= len(routes):
+                    raise ValueError("Направление изменилось. Откройте список стран заново")
+                index = int(index_text)
+                route = routes[index]
+                if action != "route" and context.get("route_exit_id") != route["exit_install_id"]:
+                    raise ValueError("Сначала откройте нужную страну в списке выходов")
+                if action == "routedel":
+                    job = await _save(job, owner, {"cascade_routes": routes[:index] + routes[index + 1 :]}, state)
+                    return await _step(callback, state, job, "routes")
+                await _reset_input(state, job_id=job_id, step="routes", route_exit_id=route["exit_install_id"])
+                if action == "routefield":
+                    if code not in {"cp", "hr"}:
+                        raise ValueError("Неизвестная настройка страны")
+                    return await _prompt(callback, state, job, code)
+                target = _params(await jobs.get_job(route["exit_install_id"], owner))
+                builder = InlineKeyboardBuilder()
+                _button(builder, "Название хоста", "routefield", job_id, f"{index}:hr")
+                _button(builder, "Порт на входе", "routefield", job_id, f"{index}:cp")
+                _button(builder, "Убрать направление", "routedel", job_id, str(index))
+                _button(builder, "← Выходы и страны", "step", job_id, "routes")
+                return await _send(
+                    callback,
+                    "<b>Направление каскада</b>\n"
+                    f"Хост: {_copyable(route['host_remark'])}\n"
+                    f"Вход: {_copyable(params['address'])}:{route['client_port']}\n"
+                    f"Выход: {_copyable(target['name'])} · {_copyable(target['address'])}\n\n"
+                    "Название хоста будет видно клиентам в подписке.",
+                    builder,
+                    state=state,
+                )
+        if action in {"squads", "exits", "routeadd"}:
             builder = InlineKeyboardBuilder()
             if action == "squads":
+                if params["role"] == "haproxy_entry":
+                    raise ValueError("Вход HAProxy наследует сквад выбранного выхода")
+                if job.get("extra_exit_for"):
+                    raise ValueError("Клиентский сквад этого выхода наследуется от входа каскада")
                 options = (await jobs.list_panel_options(params["panel_ref"])).get("squads") or []
                 options = [{"id": item["uuid"], "name": item.get("name") or item["uuid"]} for item in options]
             else:
+                if params["role"] == "haproxy_entry" and not params["address"]:
+                    raise ValueError(
+                        "Сначала укажите IP входного сервера на шаге «Сервер», затем выберите выход каскада"
+                    )
+                if job.get("cascade_pair") and action == "exits":
+                    raise ValueError("Нода 2 уже задана в мастере каскада; откройте её настройки")
+                selected_ids = {route["exit_install_id"] for route in params.get("cascade_routes") or []}
+                if action == "routeadd":
+                    selected_ids.add(params["exit_install_id"] or (job.get("cascade_pair") or {}).get("exit_id"))
+                squad_uuid = params["squad_uuid"] or (job.get("haproxy") or {}).get("squad_uuid")
                 options = [
-                    {"id": item["id"], "name": _params(item)["name"]}
-                    for item in await jobs.list_jobs(owner)
+                    {
+                        "id": item["id"],
+                        "name": _params(item)["host_remark"] or _params(item)["name"],
+                        "address": _params(item)["cascade_address"] or _params(item)["address"],
+                        "port": _params(item)["client_port"],
+                        "squad_uuid": _params(item)["squad_uuid"],
+                    }
+                    for item in await jobs.list_jobs(owner, exits_only=True)
                     if item["status"] in {"succeeded", "warning"}
-                    and _params(item)["role"] == "exit"
+                    and _params(item)["role"] == ("haproxy_exit" if params["role"] == "haproxy_entry" else "exit")
                     and item["id"] != job_id
+                    and item["id"] not in selected_ids
+                    and _params(item)["address"] != params["address"]
+                    and (_params(item)["cascade_address"] or _params(item)["address"])
+                    != (params["cascade_address"] or params["address"])
+                    and _params(item)["panel_ref"] == params["panel_ref"]
+                    and (
+                        not params["cascade_address"]
+                        and params["role"] != "haproxy_entry"
+                        or ipaddress.ip_address(params["cascade_address"] or params["address"]).version
+                        == ipaddress.ip_address(_params(item)["cascade_address"] or _params(item)["address"]).version
+                    )
+                    and (params["role"] != "haproxy_entry" or _params(item)["squad_uuid"])
+                    and (
+                        action != "routeadd"
+                        or params["role"] != "haproxy_entry"
+                        or _params(item)["squad_uuid"] == squad_uuid
+                    )
+                    and (
+                        params["role"] != "haproxy_entry"
+                        or any(
+                            ipaddress.ip_address(params["cascade_address"] or params["address"])
+                            in ipaddress.ip_network(source)
+                            for source in _params(item)["haproxy_sources"]
+                        )
+                    )
                 ]
+            if created_exit_to_connect:
+                option = next((option for option in options if option["id"] == created_exit_to_connect), None)
+                if option is None:
+                    raise ValueError(
+                        "Созданная выходная нода несовместима с входом: проверьте панель, сквад, версии IP и доступ с IP входа"
+                    )
+                await _reset_input(state, job_id=job_id, step="routes")
+                route = _new_cascade_route(params, option)
+                job = await _save(job, owner, {"cascade_routes": [*(params.get("cascade_routes") or []), route]}, state)
+                await _changes_screen(callback, state, job, owner)
+                latest = await state.get_data()
+                await state.update_data(
+                    extra_parent_context={
+                        "job_id": job_id,
+                        "base_params": stored_params,
+                        "pending_params": latest["pending_params"],
+                    }
+                )
+                return
+            option_step = (
+                "routes"
+                if action == "routeadd"
+                else "cascade_target"
+                if action == "exits" and context.get("step") == "cascade_target"
+                else "3"
+                if action == "squads" or params["role"] == "haproxy_entry" or context.get("step") == "3"
+                else "cascade"
+            )
             await _reset_input(
                 state,
                 job_id=job_id,
-                step="3" if action == "squads" else "cascade",
+                step=option_step,
                 options=options,
                 option_kind=action,
+                route_exit_id=None,
             )
             for index, option in enumerate(options):
                 _button(builder, option["name"], "pick", job_id, str(index))
-            if action == "squads":
+            if action == "squads" and params["role"] != "haproxy_exit":
                 _button(builder, "Без сквада", "pick", job_id, "none")
-            _button(builder, "← Назад", "step", job_id, "3" if action == "squads" else "cascade")
+            if action == "exits" and params["role"] == "haproxy_entry" and job["status"] == "draft" and not editing:
+                _button(builder, "Установить новую ноду 2", "newexit", job_id)
+            if action == "routeadd" and params["role"] == "haproxy_entry" and job["status"] != "draft":
+                _button(builder, "Новая выходная нода", "newrouteexit", job_id)
+            if (
+                action == "exits"
+                and params["role"] == "entry"
+                and job["status"] == "draft"
+                and not editing
+                and not options
+            ):
+                _button(builder, "Создать выход VLESS", "new", job_id, "vless_exit")
+            _button(builder, "← Назад", "step", job_id, option_step)
             return await _send(
                 callback,
                 "<b>Выберите сквад</b>\nБез сквада инбаунд не появится в клиентских подписках."
                 if action == "squads"
-                else "<b>Выберите установленную выходную ноду</b>",
+                else "<b>Добавить страну к общему входу</b>\n"
+                + (
+                    "Выберите установленный выход. Для него будут добавлены отдельный порт входа и хост в панели."
+                    if options
+                    else "Нет совместимых свободных выходов. Проверьте панель, версии IP входа и выхода и доступ с IP входа; для HAProxy нужен также тот же клиентский сквад."
+                )
+                if action == "routeadd"
+                else "<b>Выберите установленный выход HAProxy</b>\n"
+                + (
+                    "Показаны совместимые выходы этой панели: та же версия IP связи, разрешённый IP входа и выбранный клиентский сквад."
+                    if options
+                    else "Нет совместимых выходов. Проверьте панель, версии IP входа и выхода и доступ с IP входа в настройках выхода. Можно установить новую ноду 2."
+                )
+                if params["role"] == "haproxy_entry"
+                else "<b>Выберите установленную выходную ноду</b>"
+                + (
+                    "\nГотовых выходов VLESS этой панели нет. Создайте выход, затем вернитесь к сохранённому входу "
+                    "и выберите его. Данные входного сервера сохранятся."
+                    if not options
+                    else ""
+                ),
                 builder,
                 state=state,
             )
         if action == "pick":
             data = await state.get_data()
             options = data.get("options") or []
-            if data.get("job_id") != job_id or data.get("option_kind") not in {"squads", "exits"}:
+            if data.get("job_id") != job_id or data.get("option_kind") not in {"squads", "exits", "routeadd"}:
                 raise ValueError("Выбор устарел")
             if value == "none" and data["option_kind"] == "squads":
+                if params["role"] == "haproxy_exit":
+                    raise ValueError("Для выхода HAProxy требуется клиентский сквад")
                 selected = None
             elif value.isdecimal() and int(value) < len(options):
                 selected = options[int(value)]["id"]
             else:
                 raise ValueError("Выбор устарел")
-            job = await _save(
-                job, owner, {"squad_uuid" if data["option_kind"] == "squads" else "exit_install_id": selected}, state
-            )
+            if data["option_kind"] == "squads" and job.get("extra_exit_for"):
+                parent = await jobs.get_job(job["extra_exit_for"], owner)
+                if selected != _params(parent)["squad_uuid"]:
+                    raise ValueError("Клиентский сквад этого выхода должен совпадать со сквадом входа каскада")
+            if data["option_kind"] == "routeadd":
+                if params["role"] not in {"entry", "haproxy_entry"} or (job["status"] != "draft" and not editing):
+                    raise ValueError("Откройте настройки стран заново")
+                routes = params.get("cascade_routes") or []
+                option = options[int(value)]
+                route = _new_cascade_route(params, option)
+                job = await _save(job, owner, {"cascade_routes": [*routes, route]}, state)
+                return await _step(callback, state, job, "routes")
+            values = {"squad_uuid" if data["option_kind"] == "squads" else "exit_install_id": selected}
+            if data["option_kind"] == "exits" and params["role"] == "haproxy_entry":
+                option = options[int(value)]
+                values["squad_uuid"] = option["squad_uuid"]
+                await state.update_data(exit_label={"job_id": job_id, "exit_install_id": selected, **option})
+            job = await _save(job, owner, values, state)
             if data["option_kind"] == "squads":
                 await state.update_data(
                     squad_label={"job_id": job_id, "uuid": selected, "name": options[int(value)]["name"]}
                     if selected
                     else None
                 )
-            return await _step(callback, state, job, "3" if data["option_kind"] == "squads" else "cascade")
+            return await _step(
+                callback,
+                state,
+                job,
+                "2"
+                if data.get("step") == "cascade_target"
+                else "3"
+                if data["option_kind"] == "squads" or params["role"] in {"entry", "haproxy_entry"}
+                else "cascade",
+            )
         if action == "add":
             if value == "shape":
-                if params["transport"].startswith("cdn_") or params["role"] == "exit":
+                if (
+                    params["transport"].startswith("cdn_")
+                    or params["transport"] == "hysteria2"
+                    or params["role"] in {"exit", "haproxy_entry", "haproxy_exit"}
+                ):
                     raise ValueError("Шейпинг недоступен для этого транспорта или роли")
                 shaping = params["shaping"]
                 enabled = bool(shaping.get("enabled", bool(shaping)))
@@ -1326,6 +3118,8 @@ async def installer_action(callback: CallbackQuery, callback_data: InstallCallba
                 return await _step(callback, state, job, "4")
             if value not in ADDONS:
                 raise ValueError("Неизвестное дополнение")
+            if params["role"] == "haproxy_entry" and value not in {"bbr", "fail2ban", "ufw"}:
+                raise ValueError("На входе HAProxy доступны только BBR, fail2ban и UFW")
             addons = list(params["addons"])
             addons.remove(value) if value in addons else addons.append(value)
             job = await _save(job, owner, {"addons": addons}, state)
@@ -1350,6 +3144,8 @@ async def installer_action(callback: CallbackQuery, callback_data: InstallCallba
             field = {"host": "publish_host", "replace": "replace_existing"}.get(value)
             if not field:
                 raise ValueError("Неизвестный переключатель")
+            if field == "publish_host" and params["role"] == "haproxy_exit":
+                raise ValueError("Хост создаётся на входе HAProxy")
             job = await _save(job, owner, {field: not params[field]}, state)
             return await _step(callback, state, job, "3" if value == "host" else "advanced")
         if action == "site":
@@ -1384,20 +3180,60 @@ async def installer_action(callback: CallbackQuery, callback_data: InstallCallba
         if action == "summary":
             if editing:
                 return await _changes_screen(callback, state, job, owner)
+            if job["status"] != "draft" and (job.get("extra_exit_attachment") or {}).get("status") == "planned":
+                return await _attachment_summary(callback, state, job)
+            pair = job.get("cascade_pair") or {}
+            if pair.get("exit_id") == job_id:
+                job = await _effective_job(await jobs.get_job(pair["entry_id"], owner), state)
+                job_id, params = job["id"], _params(job)
+            target = job.get("cascade_exit")
+            if target:
+                for step in BASIC_STEPS:
+                    if await _missing_input(callback, state, target, step):
+                        return
+                InstallSpec.from_dict(_params(target))
             for step in BASIC_STEPS:
                 if await _missing_input(callback, state, job, step):
                     return
+            if target:
+                params = {**params, "exit_install_id": target["id"], "squad_uuid": _params(target)["squad_uuid"]}
             InstallSpec.from_dict(params)
             builder = InlineKeyboardBuilder()
-            _button(builder, "Установить ноду", "start", job_id)
+            _button(
+                builder,
+                "Установить и подключить выход"
+                if job.get("extra_exit_attachment")
+                else "Установить каскад"
+                if target
+                else "Установить ноду",
+                "start",
+                job_id,
+                (job.get("extra_exit_attachment") or {}).get("token", ""),
+            )
             _button(builder, "← Изменить параметры", "step", job_id, "4")
             _button(builder, "Сквад и хост", "step", job_id, "3")
+            if target:
+                _button(builder, "Нода 2 — выход", "step", target["id"], "2")
             await _clear_input(state)
-            return await _send(callback, _summary(job), builder, state=state)
+            text = _summary({**job, "params": params})
+            if target:
+                text = (
+                    "<b>Проверьте каскад: нода 1 → нода 2</b>\n\n"
+                    + text
+                    + "\n\n"
+                    + _summary(target)
+                    + "\n\nБот подготовит выход, затем настроит вход и свяжет оба сервера."
+                )
+            return await _send(callback, text, builder, state=state)
         if action == "start":
             if editing:
                 raise ValueError("Для применения настроек сначала нажмите «Показать изменения»")
-            job = await jobs.start_job(job_id, owner, message_id=callback.message.message_id)
+            job = await jobs.start_job(
+                job_id,
+                owner,
+                message_id=callback.message.message_id,
+                **({"attachment_token": value} if job.get("extra_exit_attachment") else {}),
+            )
             return await _job_screen(callback, state, job)
         if action == "retry":
             if (
@@ -1420,39 +3256,90 @@ async def installer_action(callback: CallbackQuery, callback_data: InstallCallba
             if not result.get("token"):
                 raise ValueError("Не удалось подготовить удаление. Обновите карточку и повторите попытку")
             has_panel_changes = bool(result.get("has_panel_changes"))
+            can_remove_server = result.get("can_remove_server") is True and not job.get("deletion")
+            allow_panel = (
+                has_panel_changes and job["status"] not in {"succeeded", "warning"} and not job.get("deletion")
+            )
             await _reset_input(
                 state,
                 job_id=job_id,
                 delete_job=job_id,
                 delete_token=result["token"],
                 delete_has_panel_changes=has_panel_changes,
+                delete_can_remove_server=can_remove_server,
+                delete_allowed_modes=[
+                    "record",
+                    *(["panel"] if allow_panel else []),
+                    *(["full"] if can_remove_server else []),
+                ],
             )
             builder = InlineKeyboardBuilder()
             lines = [
                 "<b>Удаление установки</b>",
-                f"Нода: {_copyable(stored_params['name'])}",
-                f"Сервер: {_copyable(stored_params['address'])}",
+                f"Нода: {_copyable(deletion_params['name'])}",
+                f"Сервер: {_copyable(deletion_params['address'])}",
                 "",
             ]
-            if has_panel_changes:
-                lines.extend([
-                    "В Remnawave могли остаться объекты этой установки. Выберите, что удалить:",
-                    "• Только из бота — запись и сохранённые доступы. Объекты панели останутся.",
-                    "• Из бота и панели — также собственные хост, ноду, профиль и технический доступ каскада; инбаунд установки будет убран из сквада. Общие сквады сохранятся.",
-                ])
-                _button(builder, "Только из бота", "delete", job_id, "record")
-                _button(builder, "Из бота и панели", "delete", job_id, "panel")
-            else:
+            lines.append(
+                "Только из бота — удалить запись и сохранённые доступы. Настройки VPS, объекты панели и облачные ресурсы останутся в текущем состоянии."
+            )
+            _button(builder, "Только из бота", "delete", job_id, "record")
+            if job.get("deletion"):
                 lines.append(
-                    "В панели нет сохранённых изменений этой установки. Будут удалены запись и сохранённые доступы."
+                    "Для продолжения уже выбранного удаления вернитесь в карточку и нажмите «Повторить удаление»."
                 )
-                _button(builder, "Удалить запись", "delete", job_id, "record")
+            if can_remove_server:
+                lines.append(
+                    "Полное удаление — также удалить созданные установщиком файлы, контейнеры и настройки на VPS, собственные объекты Remnawave, технический доступ каскада и ресурсы CDN. Подключения через эту ноду перестанут работать."
+                )
+                _button(builder, "Полное удаление", "delconfirm", job_id, "full")
+                _button(builder, "Обновить доступы для полного удаления", "delauth", job_id)
+            elif result.get("server_cleanup_error"):
+                lines.append("Полное удаление недоступно: " + escape(str(result["server_cleanup_error"])[:600]))
+            if allow_panel:
+                lines.extend([
+                    "Из бота и панели — удалить запись и собственные хост, ноду, профиль и технический доступ каскада; инбаунд установки будет убран из сквада. VPS и общие сквады сохранятся.",
+                ])
+                _button(builder, "Из бота и панели", "delete", job_id, "panel")
             cloud = (job.get("resources") or {}).get("cdn")
-            if cloud or job.get("retained_resources"):
-                lines.append("CDN остаётся в облаке и может оплачиваться. Сохраните его данные перед удалением записи.")
+            if cloud or job.get("retained_resources") or job.get("has_cloud_resources"):
+                lines.append(
+                    "При полном удалении бот удалит созданные им ресурсы CDN, включая сохранённые прежние ресурсы. В остальных вариантах CDN остаётся в облаке и может оплачиваться."
+                )
                 _button(builder, "Посмотреть ресурсы CDN", "res", job_id)
-            lines.append("Файлы и контейнеры на VPS сохранятся. Восстановить удалённую запись из этого меню нельзя.")
+            lines.append("Восстановить удалённую запись из этого меню нельзя.")
             _button(builder, "← Не удалять", "show", job_id)
+            return await _send(callback, "\n".join(lines), builder, state=state)
+        if action == "delconfirm":
+            if (
+                context.get("delete_job") != job_id
+                or not context.get("delete_token")
+                or value != "full"
+                or context.get("delete_can_remove_server") is not True
+            ):
+                raise ValueError("Подтверждение устарело. Нажмите «Удалить ноду» в карточке заново")
+            await state.update_data(delete_mode="full")
+            builder = InlineKeyboardBuilder()
+            _button(builder, "Подтвердить полное удаление", "delete", job_id, "full")
+            _button(builder, "← Выбрать другой вариант", "delask", job_id)
+            _button(builder, "← Не удалять", "show", job_id)
+            lines = [
+                "<b>Подтверждение полного удаления</b>",
+                f"Нода: {_copyable(deletion_params['name'])}",
+                f"Сервер: {_copyable(deletion_params['address'])}",
+                "",
+                "Будут удалены созданные установщиком файлы, контейнеры и настройки ноды на VPS, её собственные объекты Remnawave, ресурсы CDN, запись и сохранённые доступы из бота. Подключения через ноду перестанут работать.",
+                "Сам VPS, общесистемные пакеты, аккаунт облачного провайдера и общие объекты панели сохранятся.",
+            ]
+            if (
+                (job.get("resources") or {}).get("cdn")
+                or job.get("retained_resources")
+                or job.get("has_cloud_resources")
+            ):
+                lines.append(
+                    "Будут удалены и текущие, и сохранённые прежние ресурсы CDN этой установки. DNS-записи у регистратора домена нужно удалить вручную."
+                )
+            lines.append("Отменить уже выполненные этапы и восстановить запись из этого меню нельзя.")
             return await _send(callback, "\n".join(lines), builder, state=state)
         if action == "stopask":
             builder = InlineKeyboardBuilder()
@@ -1465,7 +3352,7 @@ async def installer_action(callback: CallbackQuery, callback_data: InstallCallba
             _button(builder, "← Назад", "show", job_id)
             return await _send(
                 callback,
-                "Остановить удаление? Уже выполненные изменения в панели сохранятся. Запись останется в боте; удаление можно будет повторить."
+                "Остановить удаление? Уже выполненные изменения на VPS, в панели и облаке сохранятся. Запись останется в боте; удаление можно будет повторить."
                 if job.get("deletion")
                 else "Остановить задачу? Уже созданные ресурсы сохранятся, секреты будут удалены.",
                 builder,
@@ -1477,14 +3364,19 @@ async def installer_action(callback: CallbackQuery, callback_data: InstallCallba
             if (
                 context.get("delete_job") != job_id
                 or not context.get("delete_token")
-                or value not in {"record", "panel"}
+                or value not in context.get("delete_allowed_modes", [])
                 or (value == "panel" and not context.get("delete_has_panel_changes"))
+                or (
+                    value == "full"
+                    and (context.get("delete_can_remove_server") is not True or context.get("delete_mode") != "full")
+                )
             ):
                 raise ValueError("Подтверждение устарело. Нажмите «Удалить запись» в карточке заново")
             result = await jobs.delete_job(
                 job_id,
                 owner,
-                remove_panel=value == "panel",
+                remove_panel=value in {"panel", "full"},
+                remove_server=value == "full",
                 token=context["delete_token"],
                 message_id=callback.message.message_id,
             )
@@ -1542,6 +3434,8 @@ async def installer_action(callback: CallbackQuery, callback_data: InstallCallba
             job = await _save(job, owner, {"addons": [name for name in params["addons"] if name != value]}, state)
             return await _changes_screen(callback, state, job, owner)
         raise ValueError("Действие устарело; откройте список установок")
+    except AccessRecoveryError as error:
+        await _begin_access_recovery(callback, state, error, job_id, action, value)
     except (ValueError, PermissionError, LookupError) as error:
         await _report_error(
             callback,
@@ -1549,7 +3443,8 @@ async def installer_action(callback: CallbackQuery, callback_data: InstallCallba
             str(error),
             job_id,
             host_key_changed=getattr(error, "step", "") == "ssh_host_key",
-            deleting=action in {"delask", "delete"},
+            checking_server=action == "probe",
+            deleting=action in {"delask", "delconfirm", "delete", "bulkask", "bulkdelete"},
         )
     except Exception as error:
         _log_unexpected(error, action, job_id)
@@ -1558,7 +3453,8 @@ async def installer_action(callback: CallbackQuery, callback_data: InstallCallba
             state,
             "Не удалось выполнить действие. Обновите список установок и повторите попытку.",
             job_id,
-            deleting=action in {"delask", "delete"},
+            checking_server=action == "probe",
+            deleting=action in {"delask", "delconfirm", "delete", "bulkask", "bulkdelete"},
         )
 
 
@@ -1572,9 +3468,31 @@ async def installer_input(message: Message, state: FSMContext, session=None):
     secret = await state.get_state() == RemnaInstallState.secret.state
     try:
         job = await _effective_job(await jobs.get_job(job_id, message.from_user.id), state)
-        if job.get("deletion"):
+        deletion_credentials = (
+            job.get("deletion")
+            and data.get("deletion_credentials")
+            and job.get("deletion_requires_credentials")
+            and job.get("can_delete") is True
+            and secret
+            and code in _deletion_secret_codes(job)
+        )
+        deletion_prep_credentials = (
+            not job.get("deletion")
+            and data.get("deletion_prep_job") == job_id
+            and job.get("can_delete") is True
+            and secret
+            and code in _deletion_secret_codes(job)
+        )
+        if job.get("deletion") and not deletion_credentials:
             raise ValueError("Для этой записи уже выбрано удаление. Откройте карточку установки")
+        if data.get("deletion_prep_job") and not deletion_prep_credentials:
+            raise ValueError("Подготовка доступов устарела. Откройте карточку установки")
+        recovery = data.get("access_recovery") or {}
+        if recovery and (recovery.get("job_id") != job_id or not secret or code not in {"pw", "pk", "pp"}):
+            raise ValueError("Запрос восстановления устарел. Откройте нужную ноду заново")
         if message.text in {"/cancel", "/отмена"}:
+            if recovery:
+                return await _finish_access_recovery(message, state, recovery, canceled=True)
             await _clear_input(state)
             return await _job_screen(message, state, job)
         if secret:
@@ -1616,6 +3534,24 @@ async def installer_input(message: Message, state: FSMContext, session=None):
                 secrets.update(ssh_private_key="", ssh_key_passphrase="")
             elif code == "pk":
                 secrets["ssh_password"] = ""
+            if recovery:
+                if code == "pk":
+                    envelope = await jobs.prepare_recovery_key(job_id, message.from_user.id, private_key=text)
+                    recovery = {**recovery, "credential_kind": "pk", "credential_envelope": envelope}
+                    await state.update_data(access_recovery=recovery)
+                    return await _access_recovery_prompt(message, state, job, "pp")
+                if code == "pw":
+                    recovery = {key: value for key, value in recovery.items() if key != "credential_envelope"}
+                    recovery["credential_kind"] = "pw"
+                    await state.update_data(access_recovery=recovery)
+                if code == "pp" and not recovery.get("credential_envelope"):
+                    raise ValueError("Сначала отправьте приватный ключ для входа")
+                options = {"credential_envelope": recovery["credential_envelope"]} if code == "pp" else {}
+                await jobs.recover_access(job_id, message.from_user.id, secrets_patch=secrets, **options)
+                return await _finish_access_recovery(message, state, recovery)
+            if deletion_credentials or deletion_prep_credentials:
+                job = await jobs.update_deletion_credentials(job_id, message.from_user.id, secrets_patch=secrets)
+                return await _job_screen(message, state, job)
             await jobs.update_draft(job_id, message.from_user.id, secrets=secrets)
             await state.update_data(preview_token=None)
             job = await jobs.get_job(job_id, message.from_user.id)
@@ -1631,7 +3567,7 @@ async def installer_input(message: Message, state: FSMContext, session=None):
             if code == "pw" and data.get("step") == "1":
                 if not _params(job)["address"]:
                     return await _server_input(message, state, job, "ip")
-                return await _step(message, state, job, "2")
+                return await _after_server_access(message, state, job)
             return await _step(
                 message,
                 state,
@@ -1649,6 +3585,21 @@ async def installer_input(message: Message, state: FSMContext, session=None):
         if not message.text:
             raise ValueError("Отправьте значение текстом")
         value = _parse_value(code, message.text)
+        if code == "ca" and data.get("step") in {"cascade_entry_address", "cascade_exit_address"}:
+            return await _save_cascade_transit(message, state, job, value)
+        if data.get("step") == "routes" and data.get("route_exit_id") and code in {"cp", "hr"}:
+            params = _params(job)
+            routes = params.get("cascade_routes") or []
+            if not any(route["exit_install_id"] == data["route_exit_id"] for route in routes):
+                raise ValueError("Направление изменилось. Откройте список стран заново")
+            if code == "hr" and not value:
+                raise ValueError("Введите название хоста страны")
+            updated = [
+                {**route, FIELDS[code][0]: value} if route["exit_install_id"] == data["route_exit_id"] else route
+                for route in routes
+            ]
+            job = await _save(job, message.from_user.id, {"cascade_routes": updated}, state)
+            return await _step(message, state, job, "routes")
         if code in SHAPING_FIELDS:
             shaping = dict(data.get("shaping") or _params(job)["shaping"])
             shaping[SHAPING_FIELDS[code][0]] = value
@@ -1663,16 +3614,43 @@ async def installer_input(message: Message, state: FSMContext, session=None):
             if code in {"fd", "vp"}
             else {FIELDS[code][0]: value}
         )
+        if _params(job)["transport"] == "cdn_yandex_v2" and code in {"dm", "cd"}:
+            values = {"domain": value, "cdn_domain": value}
         job = await _save(job, message.from_user.id, values, state)
         if code == "vp" and data.get("vk_auth_setup"):
             return await _vk_auth_setup(message, state, job)
         if code == "ip" and data.get("step") == "1" and job["status"] == "draft" and not data.get("edit_mode"):
-            return await _server_input(message, state, job, "pw")
+            return await _server_input(message, state, job, "us" if _haproxy_draft(job, data) else "pw")
+        if code in {"us", "sp"} and data.get("step") == "1" and _haproxy_draft(job, data):
+            return await _server_input(message, state, job, "sp" if code == "us" else "pw")
         return await _step(message, state, job, data.get("step", "1"))
-    except (ValueError, PermissionError, LookupError) as error:
-        await _report_error(
-            message, state, str(error), job_id, host_key_changed=getattr(error, "step", "") == "ssh_host_key"
+    except AccessRecoveryError as error:
+        recovery = (await state.get_data()).get("access_recovery") or {}
+        await _begin_access_recovery(
+            message,
+            state,
+            error,
+            recovery.get("source_job_id", job_id),
+            recovery.get("action", "input"),
+            recovery.get("value", ""),
         )
+    except (ValueError, PermissionError, LookupError) as error:
+        recovery = (await state.get_data()).get("access_recovery") or {}
+        if recovery.get("job_id") == job_id:
+            notice = str(error)
+            if getattr(error, "ssh_authenticated", False):
+                return await _access_recovery_blocked(
+                    message, state, await jobs.get_job(job_id, message.from_user.id), notice
+                )
+            if getattr(error, "step", "") == "ssh_host_key":
+                notice = "Ключ самого SSH-сервера не совпал с сохранённым. Проверьте сервер и его отпечаток в консоли VPS; автоматически заменять подтверждённый ключ нельзя."
+            await _access_recovery_prompt(
+                message, state, await jobs.get_job(job_id, message.from_user.id), code, notice
+            )
+        else:
+            await _report_error(
+                message, state, str(error), job_id, host_key_changed=getattr(error, "step", "") == "ssh_host_key"
+            )
     except Exception as error:
         _log_unexpected(error, "input", job_id)
         await _report_error(

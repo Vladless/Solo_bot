@@ -1,8 +1,5 @@
 import asyncio
-import os
 import ssl
-import subprocess
-import tempfile
 import time
 
 import aiohttp
@@ -12,37 +9,32 @@ from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 from aiogram.utils.keyboard import InlineKeyboardBuilder
-from cryptography.hazmat.primitives.serialization import (
-    Encoding,
-    NoEncryption,
-    PrivateFormat,
-    pkcs12,
-)
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.bootstrap import PAYMENTS_CONFIG
 from database import register_pending_payment
 from database.access.resolution import TelegramId
 from database.payments import resolve_payment_creation_owner
-from services.payments.checkout_snapshot import capture_payment_checkout
 from database.users import get_user_language as _get_user_language
 from handlers.payments.keyboards import (
-    balance_fallback_kb,
     build_amounts_keyboard,
     parse_amount_from_callback,
     pay_keyboard,
     payment_options_for_user,
+    reject_payment_amount,
 )
 from handlers.utils import edit_or_send_message
 from logger import logger
+from services.payments.checkout_snapshot import capture_payment_checkout
 from services.payments.currency_rates import format_for_user
+from services.payments.limits import payment_limit_error
+from services.payments.overpay.client import _build_ssl_context
 from services.payments.owner_refs import payment_owner_token
 from services.payments.payment_links import register_payment_creator
 from settings.buttons import BACK, OVERPAY_CARDS, OVERPAY_SBP, PAY_2
 from settings.config import (
     OVERPAY_API_URL,
     OVERPAY_CARDS_TERMINAL_ID,
-    OVERPAY_CERT_PASSWORD,
     OVERPAY_CERT_PATH,
     OVERPAY_LIVETIME_MINUTES,
     OVERPAY_PASSWORD,
@@ -61,10 +53,6 @@ from settings.texts import (
 
 
 router = Router()
-
-OVERPAY_MIN_AMOUNT = 10
-
-_ssl_context: ssl.SSLContext | None = None
 
 
 class ReplenishBalanceOverpay(StatesGroup):
@@ -104,103 +92,6 @@ def _overpay_credentials_ok() -> bool:
         and bool((OVERPAY_PASSWORD or "").strip())
         and bool((OVERPAY_CERT_PATH or "").strip())
     )
-
-
-def _resolve_cert_path(path: str) -> str:
-    if os.path.isabs(path):
-        return path
-    base_dir = os.path.dirname(os.path.abspath(__file__))
-    project_root = os.path.abspath(os.path.join(base_dir, "..", "..", ".."))
-    return os.path.join(project_root, path)
-
-
-def _pem_from_cryptography(p12_data: bytes, password: bytes | None) -> bytes | None:
-    """Преобразует PKCS12 в PEM через cryptography."""
-    private_key, certificate, additional = pkcs12.load_key_and_certificates(p12_data, password)
-    if private_key is None or certificate is None:
-        logger.error("[Overpay] В .p12 нет приватного ключа или сертификата")
-        return None
-    bundle = certificate.public_bytes(Encoding.PEM)
-    for ca_cert in additional or []:
-        bundle += ca_cert.public_bytes(Encoding.PEM)
-    bundle += private_key.private_bytes(Encoding.PEM, PrivateFormat.PKCS8, NoEncryption())
-    return bundle
-
-
-def _pem_from_openssl(path: str, password: str) -> bytes | None:
-    """Преобразует PKCS12 в PEM через OpenSSL."""
-    env = {**os.environ, "OVERPAY_P12_PASS": password}
-    for extra in (["-legacy"], []):
-        try:
-            result = subprocess.run(
-                ["openssl", "pkcs12", "-in", path, "-nodes", "-passin", "env:OVERPAY_P12_PASS", *extra],
-                capture_output=True,
-                timeout=20,
-                env=env,
-                check=False,
-            )
-        except (OSError, subprocess.SubprocessError) as error:
-            logger.warning(f"[Overpay] openssl недоступен: {error}")
-            return None
-        if result.returncode == 0 and b"BEGIN" in result.stdout:
-            logger.info("[Overpay] Сертификат разобран через openssl{}".format(" -legacy" if extra else ""))
-            return result.stdout
-    logger.error("[Overpay] openssl тоже не смог разобрать .p12")
-    return None
-
-
-def _build_ssl_context() -> ssl.SSLContext | None:
-    global _ssl_context
-    if _ssl_context is not None:
-        return _ssl_context
-
-    cert_path = (OVERPAY_CERT_PATH or "").strip()
-    if not cert_path:
-        logger.error("[Overpay] OVERPAY_CERT_PATH не задан")
-        return None
-
-    resolved = _resolve_cert_path(cert_path)
-    if not os.path.isfile(resolved):
-        logger.error(f"[Overpay] Файл сертификата не найден: {resolved}")
-        return None
-
-    try:
-        with open(resolved, "rb") as cert_file:
-            p12_data = cert_file.read()
-
-        raw_password = OVERPAY_CERT_PASSWORD or ""
-        password = raw_password.encode("utf-8") or None
-
-        try:
-            pem_bundle = _pem_from_cryptography(p12_data, password)
-        except Exception as error:
-            logger.warning(f"[Overpay] Штатный разбор .p12 не удался ({error}), пробую openssl")
-            pem_bundle = None
-
-        if pem_bundle is None:
-            pem_bundle = _pem_from_openssl(resolved, raw_password)
-        if pem_bundle is None:
-            return None
-
-        context = ssl.create_default_context()
-        tmp = tempfile.NamedTemporaryFile(delete=False, suffix=".pem")
-        try:
-            tmp.write(pem_bundle)
-            tmp.flush()
-            tmp.close()
-            context.load_cert_chain(tmp.name)
-        finally:
-            try:
-                os.unlink(tmp.name)
-            except OSError:
-                pass
-
-        _ssl_context = context
-        logger.info("[Overpay] SSL-контекст с клиентским сертификатом успешно построен")
-        return context
-    except Exception as e:
-        logger.error(f"[Overpay] Не удалось загрузить сертификат .p12: {e}")
-        return None
 
 
 def _base_url() -> str:
@@ -264,17 +155,17 @@ async def process_callback_pay_overpay(
         )
 
 
-@router.callback_query(F.data == "pay_overpay_cards")
+@router.callback_query(F.data == "pay_overpay_cards", flags={"balance_topup": "checkout"})
 async def _pay_overpay_cards(cb: types.CallbackQuery, state: FSMContext, session: AsyncSession):
     await process_callback_pay_overpay(cb, state, session, "cards")
 
 
-@router.callback_query(F.data == "pay_overpay_sbp")
+@router.callback_query(F.data == "pay_overpay_sbp", flags={"balance_topup": "checkout"})
 async def _pay_overpay_sbp(cb: types.CallbackQuery, state: FSMContext, session: AsyncSession):
     await process_callback_pay_overpay(cb, state, session, "sbp")
 
 
-@router.callback_query(F.data.startswith("overpay_custom_amount|"))
+@router.callback_query(F.data.startswith("overpay_custom_amount|"), flags={"balance_topup": True})
 async def process_custom_amount_button(callback_query: types.CallbackQuery, state: FSMContext, session: AsyncSession):
     method_name = callback_query.data.split("|")[1]
     method = OVERPAY_METHODS.get(method_name)
@@ -294,7 +185,7 @@ async def process_custom_amount_button(callback_query: types.CallbackQuery, stat
     await state.set_state(ReplenishBalanceOverpay.entering_custom_amount)
 
 
-@router.message(ReplenishBalanceOverpay.entering_custom_amount)
+@router.message(ReplenishBalanceOverpay.entering_custom_amount, flags={"balance_topup": True})
 async def handle_custom_amount_input(message: types.Message, state: FSMContext, session: AsyncSession):
     data = await state.get_data()
     method_name = data.get("overpay_method")
@@ -312,13 +203,6 @@ async def handle_custom_amount_input(message: types.Message, state: FSMContext, 
         user_amount = int(message.text.strip())
         if user_amount <= 0:
             raise ValueError
-        if user_amount < OVERPAY_MIN_AMOUNT:
-            await edit_or_send_message(
-                target_message=message,
-                text=f"❌ Минимальная сумма для оплаты — {OVERPAY_MIN_AMOUNT}₽.",
-                reply_markup=balance_fallback_kb(),
-            )
-            return
     except Exception:
         await edit_or_send_message(
             target_message=message,
@@ -327,6 +211,8 @@ async def handle_custom_amount_input(message: types.Message, state: FSMContext, 
         )
         return
 
+    if await reject_payment_amount(message, method["provider_key"], user_amount):
+        return
     await state.update_data(amount=user_amount)
     result = await generate_overpay_payment_link(user_amount, TelegramId(message.from_user.id), method, session)
     if not result:
@@ -351,7 +237,7 @@ async def handle_custom_amount_input(message: types.Message, state: FSMContext, 
 
 
 @router.callback_query(
-    F.data.startswith("overpay_cards_amount|") | F.data.startswith("overpay_sbp_amount|")
+    F.data.startswith("overpay_cards_amount|") | F.data.startswith("overpay_sbp_amount|"), flags={"balance_topup": True}
 )
 async def process_amount_selection(callback_query: types.CallbackQuery, state: FSMContext, session: AsyncSession):
     prefixes = ["overpay_cards", "overpay_sbp"]
@@ -378,12 +264,7 @@ async def process_amount_selection(callback_query: types.CallbackQuery, state: F
         )
         return
 
-    if amount < OVERPAY_MIN_AMOUNT:
-        await edit_or_send_message(
-            target_message=callback_query.message,
-            text=f"❌ Минимальная сумма для оплаты — {OVERPAY_MIN_AMOUNT}₽.",
-            reply_markup=balance_fallback_kb(),
-        )
+    if await reject_payment_amount(callback_query.message, method["provider_key"], amount):
         return
 
     await state.update_data(amount=amount)
@@ -628,7 +509,9 @@ async def get_overpay_order(order_id: str) -> dict | None:
             async with http_session.get(url, headers=headers) as resp:
                 if resp.status != 200:
                     text = await resp.text()
-                    logger.error(f"[Overpay] Не удалось получить заказ {order_id}: status={resp.status}, body={text[:300]}")
+                    logger.error(
+                        f"[Overpay] Не удалось получить заказ {order_id}: status={resp.status}, body={text[:300]}"
+                    )
                     return None
                 resp_json = await resp.json(content_type=None)
                 orders = resp_json.get("orders")
@@ -661,8 +544,8 @@ def _create_link_factory(method_name: str):
             raise ValueError("Способ оплаты Overpay недоступен")
 
         amount_int = int(amount)
-        if amount_int < OVERPAY_MIN_AMOUNT:
-            raise ValueError(f"Минимальная сумма — {OVERPAY_MIN_AMOUNT}₽")
+        if error := payment_limit_error(method["provider_key"], amount):
+            raise ValueError(error)
 
         result = await generate_overpay_payment_link(
             amount_int,

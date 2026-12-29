@@ -19,14 +19,17 @@ from database.kassa2328 import load_order
 from database.keys import get_key_by_email, get_key_by_server
 from database.payments import resolve_payment_creation_owner
 from database.temporary_data import get_temporary_data
-from handlers.keys.view.payload import build_key_view_message, send_key_info
+from handlers.keys.view.payload import build_key_view_message
 from handlers.notifications.webapp_only import webapp_only_markup
+from handlers.payments.cashback_display import gift_cashback_receipt
+from handlers.payments.completion import notify_completed_addons, notify_completed_checkout
 from handlers.payments.constants import ALLOWED_TEMP_PAYMENT_STATES
 from handlers.payments.keyboards import (
     back_keyboard,
     build_amounts_keyboard,
     parse_amount_from_callback,
     payment_options_for_user,
+    reject_payment_amount,
 )
 from handlers.utils import edit_or_send_message
 from logger import logger
@@ -136,6 +139,8 @@ async def _show_invoice(
     )
     if not isinstance(message, Message):
         return False
+    if await reject_payment_amount(message, "KASSA2328", amount):
+        return False
     order_id = None
     expected_state = await state.get_state() if state is not None else None
     request_id = uuid4().hex
@@ -191,7 +196,7 @@ async def _show_invoice(
         return False
 
 
-@router.callback_query(F.data.in_({"pay_2328", "k2328_back"}))
+@router.callback_query(F.data.in_({"pay_2328", "k2328_back"}), flags={"balance_topup": "checkout"})
 async def pay_2328_start(callback: CallbackQuery, state: FSMContext, session: AsyncSession) -> None:
     """Открывает выбор суммы пополнения через 2328."""
     if not await _available_for(callback):
@@ -221,7 +226,7 @@ async def pay_2328_start(callback: CallbackQuery, state: FSMContext, session: As
     )
 
 
-@router.callback_query(F.data.startswith("k2328_amount|"))
+@router.callback_query(F.data.startswith("k2328_amount|"), flags={"balance_topup": True})
 async def pay_2328_amount(callback: CallbackQuery, state: FSMContext, session: AsyncSession) -> None:
     """Создаёт счёт для выбранной рублёвой суммы."""
     if not await _available_for(callback):
@@ -236,7 +241,7 @@ async def pay_2328_amount(callback: CallbackQuery, state: FSMContext, session: A
     await _show_invoice(callback, session, amount, state=state)
 
 
-@router.callback_query(F.data == "k2328_custom")
+@router.callback_query(F.data == "k2328_custom", flags={"balance_topup": True})
 async def custom_amount(callback: CallbackQuery, state: FSMContext) -> None:
     """Предлагает ввести сумму в валюте счёта."""
     if not await _available_for(callback):
@@ -261,7 +266,7 @@ async def custom_amount(callback: CallbackQuery, state: FSMContext) -> None:
     )
 
 
-@router.message(Replenish2328State.entering_custom_amount)
+@router.message(Replenish2328State.entering_custom_amount, flags={"balance_topup": True})
 async def custom_amount_input(message: Message, state: FSMContext, session: AsyncSession) -> None:
     """Переводит введённую сумму в рубли и создаёт счёт."""
     if not await _available_for(message):
@@ -354,7 +359,7 @@ async def handle_custom_amount_input_kassa2328(event: CallbackQuery, session: As
 
 
 async def notify_checkout_completed(session: AsyncSession, owner: int, intent: dict, result: dict) -> None:
-    """Показывает подписку или ссылку уже оплаченного подарка."""
+    """Показывает результат оплаченной операции или ссылку подарка."""
     data = intent.get("data") or {}
     if (
         result.get("status") != "applied"
@@ -390,7 +395,12 @@ async def notify_checkout_completed(session: AsyncSession, owner: int, intent: d
         keyboard.row(InlineKeyboardButton(text=buttons.MAIN_MENU, callback_data="profile"))
         await bot.send_message(
             chat_id=chat_id,
-            text=text,
+            text=gift_cashback_receipt(
+                text,
+                gift.get("cashback_rub"),
+                gift.get("pending_cashback_rub"),
+                gift.get("gift_rule"),
+            ),
             reply_markup=webapp_only_markup() or keyboard.as_markup(),
         )
         return
@@ -401,8 +411,11 @@ async def notify_checkout_completed(session: AsyncSession, owner: int, intent: d
     if key is None:
         logger.warning("[2328] Подписка оплаченного заказа не найдена у владельца {}", int(owner_id))
         return
+    if intent.get("state") == "waiting_for_renewal_payment":
+        await notify_completed_checkout(session, owner_id, "key_renewal", key.client_id)
+        return
     if intent.get("state") == "waiting_for_addons_payment":
-        await send_key_info(bot, session, owner_id, key.email)
+        await notify_completed_addons(session, owner_id, key.client_id, pack_mode=bool(data.get("pack_mode")))
         return
     text, keyboard = await build_key_view_message(session=session, email=key.email)
     await bot.send_message(chat_id=chat_id, text=text, reply_markup=webapp_only_markup() or keyboard)

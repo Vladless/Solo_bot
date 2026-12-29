@@ -7,6 +7,7 @@ from math import isfinite
 from typing import TYPE_CHECKING
 
 from core.client_origin import normalize_origin, set_client_origin
+from core.settings.money_config import payment_cashback_policy
 from database import (
     add_payment,
     async_session_maker,
@@ -20,22 +21,22 @@ from database.access.resolution import TelegramId, UserId, resolve_user_optional
 from database.cache_purge import flush_purges
 from database.keys import invalidate_keys_list
 from database.payments import (
-    PAYMENT_CHECKOUT_OPERATION,
     canonical_payment_provider,
-    payment_checkout_matches,
+    paid_checkout_options,
     require_payment_provider,
     resolve_unrecorded_payment_owner,
     yookassa_refunded_net,
 )
 from logger import logger
+from services.payments.balance_topup_receipt import record_balance_topup
 from services.payments.yookassa.amounts import saved_yookassa_amounts
 
 
 if TYPE_CHECKING:
-    pass
+    from database.models import Payment
 
 
-async def send_payment_success_notification(*args, **kwargs) -> None:
+async def send_payment_success_notification(*args: object, **kwargs: object) -> None:
     from handlers.payments.utils import send_payment_success_notification as notify
 
     await notify(*args, **kwargs)
@@ -50,6 +51,15 @@ class ParsedPayment:
     amount: float
     currency: str = "RUB"
     metadata: dict | None = field(default=None)
+
+
+@dataclass(frozen=True)
+class CheckoutCompletion:
+    """Результат фактически исполненного заказа подписки."""
+
+    flow: str
+    client_id: str
+    addon_pack_mode: bool | None = None
 
 
 @dataclass
@@ -79,6 +89,7 @@ def _resolve_client(parsed: ParsedPayment, *, user_id: int | None = None, fallba
     return parsed.tg_id
 
 
+@payment_cashback_policy()
 async def process_success_payment(
     provider: str,
     parsed: ParsedPayment,
@@ -87,8 +98,9 @@ async def process_success_payment(
     credit_amount_override: float | None = None,
     update_currency: str | None = None,
     update_original_amount: float | None = None,
-    completion: Callable[..., Awaitable[str | None]] | None = None,
+    completion: Callable[..., Awaitable[CheckoutCompletion | str | None]] | None = None,
     use_temporary_checkout: bool = True,
+    invoice_guard: Callable[[Payment | None], bool] | None = None,
 ) -> PipelineResult:
     """Подтверждает платёж, зачисляет баланс и завершает покупку."""
     try:
@@ -96,7 +108,10 @@ async def process_success_payment(
         if not isfinite(credit_amount) or credit_amount <= 0:
             raise ValueError("Paid payment amount must be finite and positive")
         async with async_session_maker() as session:
+            session.info["cashback_invoice_id"] = parsed.payment_id
             row = await lock_payment_for_processing(session, parsed.payment_id)
+            if invoice_guard is not None and not invoice_guard(row):
+                return PipelineResult(ok=False, error="Invoice does not match the confirmed payment")
             if row is not None:
                 require_payment_provider(row, provider)
                 _adopt_payment_origin(getattr(row, "metadata_", None), parsed.metadata, metadata_patch)
@@ -128,9 +143,13 @@ async def process_success_payment(
                     "yoomoney",
                     "robokassa",
                     "kassai",
+                    "kassai_autopay",
+                    "overpay_autopay",
+                    "payhot_autopay",
                     "paritypay",
                     "overpay",
                     "payhot",
+                    "payred",
                 }:
                     currency = str(parsed.currency).upper()
                     if currency not in {"RUB", "643"}:
@@ -157,6 +176,8 @@ async def process_success_payment(
                 if update_original_amount is not None:
                     row.original_amount = update_original_amount
             else:
+                if canonical_payment_provider(provider) == "payred":
+                    raise ValueError("PayRed invoice must exist before settlement")
                 if (
                     canonical_payment_provider(provider) in {"yookassa", "yookassa_autopay"}
                     and (parsed.metadata or {}).get("yookassa_invoice") == "frozen"
@@ -197,25 +218,33 @@ async def process_success_payment(
                 credited_balance = await update_balance(session, tg_id, credit_amount)
                 if credited_balance is None:
                     raise ValueError("Paid payment owner disappeared")
+                if row is not None and (row.metadata_ or {}).get("balance_topup_operation_id"):
+                    record_balance_topup(session, row, tg_id, credit_amount, credited_balance)
             notification_kwargs = {}
             if completion is not None:
                 if tg_id is None:
                     raise ValueError("Paid payment has no owner")
                 completed_checkout_flow = await completion(session, tg_id, credit_amount, row)
+                if isinstance(completed_checkout_flow, CheckoutCompletion):
+                    notification_kwargs["completed_checkout_client_id"] = completed_checkout_flow.client_id
+                    if completed_checkout_flow.addon_pack_mode is not None:
+                        notification_kwargs["completed_checkout_addon_pack_mode"] = (
+                            completed_checkout_flow.addon_pack_mode
+                        )
+                    completed_checkout_flow = completed_checkout_flow.flow
                 if isinstance(completed_checkout_flow, str) and completed_checkout_flow:
                     notification_kwargs["completed_checkout_flow"] = completed_checkout_flow
             if credit_amount > 0:
-                if use_temporary_checkout and row is not None:
-                    use_temporary_checkout = await payment_checkout_matches(session, tg_id, row.metadata_)
-                await send_payment_success_notification(
+                checkout = await paid_checkout_options(
+                    session,
                     tg_id,
                     credit_amount,
-                    session,
-                    use_temporary_checkout=use_temporary_checkout,
-                    checkout_operation=(row.metadata_ or {}).get(PAYMENT_CHECKOUT_OPERATION)
-                    if row is not None
-                    else None,
-                    **notification_kwargs,
+                    row.metadata_ if row is not None else None,
+                    enabled=use_temporary_checkout,
+                    allow_saved_renewal=completion is None,
+                )
+                await send_payment_success_notification(
+                    tg_id, credit_amount, session, **checkout, **notification_kwargs
                 )
 
             await session.commit()
@@ -258,11 +287,14 @@ async def process_cancelled_payment(
     parsed: ParsedPayment,
     *,
     new_status: str = "cancelled",
+    invoice_guard: Callable[[Payment | None], bool] | None = None,
 ) -> PipelineResult:
     """Отменяет платёж или возвращает ранее зачисленные средства."""
     try:
         async with async_session_maker() as session:
             row = await lock_payment_for_processing(session, parsed.payment_id)
+            if invoice_guard is not None and not invoice_guard(row):
+                return PipelineResult(ok=False, error="Invoice does not match the confirmed cancellation")
             if row is not None:
                 require_payment_provider(row, provider)
             payment = (
@@ -339,8 +371,8 @@ async def process_cancelled_payment(
                         f"tg_id: {tg_id} · сумма {amount} ₽ списана с баланса (может уйти в минус — проверьте подписку клиента).\n"
                         f"payment_id: {parsed.payment_id}"
                     )
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logger.warning("[Payments] Не удалось уведомить администратора о возврате ({})", type(exc).__name__)
                 await _invalidate_keys_cache(provider, tg_id)
                 logger.info(
                     f"[{provider}] Возврат {parsed.payment_id}: статус {new_status}, баланс откачен на {amount}"

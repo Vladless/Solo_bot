@@ -25,24 +25,39 @@ from database.access.resolution import (
     resolve_actor_from_identity,
     telegram_chat_id,
 )
+from database.admins import get_admin_by_tg_id, is_configured_web_admin
 from database.models import Admin, Identity
+from database.timestamps import utc_now_naive
 from filters.admin_actions import granular_permissions_enabled
 from logger import logger
 from settings.cache_config import AUTH_ACTOR_CACHE_TTL_SEC
+from settings.config import ADMIN_ID
 
 
-async def get_session() -> AsyncGenerator[AsyncSession, None]:
+async def get_session(request: Request = None) -> AsyncGenerator[AsyncSession, None]:
     try:
         await maybe_sync_runtime_configs()
     except Exception as exc:
         logger.debug("[Site] Не удалось подтянуть свежие настройки бота: {}", exc)
     async with async_session_maker() as session:
         try:
+            if request is not None:
+                from database.web_domains import bind_domain, request_domain
+
+                host = request_domain(request.headers.get("host", ""))
+                if host in (None, "host.docker.internal"):
+                    host = request_domain(request.headers.get("x-solo-site", ""))
+                request.state.site_host = host
+                if host and not await bind_domain(session, host):
+                    raise HTTPException(421, "Сайт отключён")
             yield session
             await session.commit()
             from database.cache_purge import flush_purges
 
             await flush_purges(session)
+        except idsess.SessionUnavailableError:
+            await session.rollback()
+            raise HTTPException(status_code=401, detail="Unauthorized") from None
         except Exception:
             await session.rollback()
             raise
@@ -132,6 +147,8 @@ def clear_auth_cookie(response: Response, request: Request | None = None) -> Non
 
 def set_is_admin_cookie(response: Response, identity: Identity, request: Request | None = None) -> None:
     """Обновляет cookie административного доступа."""
+    if getattr(identity, "web_signup", False) is True:
+        response.headers["X-Solo-Signup"] = "1"
     if getattr(identity, "is_admin", False):
         response.set_cookie(
             key=IS_ADMIN_COOKIE_NAME,
@@ -174,7 +191,7 @@ async def _identity_from_cookie(session: AsyncSession, request: Request | None) 
     sess = await idsess.get_session_by_token_hash(session, token_hash)
     if sess is None:
         return None
-    if sess.expires_at is not None and sess.expires_at <= datetime.utcnow():
+    if sess.expires_at is not None and sess.expires_at <= utc_now_naive():
         return None
     identity = await idb.get_identity_by_id(session, sess.identity_id)
     if identity is None:
@@ -183,8 +200,8 @@ async def _identity_from_cookie(session: AsyncSession, request: Request | None) 
     if request is not None:
         try:
             request.state.auth_session = sess
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("[Site] Не удалось сохранить сессию в контексте запроса ({})", type(exc).__name__)
     return identity
 
 
@@ -208,14 +225,14 @@ async def _identity_from_auth_cache(session: AsyncSession, request: Request | No
     exp = cached.get("exp")
     if exp is not None:
         try:
-            if datetime.fromisoformat(exp) <= datetime.utcnow():
+            if datetime.fromisoformat(exp) <= utc_now_naive():
                 return None
         except (TypeError, ValueError):
             return None
     auth_session = await idsess.get_session_by_token_hash(session, token_hash)
     if auth_session is None or auth_session.identity_id != cached["iid"]:
         return None
-    if auth_session.expires_at is not None and auth_session.expires_at <= datetime.utcnow():
+    if auth_session.expires_at is not None and auth_session.expires_at <= utc_now_naive():
         return None
     identity = await idb.get_identity_by_id(session, cached["iid"])
     if identity is None:
@@ -257,6 +274,15 @@ async def _store_auth_cache(request: Request | None, token_hash: str, identity: 
     )
 
 
+async def verify_session_identity(request: Request, session: AsyncSession = Depends(get_session)) -> Identity:
+    """Проверяет сессию без создания или объединения расчётных записей."""
+    identity = await _identity_from_cookie(session, request)
+    if identity is None:
+        raise HTTPException(status_code=401, detail="Unauthorized")
+    set_api_actor(request, identity_id=identity.id, tg_id=identity.tg_id)
+    return identity
+
+
 async def verify_identity_token(
     request: Request,
     session: AsyncSession = Depends(get_session),
@@ -282,17 +308,18 @@ async def verify_identity_token(
 
 
 async def resolve_identity_role(session: AsyncSession, identity: Identity) -> str:
+    if is_configured_web_admin(identity):
+        return "admin"
     tg_id = getattr(identity, "tg_id", None)
-    if tg_id:
-        try:
-            row = (await session.execute(select(Admin).where(Admin.tg_id == int(tg_id)))).scalar_one_or_none()
-        except Exception:
-            row = None
-        if row is not None:
-            role = (getattr(row, "role", None) or "admin").strip().lower()
-            if role in ("moderator", "designer"):
-                return role
+    if tg_id is not None:
+        configured = (ADMIN_ID,) if isinstance(ADMIN_ID, int) else ADMIN_ID
+        if int(tg_id) in configured:
             return "admin"
+        row = await get_admin_by_tg_id(session, int(tg_id))
+        if row is None:
+            return "user"
+        role = (getattr(row, "role", None) or "admin").strip().lower()
+        return role if role in ("moderator", "designer") else "admin"
     if getattr(identity, "is_admin", False):
         return "admin"
     return "user"
@@ -311,7 +338,7 @@ async def verify_identity_admin(
     if not identity.is_admin:
         raise HTTPException(status_code=403, detail="Forbidden")
     await require_admin_action(session, identity)
-    if await resolve_identity_role(session, identity) in ("moderator", "designer"):
+    if await resolve_identity_role(session, identity) != "admin":
         raise HTTPException(status_code=403, detail="Forbidden")
     await bind_identity_actor(request, session, identity)
     await mark_site_initialized(session)
@@ -363,10 +390,10 @@ async def verify_identity_admin_short(
     async with async_session_maker() as session:
         identity = await _identity_from_cookie(session, request)
         if identity:
+            if await resolve_identity_role(session, identity) != "admin":
+                raise HTTPException(status_code=403, detail="Forbidden")
             if granular_permissions_enabled():
                 await require_admin_action(session, identity)
-                if await resolve_identity_role(session, identity) in ("moderator", "designer"):
-                    raise HTTPException(status_code=403, detail="Forbidden")
             actor = await resolve_actor_from_identity(session, identity)
         await session.commit()
     if not identity:
@@ -413,6 +440,6 @@ def validate_redirect_url(url: str, base_url: str) -> str:
         base_parsed = urlparse(base_url)
         if parsed.scheme in ("http", "https") and parsed.netloc == base_parsed.netloc:
             return url
-    except Exception:
-        pass
+    except ValueError:
+        return base_url
     return base_url

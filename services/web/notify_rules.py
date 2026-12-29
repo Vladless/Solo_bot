@@ -102,12 +102,14 @@ def rule_href(rule: dict) -> str:
 
 def rule_payload(rule: dict) -> dict:
     """Что показывает сайт: текст, подпись кнопки и куда она ведёт."""
+    from database.web_notifications import notification_text
+
     return {
         "rule": rule["id"],
         "display": rule["display"],
-        "title": rule["title"],
-        "message": rule["message"],
-        "button_label": rule["button_label"],
+        "title": notification_text(rule["title"] or "", stored=True),
+        "message": notification_text(rule["message"] or "", stored=True),
+        "button_label": notification_text(rule["button_label"] or "", stored=True),
         "href": rule_href(rule),
         "target": dict(rule["target"]),
     }
@@ -192,8 +194,8 @@ async def apply_rules_on_login(
             user_id=user_id,
             identity_id=identity_id,
             type="custom",
-            title=rule["title"],
-            message=rule["message"],
+            title=payload["title"],
+            message=payload["message"],
             data=payload,
         )
         fired.append({**payload, "notification_id": str(notification.id)})

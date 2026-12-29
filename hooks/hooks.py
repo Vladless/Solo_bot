@@ -96,12 +96,19 @@ async def run_hooks(name: str, require_enabled: bool = True, *, raise_on_error: 
     for func, owner in _hooks.get(name, []):
         if require_enabled and owner:
             try:
+                from core.executor import run_io
                 from utils.modules_manager import manager
 
-                if not manager.is_enabled(owner):
+                if name in getattr(func, "__persistent_module_hooks__", ()):
+                    enabled = await run_io(manager.is_installed_and_available, owner)
+                else:
+                    enabled = manager.is_enabled(owner)
+                if not enabled:
                     continue
             except Exception:
-                pass
+                if raise_on_error:
+                    raise
+                continue
         try:
             if inspect.iscoroutinefunction(func):
                 coro = func(**kwargs)

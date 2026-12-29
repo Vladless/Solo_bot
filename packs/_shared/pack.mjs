@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, rmSync, statSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, utimesSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -31,9 +31,23 @@ export function packPack(metaUrl, argv = process.argv.slice(2)) {
   const outDir = argv.includes("--out") ? resolve(argv[argv.indexOf("--out") + 1]) : join(root, "..", "_artifacts");
   mkdirSync(outDir, { recursive: true });
   const out = join(outDir, `${manifest.id}.solopack.zip`);
-  rmSync(out, { force: true });
-  /** `-X` убирает лишние поля файловой системы: одинаковая сборка даёт одинаковый архив. */
-  execFileSync("zip", ["-q", "-X", out, ...files], { cwd: dist });
+  const staging = mkdtempSync(join(outDir, ".package-"));
+  try {
+    const payload = join(staging, "files");
+    const timestamp = new Date("2000-01-01T00:00:00Z");
+    for (const name of files) {
+      const file = join(payload, name);
+      mkdirSync(dirname(file), { recursive: true });
+      copyFileSync(join(dist, name), file);
+      chmodSync(file, 0o644);
+      utimesSync(file, timestamp, timestamp);
+    }
+    const archive = join(staging, "release.zip");
+    execFileSync("zip", ["-q", "-X", archive, ...files], { cwd: payload, env: { ...process.env, TZ: "UTC" } });
+    renameSync(archive, out);
+  } finally {
+    rmSync(staging, { recursive: true, force: true });
+  }
 
   const size = statSync(out).size;
   console.log(`Архив собран: ${out} (${(size / 1024).toFixed(1)} КБ, файлов ${files.length})`);

@@ -1,9 +1,9 @@
 import uuid
 
-from datetime import datetime
-
 from sqlalchemy import BigInteger, Boolean, Column, DateTime, Index, Integer, String, Text, text
 from sqlalchemy.dialects.postgresql import JSONB
+
+from database.timestamps import utc_now_naive
 
 from ._base import Base, DictLikeMixin
 
@@ -42,5 +42,5 @@ class RemnawaveInstall(DictLikeMixin, Base):
     lease_until = Column(DateTime, nullable=True)
     next_retry_at = Column(DateTime, nullable=True)
     secrets_expire_at = Column(DateTime, nullable=True)
-    created_at = Column(DateTime, nullable=False, default=datetime.utcnow)
-    updated_at = Column(DateTime, nullable=False, default=datetime.utcnow, onupdate=datetime.utcnow)
+    created_at = Column(DateTime, nullable=False, default=utc_now_naive)
+    updated_at = Column(DateTime, nullable=False, default=utc_now_naive, onupdate=utc_now_naive)

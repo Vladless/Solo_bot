@@ -3,13 +3,16 @@ from typing import Any
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
-from core.settings.money_config import get_currency_mode
+from core.settings.money_config import CASHBACK_RATE_FIELDS, get_currency_mode
+from core.settings.payment_limits import payment_bounds, rubles
 from settings.buttons import BACK
 
 from ..panel.keyboard import AdminPanelCallback, build_admin_back_btn
 from .settings_config import (
     ADMIN_NOTIFICATION_TITLES,
+    ADMIN_ROUTE_TITLES,
     BUTTON_TITLES,
+    GIFT_CASHBACK_RULE_TITLES,
     MODES_TITLES,
     MONEY_FIELDS,
     NOTIFICATION_TIME_FIELDS,
@@ -17,6 +20,8 @@ from .settings_config import (
     PAYMENT_CASHBOX_GROUPS,
     PAYMENT_CASHBOX_TITLES,
     PAYMENT_PROVIDER_TITLES,
+    REFERRAL_NEW_CLIENT_SOURCE_TITLES,
+    REFERRAL_RATE_TITLES,
     SINGLE_SUBSCRIPTION_TITLES,
 )
 
@@ -153,12 +158,16 @@ def build_settings_cashboxes_kb(providers_state: dict[str, bool]) -> InlineKeybo
     return builder.as_markup()
 
 
-def build_settings_cashbox_kb(cashbox: str, providers_state: dict[str, bool]) -> InlineKeyboardMarkup:
+def build_settings_cashbox_kb(
+    cashbox: str, providers_state: dict[str, bool], *, hidden_providers: frozenset[str] = frozenset()
+) -> InlineKeyboardMarkup:
     """Собирает способы оплаты выбранной кассы."""
     providers = PAYMENT_CASHBOX_GROUPS[cashbox]
     keys = list(PAYMENT_PROVIDER_TITLES)
     builder = InlineKeyboardBuilder()
     for provider in providers:
+        if provider in hidden_providers:
+            continue
         enabled = bool(providers_state.get(provider, False))
         title = PAYMENT_PROVIDER_TITLES[provider] if len(providers) > 1 else "Приём платежей"
         builder.row(
@@ -168,6 +177,18 @@ def build_settings_cashbox_kb(cashbox: str, providers_state: dict[str, bool]) ->
                     action="settings_cashbox_toggle", page=keys.index(provider) + 1
                 ).pack(),
             )
+        )
+        low, high = payment_bounds(provider)
+        page = keys.index(provider) + 1
+        builder.row(
+            InlineKeyboardButton(
+                text=f"Мин. платёж · {rubles(low) if low else 'нет'}",
+                callback_data=AdminPanelCallback(action="settings_cashbox_min", page=page).pack(),
+            ),
+            InlineKeyboardButton(
+                text=f"Макс. · {rubles(high) if high else 'нет'}",
+                callback_data=AdminPanelCallback(action="settings_cashbox_max", page=page).pack(),
+            ),
         )
     builder.row(InlineKeyboardButton(text=BACK, callback_data=AdminPanelCallback(action="settings_cashboxes").pack()))
     return builder.as_markup()
@@ -244,6 +265,15 @@ def build_settings_notifications_admin_kb(notifications_state: dict[str, object]
         titles=ADMIN_NOTIFICATION_TITLES,
         state={k: bool(notifications_state.get(k, False)) for k in ADMIN_NOTIFICATION_TITLES},
         action="settings_notification_admin_toggle",
+        extra_rows=[
+            [
+                InlineKeyboardButton(
+                    text=f"{title} · {notifications_state.get(key) or 0}",
+                    callback_data=AdminPanelCallback(action="settings_admin_route", page=index).pack(),
+                )
+            ]
+            for index, (key, title) in enumerate(ADMIN_ROUTE_TITLES.items(), 1)
+        ],
         columns=1,
         back_action="settings_notifications",
     )
@@ -301,11 +331,13 @@ def build_settings_single_subscription_kb(modes_state: dict[str, bool]) -> Inlin
     )
 
 
-def build_settings_money_kb(money_state: dict[str, object]) -> InlineKeyboardMarkup:
+def build_settings_money_kb(money_state: dict[str, object], *, cashback: bool = False) -> InlineKeyboardMarkup:
     builder = InlineKeyboardBuilder()
 
     field_keys = list(MONEY_FIELDS.keys())
     for index, key in enumerate(field_keys, start=1):
+        if key.startswith("CASHBACK") != cashback:
+            continue
         title = MONEY_FIELDS[key]
         value = money_state.get(key)
 
@@ -314,7 +346,25 @@ def build_settings_money_kb(money_state: dict[str, object]) -> InlineKeyboardMar
                 value_text = "по ЦБ РФ"
             else:
                 value_text = str(value)
-        elif key == "CASHBACK":
+        elif key == "CASHBACK_MODE":
+            value_text = "за покупки" if value == "purchases" else "за пополнения"
+        elif key == "CASHBACK_GIFT_RULE":
+            if money_state.get("CASHBACK_MODE") != "purchases":
+                continue
+            value_text = GIFT_CASHBACK_RULE_TITLES[str(value or "purchase")].lower()
+        elif key == "REFERRAL_REWARD_NEW_ONLY":
+            title = "Реферальные бонусы"
+            value_text = "только новые" if value is True else "все"
+        elif key == "REFERRAL_NEW_CLIENT_SOURCE":
+            if money_state.get("REFERRAL_REWARD_NEW_ONLY") is not True:
+                continue
+            value_text = REFERRAL_NEW_CLIENT_SOURCE_TITLES[str(value or "link_or_gift")].lower()
+        elif key in REFERRAL_RATE_TITLES:
+            value_text = "свои" if value else "общие"
+        elif key in CASHBACK_RATE_FIELDS.values():
+            purchases = money_state.get("CASHBACK_MODE") == "purchases"
+            if purchases == (key == "CASHBACK"):
+                continue
             try:
                 numeric_value = float(value) if value not in (None, False) else 0.0
             except (TypeError, ValueError):
@@ -334,6 +384,12 @@ def build_settings_money_kb(money_state: dict[str, object]) -> InlineKeyboardMar
             ).pack(),
         )
 
+    if cashback:
+        builder.button(text=BACK, callback_data=AdminPanelCallback(action="settings_money").pack())
+        builder.adjust(1)
+        return builder.as_markup()
+
+    builder.button(text="Кэшбэк", callback_data=AdminPanelCallback(action="settings_cashback").pack())
     mode, one_screen = get_currency_mode()
     if mode == "RUB+USD" and one_screen:
         mode_text = "RUB+USD (одним экраном)"
@@ -364,12 +420,22 @@ def build_settings_remnawave_kb(
     node_enabled: bool,
     rotation_enabled: bool,
     load_monitor_enabled: bool = False,
+    auto_maintenance_enabled: bool = False,
 ) -> InlineKeyboardMarkup:
     builder = InlineKeyboardBuilder()
+    builder.row(
+        InlineKeyboardButton(text="Лимиты устройств HWID", callback_data=AdminPanelCallback(action="rw_hwid").pack())
+    )
     builder.row(
         InlineKeyboardButton(
             text="➕ Установка нод (beta)",
             callback_data=AdminPanelCallback(action="rw_install").pack(),
+        )
+    )
+    builder.row(
+        InlineKeyboardButton(
+            text=f"{'✅' if auto_maintenance_enabled else '❌'} Автотехрежим при потере связи",
+            callback_data=AdminPanelCallback(action="rw_auto_maintenance").pack(),
         )
     )
     builder.row(

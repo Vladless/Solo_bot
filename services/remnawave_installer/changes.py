@@ -2,7 +2,7 @@ import copy
 
 from dataclasses import fields
 
-from .types import InstallSpec
+from .types import EXIT_ROLES, InstallSpec
 
 
 LABELS = {
@@ -17,7 +17,7 @@ LABELS = {
     "client_port": "Порт клиентов",
     "node_port": "Порт управления",
     "reality_domain": "Домен Reality",
-    "domain": "Домен сайта / origin",
+    "domain": "Домен TLS / сайта / origin",
     "cdn_domain": "Домен CDN",
     "email": "Email сертификата",
     "site_template": "Шаблон сайта",
@@ -25,10 +25,13 @@ LABELS = {
     "host_remark": "Название хоста",
     "squad_uuid": "Сквад",
     "exit_install_id": "Выход каскада",
+    "cascade_routes": "Дополнительные выходы каскада",
+    "cascade_address": "IP связи между нодами",
     "exit_ip": "Выходной IP",
     "exit_interface": "Интерфейс выходного IP",
     "panel_sources": "Адреса панели",
     "trusted_ssh_sources": "Доверенные адреса SSH",
+    "haproxy_sources": "IP входных серверов HAProxy",
     "addons": "Дополнения",
     "shaping": "Шейпинг",
     "cloud": "Доступ и проект / каталог облака",
@@ -56,6 +59,8 @@ PROFILE_FIELDS = {
     "addons",
     "exit_ip",
     "exit_install_id",
+    "cascade_routes",
+    "cascade_address",
 }
 REMOTE_FIELDS = {
     "transport",
@@ -71,9 +76,12 @@ REMOTE_FIELDS = {
     "ssh_port",
     "addons",
     "shaping",
+    "haproxy_sources",
+    "cascade_routes",
+    "cascade_address",
 }
 CLOUD_FIELDS = {"transport", "domain", "cdn_domain", "email", "cloud"}
-HOST_FIELDS = {"host_remark", "transport", "client_port", "domain", "cdn_domain", "publish_host"}
+HOST_FIELDS = {"host_remark", "transport", "client_port", "domain", "cdn_domain", "publish_host", "cascade_routes"}
 CONNECTION_FIELDS = {"ssh_username", "ssh_port", "host_fingerprint"}
 
 
@@ -108,22 +116,41 @@ def build_change_plan(
         )
     cloud = cloud_change_plan(old, new)
     operations = []
-    remote_needed = bool(artifacts.get("remote_deployed") and changed & REMOTE_FIELDS)
+    remote_fields = REMOTE_FIELDS | ({"exit_install_id"} if old.role == "haproxy_entry" else set())
+    remote_needed = bool(artifacts.get("remote_deployed") and changed & remote_fields)
     prepare = (
-        bool(artifacts.get("profile_uuid") and changed & {"transport", "exit_ip", "exit_interface"}) or remote_needed
+        bool(
+            artifacts.get("profile_uuid")
+            and (
+                changed & {"transport", "exit_ip", "exit_interface", "cascade_address"}
+                or old.role == "entry"
+                and changed & {"exit_install_id", "cascade_routes"}
+            )
+        )
+        or remote_needed
     )
     if changed & CONNECTION_FIELDS:
         operations.append("connection")
     if prepare:
         operations.append("prepare")
-    if artifacts.get("profile_uuid") and old.role == "entry" and "exit_install_id" in changed:
+    if (
+        artifacts.get("profile_uuid")
+        and old.role == "entry"
+        and changed & {"exit_install_id", "cascade_routes", "cascade_address"}
+        or old.role == "haproxy_entry"
+        and artifacts.get("haproxy")
+        and changed & {"exit_install_id", "cascade_routes", "cascade_address"}
+    ):
         operations.append("cascade")
     if artifacts.get("profile_uuid") and changed & PROFILE_FIELDS:
         operations.append("profile")
     if remote_needed:
         operations.append("remote")
-    if artifacts.get("node_uuid") and changed & {"name", "node_port"}:
+    if artifacts.get("node_uuid") and changed & {"name", "node_port", "cascade_routes"}:
         operations.append("node")
+    if "cascade_routes" in changed and {"node", "remote"}.issubset(operations):
+        operations.remove("node")
+        operations.insert(operations.index("remote"), "node")
     if (
         artifacts.get("remote_deployed")
         and changed & CLOUD_FIELDS
@@ -131,7 +158,7 @@ def build_change_plan(
     ):
         operations.append("cloud")
     if (
-        artifacts.get("node_uuid")
+        (artifacts.get("node_uuid") or old.role == "haproxy_entry")
         and artifacts.get("remote_deployed")
         and changed
         & {
@@ -145,16 +172,20 @@ def build_change_plan(
             "panel_sources",
             "addons",
             "exit_install_id",
+            "haproxy_sources",
+            "cascade_routes",
+            "cascade_address",
         }
     ):
         operations.append("verify")
     if (
-        artifacts.get("inbound_uuid")
+        (artifacts.get("inbound_uuid") or old.role == "haproxy_entry")
         and (artifacts.get("remote_deployed") or artifacts.get("squad_uuid"))
-        and "squad_uuid" in changed
+        and changed & {"squad_uuid", "cascade_routes"}
     ):
         operations.append("squad")
-    if (artifacts.get("host_uuid") or is_installed(artifacts)) and changed & HOST_FIELDS:
+    host_fields = HOST_FIELDS | ({"exit_install_id"} if old.role == "haproxy_entry" else set())
+    if (artifacts.get("host_uuid") or is_installed(artifacts)) and changed & host_fields:
         operations.append("host")
     warnings = []
     if remote_needed or "profile" in operations and changed - {"profile_name"}:
@@ -165,8 +196,14 @@ def build_change_plan(
     if "squad_uuid" in changed and resources:
         warnings.append("Изменится доступ пользователей выбранных сквадов к этому инбаунду")
     if (
-        changed & {"transport", "reality_domain", "domain", "cdn_domain", "client_port"}
-        and old.role == "exit"
+        (
+            changed & {"transport", "reality_domain", "domain", "cdn_domain", "client_port", "cascade_address"}
+            or old.role == "haproxy_exit"
+            and "squad_uuid" in changed
+            or old.role == "haproxy_exit"
+            and not set(old.haproxy_sources).issubset(new.haproxy_sources)
+        )
+        and old.role in EXIT_ROLES
         and artifacts.get("dependent_entries")
     ):
         raise ValueError(

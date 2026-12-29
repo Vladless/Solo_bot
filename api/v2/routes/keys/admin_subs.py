@@ -1,5 +1,6 @@
 import time
 
+from contextlib import asynccontextmanager
 from typing import Any
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Path, Query
@@ -9,7 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from api.admin_permissions import require_admin_action
 from api.depends import get_session, verify_identity_admin
 from database.access.resolution import UserId, public_tg_id
-from database.keys import get_key_details
+from database.keys import lock_owned_key_for_operation
 from database.models import Key, Tariff, User
 from database.tariffs import get_tariff_by_id
 from filters.permissions import (
@@ -24,6 +25,10 @@ from filters.permissions import (
     PERM_KEY_VIEW,
 )
 from logger import logger
+from panels.remnawave_runtime import invalidate_key_devices_cache
+from services.hwid_limits import saved_device_limit
+from services.renewal_access import key_panel_placement
+from services.subscription_links import key_panel_subscription_url
 from settings.texts import MY_DEVICES_UNAVAILABLE_TEXT
 
 
@@ -136,9 +141,7 @@ async def subscription_detail(
         "created_at": int(key.created_at or 0),
         "is_frozen": bool(key.is_frozen),
         "active": (not key.is_frozen) and int(key.expiry_time or 0) > now_ms,
-        "device_limit": key.current_device_limit
-        if key.current_device_limit is not None
-        else (int(tariff.get("device_limit")) if tariff and tariff.get("device_limit") else None),
+        "device_limit": saved_device_limit(key, tariff),
         "traffic_limit": key.current_traffic_limit
         if key.current_traffic_limit is not None
         else (int(tariff.get("traffic_limit")) if tariff and tariff.get("traffic_limit") else None),
@@ -161,7 +164,15 @@ async def subscription_detail(
 
 
 async def _renew_apply(
-    session: AsyncSession, key: Key, *, new_expiry: int, total_gb, hwid, reset_traffic: bool
+    session: AsyncSession,
+    key: Key,
+    *,
+    new_expiry: int,
+    total_gb,
+    hwid,
+    reset_traffic: bool,
+    expiry_only: bool = False,
+    tariff_id: int | None = None,
 ) -> None:
     from services.operations import renew_key_in_cluster
 
@@ -174,7 +185,8 @@ async def _renew_apply(
         session=session,
         hwid_device_limit=hwid,
         reset_traffic=reset_traffic,
-        plan=key.tariff_id,
+        plan=key.tariff_id if tariff_id is None else tariff_id,
+        expiry_only=expiry_only,
     )
 
     if not renewed:
@@ -187,12 +199,7 @@ def _limits_for(key: Key, tariff) -> tuple[Any, Any]:
         if key.current_traffic_limit is not None
         else (int(tariff.get("traffic_limit") or 0) if tariff else 0)
     )
-    hwid = (
-        key.current_device_limit
-        if key.current_device_limit is not None
-        else (int(tariff.get("device_limit") or 0) if tariff else 0)
-    )
-    return total_gb, hwid
+    return total_gb, saved_device_limit(key, tariff)
 
 
 @subs_router.post("/{client_id}/expiry")
@@ -205,7 +212,14 @@ async def sub_change_expiry(
     """Изменение срока: op = add | take | set (без сброса трафика)."""
     await require_admin_action(session, identity, PERM_KEY_EXPIRY)
     key = await _resolve(session, client_id)
+    key = await lock_owned_key_for_operation(session, key.user_id, key.client_id, key.email)
+    if key is None:
+        raise HTTPException(status_code=409, detail="Подписка или её владелец изменились")
+    if key.is_frozen:
+        raise HTTPException(status_code=400, detail="Сначала разморозьте подписку для изменения срока")
     op = str(payload.get("op") or "add")
+    if op not in {"add", "take", "set"}:
+        raise HTTPException(status_code=400, detail="Некорректная операция")
     now_ms = int(time.time() * 1000)
     cur = int(key.expiry_time or 0)
     if op == "set":
@@ -219,10 +233,9 @@ async def sub_change_expiry(
         delta = days * 86_400_000
         base = cur if cur > now_ms else now_ms
         new_expiry = base + delta if op == "add" else max(now_ms, cur - delta)
-    tariff = await get_tariff_by_id(session, key.tariff_id) if key.tariff_id else None
-    total_gb, hwid = _limits_for(key, tariff)
-    key.expiry_time = new_expiry
-    await _renew_apply(session, key, new_expiry=new_expiry, total_gb=total_gb, hwid=hwid, reset_traffic=False)
+    await _renew_apply(
+        session, key, new_expiry=new_expiry, total_gb=0, hwid=None, reset_traffic=False, expiry_only=True
+    )
     logger.info(f"[Site:Subs] Срок подписки {client_id} изменён ({op}) → {new_expiry}")
     return {"expiry_time": new_expiry}
 
@@ -236,10 +249,15 @@ async def sub_reset_traffic(
     """Сброс трафика подписки."""
     await require_admin_action(session, identity, PERM_KEY_TRAFFIC)
     key = await _resolve(session, client_id)
+    key = await lock_owned_key_for_operation(session, key.user_id, key.client_id, key.email)
+    if key is None:
+        raise HTTPException(status_code=409, detail="Подписка или её владелец изменились")
     from services.operations.traffic import reset_traffic_in_cluster
 
     try:
-        result = await reset_traffic_in_cluster(key.server_id, key.email, session)
+        result = await reset_traffic_in_cluster(
+            key.server_id, key.email, session, expected_key=(key.user_id, key.client_id)
+        )
     except ValueError as exc:
         raise HTTPException(status_code=502, detail=TRAFFIC_RESET_FAILED) from exc
     if isinstance(result, dict) and result.get("failed"):
@@ -268,6 +286,9 @@ async def sub_change_tariff(
     if payload.get("traffic_gb") is not None:
         await require_admin_action(session, identity, PERM_KEY_TRAFFIC)
     key = await _resolve(session, client_id)
+    key = await lock_owned_key_for_operation(session, key.user_id, key.client_id, key.email)
+    if key is None:
+        raise HTTPException(status_code=409, detail="Подписка или её владелец изменились")
     tariff_id = int(payload.get("tariff_id") or 0)
     if tariff_id <= 0:
         raise HTTPException(status_code=400, detail="Не выбран тариф")
@@ -278,18 +299,22 @@ async def sub_change_tariff(
 
     devices = payload.get("devices")
     traffic_gb = payload.get("traffic_gb")
-    if bool(tariff.get("configurable")) and (devices is not None or traffic_gb is not None):
+    custom = bool(tariff.get("configurable")) and (devices is not None or traffic_gb is not None)
+    total_gb = int(traffic_gb) if custom and traffic_gb is not None else int(tariff.get("traffic_limit") or 0)
+    hwid = int(devices) if custom and devices is not None else int(tariff.get("device_limit") or 0)
+    await _renew_apply(
+        session,
+        key,
+        new_expiry=int(key.expiry_time or 0),
+        total_gb=total_gb,
+        hwid=hwid,
+        reset_traffic=False,
+        tariff_id=tariff_id,
+    )
+    if custom:
         await save_key_tariff_selection(session, UserId(key.user_id), key.email, tariff_id, devices, traffic_gb)
-        total_gb = int(traffic_gb) if traffic_gb else int(tariff.get("traffic_limit") or 0)
-        hwid = int(devices) if devices else int(tariff.get("device_limit") or 0)
     else:
         await reset_key_tariff_state(session, UserId(key.user_id), key.email, tariff_id)
-        total_gb = int(tariff.get("traffic_limit") or 0)
-        hwid = int(tariff.get("device_limit") or 0)
-    key.tariff_id = tariff_id
-    await _renew_apply(
-        session, key, new_expiry=int(key.expiry_time or 0), total_gb=total_gb, hwid=hwid, reset_traffic=False
-    )
     logger.info(f"[Site:Subs] Тариф подписки {client_id} сменён на {tariff_id}")
     return {"message": "Тариф изменён", "tariff_id": tariff_id}
 
@@ -307,17 +332,24 @@ async def sub_set_limits(
     if "traffic_limit" in payload:
         await require_admin_action(session, identity, PERM_KEY_TRAFFIC)
     key = await _resolve(session, client_id)
+    key = await lock_owned_key_for_operation(session, key.user_id, key.client_id, key.email)
+    if key is None:
+        raise HTTPException(status_code=409, detail="Подписка или её владелец изменились")
     device_limit = payload.get("device_limit")
     traffic_limit = payload.get("traffic_limit")
-    if device_limit is not None:
-        key.current_device_limit = int(device_limit)
-    if traffic_limit is not None:
-        key.current_traffic_limit = int(traffic_limit)
     tariff = await get_tariff_by_id(session, key.tariff_id) if key.tariff_id else None
     total_gb, hwid = _limits_for(key, tariff)
+    if device_limit is not None:
+        hwid = int(device_limit)
+    if traffic_limit is not None:
+        total_gb = int(traffic_limit)
     await _renew_apply(
         session, key, new_expiry=int(key.expiry_time or 0), total_gb=total_gb, hwid=hwid, reset_traffic=False
     )
+    if device_limit is not None:
+        key.current_device_limit = hwid
+    if traffic_limit is not None:
+        key.current_traffic_limit = total_gb
     logger.info(f"[Site:Subs] Лимиты подписки {client_id}: устройств {device_limit}, трафик {traffic_limit} ГБ")
     return {"device_limit": key.current_device_limit, "traffic_limit": key.current_traffic_limit}
 
@@ -332,6 +364,9 @@ async def sub_set_alias(
     """Изменить псевдоним подписки."""
     await require_admin_action(session, identity, PERM_KEY_VIEW)
     key = await _resolve(session, client_id)
+    key = await lock_owned_key_for_operation(session, key.user_id, key.client_id, key.email)
+    if key is None:
+        raise HTTPException(status_code=409, detail="Подписка или её владелец изменились")
     alias = payload.get("alias")
     key.alias = (str(alias).strip() or None) if alias is not None else None
     from database.keys import invalidate_key_details_by_client_id
@@ -349,17 +384,17 @@ async def sub_freeze(
     """Заморозить подписку."""
     await require_admin_action(session, identity, PERM_KEY_FREEZE)
     key = await _resolve(session, client_id)
+    key = await lock_owned_key_for_operation(session, key.user_id, key.client_id, key.email)
+    if key is None:
+        raise HTTPException(status_code=409, detail="Подписка или её владелец изменились")
     from database.keys import mark_key_as_frozen
     from services.operations.toggles import toggle_client_on_cluster
 
-    rec = await get_key_details(session, key.email)
-    result = await toggle_client_on_cluster(
-        rec["server_id"], key.email, rec["client_id"], enable=False, session=session
-    )
+    result = await toggle_client_on_cluster(key.server_id, key.email, key.client_id, enable=False, session=session)
     if result.get("status") != "success":
         raise HTTPException(status_code=502, detail="Не удалось отключить клиента на панели")
-    time_left = max(0, int(rec["expiry_time"]) - int(time.time() * 1000))
-    await mark_key_as_frozen(session, UserId(key.user_id), rec["client_id"], time_left)
+    time_left = max(0, int(key.expiry_time) - int(time.time() * 1000))
+    await mark_key_as_frozen(session, UserId(key.user_id), key.client_id, time_left)
     return {"message": "Подписка заморожена"}
 
 
@@ -372,20 +407,22 @@ async def sub_unfreeze(
     """Разморозить подписку."""
     await require_admin_action(session, identity, PERM_KEY_FREEZE)
     key = await _resolve(session, client_id)
+    key = await lock_owned_key_for_operation(session, key.user_id, key.client_id, key.email)
+    if key is None:
+        raise HTTPException(status_code=409, detail="Подписка или её владелец изменились")
     from database.keys import mark_key_as_unfrozen
     from services.operations.toggles import toggle_client_on_cluster
 
-    rec = await get_key_details(session, key.email)
-    result = await toggle_client_on_cluster(rec["server_id"], key.email, rec["client_id"], enable=True, session=session)
+    result = await toggle_client_on_cluster(key.server_id, key.email, key.client_id, enable=True, session=session)
     if result.get("status") != "success":
         raise HTTPException(status_code=502, detail="Не удалось включить клиента на панели")
-    tariff = await get_tariff_by_id(session, rec["tariff_id"]) if rec.get("tariff_id") else None
+    tariff = await get_tariff_by_id(session, key.tariff_id) if key.tariff_id else None
     total_gb, hwid = _limits_for(key, tariff)
     now_ms = int(time.time() * 1000)
-    leftover = max(0, int(rec["expiry_time"]))
+    leftover = max(0, int(key.expiry_time))
     new_expiry = leftover if leftover > now_ms else now_ms + leftover
     await _renew_apply(session, key, new_expiry=new_expiry, total_gb=total_gb, hwid=hwid, reset_traffic=False)
-    await mark_key_as_unfrozen(session, UserId(key.user_id), rec["client_id"], new_expiry)
+    await mark_key_as_unfrozen(session, UserId(key.user_id), key.client_id, new_expiry)
     return {"message": "Подписка разморожена"}
 
 
@@ -399,6 +436,9 @@ async def sub_change_location(
     """Перенос подписки на другой кластер/страну."""
     await require_admin_action(session, identity, PERM_KEY_LOCATION)
     key = await _resolve(session, client_id)
+    key = await lock_owned_key_for_operation(session, key.user_id, key.client_id, key.email)
+    if key is None:
+        raise HTTPException(status_code=409, detail="Подписка или её владелец изменились")
     cluster = str(payload.get("cluster") or "").strip() or None
     country = str(payload.get("country") or "").strip() or None
     if not cluster and not country:
@@ -420,6 +460,9 @@ async def sub_reissue(
     """Перевыпуск подписки (пересборка на кластере, ссылка обновляется)."""
     await require_admin_action(session, identity, PERM_KEY_REISSUE)
     key = await _resolve(session, client_id)
+    key = await lock_owned_key_for_operation(session, key.user_id, key.client_id, key.email)
+    if key is None:
+        raise HTTPException(status_code=409, detail="Подписка или её владелец изменились")
     cluster = str((payload or {}).get("cluster") or "").strip() or key.server_id
     if cluster != key.server_id:
         await require_admin_action(session, identity, PERM_KEY_LOCATION)
@@ -439,12 +482,46 @@ async def sub_delete(
     """Удалить подписку с кластера и из БД."""
     await require_admin_action(session, identity, PERM_KEY_DELETE)
     key = await _resolve(session, client_id)
+    key = await lock_owned_key_for_operation(session, key.user_id, key.client_id, key.email)
+    if key is None:
+        raise HTTPException(status_code=409, detail="Подписка или её владелец изменились")
     from services.operations import delete_key_from_cluster
 
-    await delete_key_from_cluster(session=session, email=key.email, client_id=key.client_id, cluster_id=key.server_id)
+    deleted = await delete_key_from_cluster(
+        session=session, email=key.email, client_id=key.client_id, cluster_id=key.server_id
+    )
+    if deleted is not True:
+        raise HTTPException(status_code=502, detail="Не удалось удалить подписку на панели")
     await session.delete(key)
     logger.info(f"[Site:Subs] Подписка {client_id} удалена")
     return {"message": "Подписка удалена"}
+
+
+@asynccontextmanager
+async def _hwid_api(session: AsyncSession, key: Key, *, write: bool = False):
+    """Открывает панель устройств для проверенной подписки."""
+    from panels.remnawave_runtime import remnawave_api
+    from settings.config import REMNAWAVE_LOGIN, REMNAWAVE_PASSWORD
+
+    if write:
+        key = await lock_owned_key_for_operation(session, key.user_id, key.client_id, key.email)
+        if key is None:
+            raise HTTPException(status_code=409, detail="Подписка или её владелец изменились")
+    _, _, api_url = await key_panel_placement(session, key, require_enabled=True)
+    if not api_url:
+        if write:
+            raise HTTPException(status_code=400, detail="Не Remnawave-подписка")
+        yield None
+        return
+    async with remnawave_api(api_url) as api:
+        api.bind_subscription(key.client_id, key.email, key_panel_subscription_url(key))
+        if not await api.login(REMNAWAVE_LOGIN, REMNAWAVE_PASSWORD):
+            raise HTTPException(status_code=502, detail="Remnawave недоступен")
+        try:
+            yield api
+        finally:
+            if write:
+                await invalidate_key_devices_cache(key, api_url)
 
 
 @subs_router.get("/{client_id}/hwid")
@@ -455,24 +532,11 @@ async def sub_hwid_devices(
 ):
     """Список HWID-устройств подписки (Remnawave)."""
     await require_admin_action(session, identity, PERM_KEY_DEVICES)
-    from panels.remnawave_runtime import remnawave_api
-
     key = await _resolve(session, client_id)
-    from database.servers import get_servers
-    from settings.config import REMNAWAVE_LOGIN, REMNAWAVE_PASSWORD
-
-    servers_map = await get_servers(session)
-    cluster = servers_map.get(key.server_id) or [
-        s for lst in servers_map.values() for s in lst if s.get("server_name") == key.server_id
-    ]
-    remna_node = next((s for s in (cluster or []) if str(s.get("panel_type", "")).lower() == "remnawave"), None)
-    if not remna_node:
-        return {"devices": [], "supported": False}
     try:
-        async with remnawave_api(remna_node["api_url"]) as api:
-            api.bind_subscription(client_id, key.email, key.remnawave_link or key.key)
-            if not await api.login(REMNAWAVE_LOGIN, REMNAWAVE_PASSWORD):
-                raise HTTPException(status_code=502, detail="Remnawave недоступен")
+        async with _hwid_api(session, key) as api:
+            if api is None:
+                return {"devices": [], "supported": False}
             devices = await api.get_user_hwid_devices(client_id, username=key.email)
             if devices is None:
                 raise HTTPException(status_code=502, detail=MY_DEVICES_UNAVAILABLE_TEXT)
@@ -493,26 +557,11 @@ async def sub_hwid_unbind(
 ):
     """Отвязать одно HWID-устройство."""
     await require_admin_action(session, identity, PERM_KEY_DEVICES)
-    from panels.remnawave_runtime import remnawave_api
-
     key = await _resolve(session, client_id)
     hwid = str(payload.get("hwid") or "").strip()
     if not hwid:
         raise HTTPException(status_code=400, detail="Не указан hwid")
-    from database.servers import get_servers
-    from settings.config import REMNAWAVE_LOGIN, REMNAWAVE_PASSWORD
-
-    servers_map = await get_servers(session)
-    cluster = servers_map.get(key.server_id) or [
-        s for lst in servers_map.values() for s in lst if s.get("server_name") == key.server_id
-    ]
-    remna_node = next((s for s in (cluster or []) if str(s.get("panel_type", "")).lower() == "remnawave"), None)
-    if not remna_node:
-        raise HTTPException(status_code=400, detail="Не Remnawave-подписка")
-    async with remnawave_api(remna_node["api_url"]) as api:
-        api.bind_subscription(client_id, key.email, key.remnawave_link or key.key)
-        if not await api.login(REMNAWAVE_LOGIN, REMNAWAVE_PASSWORD):
-            raise HTTPException(status_code=502, detail="Remnawave недоступен")
+    async with _hwid_api(session, key, write=True) as api:
         if await api.delete_user_hwid_device(client_id, hwid, username=key.email) is not True:
             raise HTTPException(status_code=502, detail=MY_DEVICES_UPDATE_FAILED_TEXT)
         return {"message": "Устройство отвязано"}
@@ -526,23 +575,8 @@ async def sub_hwid_reset(
 ):
     """Сбросить все HWID-устройства подписки."""
     await require_admin_action(session, identity, PERM_KEY_DEVICES)
-    from panels.remnawave_runtime import remnawave_api
-
     key = await _resolve(session, client_id)
-    from database.servers import get_servers
-    from settings.config import REMNAWAVE_LOGIN, REMNAWAVE_PASSWORD
-
-    servers_map = await get_servers(session)
-    cluster = servers_map.get(key.server_id) or [
-        s for lst in servers_map.values() for s in lst if s.get("server_name") == key.server_id
-    ]
-    remna_node = next((s for s in (cluster or []) if str(s.get("panel_type", "")).lower() == "remnawave"), None)
-    if not remna_node:
-        raise HTTPException(status_code=400, detail="Не Remnawave-подписка")
-    async with remnawave_api(remna_node["api_url"]) as api:
-        api.bind_subscription(client_id, key.email, key.remnawave_link or key.key)
-        if not await api.login(REMNAWAVE_LOGIN, REMNAWAVE_PASSWORD):
-            raise HTTPException(status_code=502, detail="Remnawave недоступен")
+    async with _hwid_api(session, key, write=True) as api:
         devices = await api.get_user_hwid_devices(client_id, username=key.email)
         if devices is None:
             raise HTTPException(status_code=502, detail=MY_DEVICES_UNAVAILABLE_TEXT)

@@ -1,9 +1,13 @@
-from datetime import datetime
+import hashlib
+import json
+
+from datetime import UTC, datetime
 
 from sqlalchemy import (
     BigInteger,
     Boolean,
     Column,
+    ColumnElement,
     Date,
     DateTime,
     Float,
@@ -12,8 +16,11 @@ from sqlalchemy import (
     Integer,
     String,
     UniqueConstraint,
+    func,
     text,
 )
+from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.ext.hybrid import hybrid_property
 
 from ._base import Base, DictLikeMixin
 
@@ -31,6 +38,7 @@ class Key(DictLikeMixin, Base):
     expiry_time = Column(BigInteger, index=True)
     key = Column(String)
     server_id = Column(String, index=True)
+    location_revision = Column(String(36), nullable=True)
     remnawave_link = Column(String)
     tariff_id = Column(Integer, ForeignKey("tariffs.id", ondelete="SET NULL"), index=True)
     is_frozen = Column(Boolean, default=False)
@@ -44,6 +52,28 @@ class Key(DictLikeMixin, Base):
 
     current_device_limit = Column(Integer, nullable=True)
     current_traffic_limit = Column(BigInteger, nullable=True)
+    last_tariff_change_at = Column(DateTime, nullable=True)
+    traffic_reset_state = Column(JSONB(none_as_null=True), nullable=True)
+    cashback_basis = Column(JSONB(none_as_null=True), nullable=True)
+
+    @hybrid_property
+    def subscription_link(self) -> str | None:
+        """Возвращает выданную ссылку с резервом на ссылку панели."""
+        return self.key if self.key is not None else self.remnawave_link
+
+    @subscription_link.inplace.expression
+    @classmethod
+    def _subscription_link_expression(cls) -> ColumnElement[str | None]:
+        """Выбирает ту же ссылку при чтении через SQL."""
+        return func.coalesce(cls.key, cls.remnawave_link)
+
+    @property
+    def cashback_basis_revision(self) -> str | None:
+        """Возвращает отпечаток учтённого кэшбэка для проверки котировки."""
+        if not self.cashback_basis:
+            return None
+        basis = json.dumps(self.cashback_basis, sort_keys=True, separators=(",", ":"))
+        return hashlib.sha256(basis.encode()).hexdigest()
 
 
 class KeyTrafficHistory(DictLikeMixin, Base):
@@ -61,7 +91,10 @@ class KeyTrafficHistory(DictLikeMixin, Base):
     limit_gb = Column(Float, nullable=True)
     snapshot_date = Column(Date, nullable=False)
     created_at = Column(
-        DateTime(timezone=True), nullable=False, default=datetime.utcnow, server_default=text("CURRENT_TIMESTAMP")
+        DateTime(timezone=True),
+        nullable=False,
+        default=lambda: datetime.now(UTC),
+        server_default=text("CURRENT_TIMESTAMP"),
     )
 
 

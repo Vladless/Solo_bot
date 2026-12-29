@@ -1,5 +1,8 @@
 import re
 
+from collections.abc import Iterable
+from html import escape, unescape
+
 
 MENU_TEXT_EM = 15.6
 QUOTE_TEXT_EM = 14.8
@@ -21,6 +24,8 @@ def char_width(char: str) -> float:
     """Возвращает ширину символа в долях em."""
     if char == " ":
         return 0.26
+    if char == "\u2007":
+        return 0.6
     if char == "-":
         return 0.33
     if char in _NARROW:
@@ -112,7 +117,7 @@ def _table(rows: list[str]) -> str | None:
     if len(rows) < 2:
         return None
     pairs = [row.split(": ", 1) for row in rows]
-    if not all(len(pair) == 2 and pair[0] and "<" not in pair[0] for pair in pairs):
+    if not all(len(pair) == 2 and _is_label(pair[0]) and "<" not in pair[1] for pair in pairs):
         return None
     labels = [branch(label, index == len(pairs) - 1) for index, (label, _) in enumerate(pairs)]
     width = max(LABEL_COLUMN + 2, max(len(label) for label in labels))
@@ -122,71 +127,113 @@ def _table(rows: list[str]) -> str | None:
     return "\n".join(aligned)
 
 
-_CODE_BLOCK_RE = re.compile(r"<code>(.*?)</code>", re.S)
+_CODE_BLOCK_RE = re.compile(r"<pre\b[^>]*>.*?</pre>|<code>([^<]*)</code>", re.S)
+_TREE_PREFIX_RE = re.compile(r"^[ \t]*[├└│][─├└│ \t]*")
+_CELL_RE = re.compile(r"([├└│][─├└│]* )<code>([^<\n]+)</code>(\u2007* +)(<code>[^\n]+?)(?=</blockquote>|\n|$)")
+_QUOTE_RE = re.compile(r"<blockquote\b[^>]*>.*?</blockquote>", re.S)
 
 
-_COLUMN_GAP_RE = re.compile(r"\s{2,}")
+def _is_label(text: str) -> bool:
+    """Отличает метку от начала JSON, команды или ссылки."""
+    label = _TREE_PREFIX_RE.sub("", text).strip()
+    return (
+        bool(label) and "<" not in label and "://" not in label and not label.startswith(("{", "[", '"', "/", "&quot;"))
+    )
 
 
 def _split_pair(row: str) -> tuple[str, str] | None:
-    """Разбирает строку таблицы на метку и значение: и «метка: значение», и уже выравненную."""
+    """Разбирает поле, не затрагивая пробелы и двоеточия внутри значения."""
+    boundary = row.find(": <code>")
+    if boundary > 0 and _is_label(row[:boundary]):
+        return row[:boundary], row[boundary + 2 :]
     label, sep, value = row.partition(": ")
-    if sep and label.strip() and "<" not in label:
+    if not sep and row.startswith(_TREE_CHARS):
+        label, sep, value = row.partition("  ")
+        value = value.lstrip()
+    if sep and _is_label(label) and value.strip():
         return label, value
-
-    parts = _COLUMN_GAP_RE.split(row.strip(), maxsplit=1)
-    if len(parts) == 2 and parts[0] and parts[1] and "<" not in parts[0]:
-        return parts[0], parts[1]
     return None
 
 
+def copy_fields(values: Iterable[object], separator: str = ", ") -> str:
+    """Разделяет самостоятельные значения, оставляя разделитель вне кода."""
+    return separator.join(_mono(escape(str(value), quote=False)) for value in values)
+
+
+def _mono(text: str) -> str:
+    """Оставляет отступы снаружи и сохраняет уже размеченные фрагменты."""
+    value = text.strip()
+    if not value or _TAG_RE.search(value):
+        return text
+    return text.replace(value, f"<code>{value}</code>", 1)
+
+
+def _copy_rows(rows: list[str], *, tree: bool) -> str:
+    """Разделяет строки, метки и значения, оставляя ветки дерева вне кода."""
+    pairs = [_split_pair(row) for row in rows]
+    table = all(pairs)
+    lines = []
+    for index, (row, pair) in enumerate(zip(rows, pairs, strict=True)):
+        label, value = pair if pair else (row, "")
+        if table or (tree and len(rows) > 1 and label.strip()):
+            label = branch(label, index == len(rows) - 1)
+        prefix = _TREE_PREFIX_RE.match(label)
+        head = prefix.group() if prefix else ""
+        line = head + _mono(label[len(head) :])
+        if pair:
+            line += (" " if table else ": ") + _mono(value)
+        lines.append(line)
+    return "\n".join(lines)
+
+
+def _split_code(match: re.Match) -> str:
+    """Размечает таблицы шаблонов и многострочные списки, не трогая встроенный код."""
+    body = match[1]
+    if not body:
+        return match[0]
+    if "\n" not in body and not body.lstrip().startswith(_TREE_CHARS):
+        standalone = match.start() == 0 and match.end() == len(match.string)
+        quoted = match.string.endswith("<blockquote>", 0, match.start()) and match.string.startswith(
+            "</blockquote>", match.end()
+        )
+        if not (standalone or quoted):
+            return match[0]
+        if not _split_pair(body):
+            return match[0]
+    return _copy_rows(body.split("\n"), tree=False)
+
+
+def _align_tables(text: str) -> str:
+    """Выравнивает колонки экрана цифровыми пробелами вне копируемых полей."""
+    tables = []
+    width = LABEL_COLUMN + 2
+    blocks = [block.span() for block in _QUOTE_RE.finditer(text)]
+    for left, right in blocks or [(0, len(text))]:
+        cells = list(_CELL_RE.finditer(text, left, right))
+        if not cells:
+            continue
+        sizes = [len(cell[1]) + len(unescape(cell[2])) for cell in cells]
+        local = max(LABEL_COLUMN + 2, max(sizes))
+        available = MONO_LINE_LIMIT - 2 - max(len(unescape(strip_tags(cell[4]))) for cell in cells)
+        if local <= available:
+            width = max(width, local)
+        tables.append((cells, sizes, local, available))
+
+    result = []
+    start = 0
+    for cells, sizes, local, available in tables:
+        column = max(local, width) if width <= available else local
+        for cell, size in zip(cells, sizes, strict=True):
+            result.append(text[start : cell.start(3)])
+            result.append("\u2007" * (column - size) + ("  " if column > available else " "))
+            start = cell.end(3)
+    result.append(text[start:])
+    return "".join(result)
+
+
 def align_screen(text: str) -> str:
-    """Выравнивает значения таблиц по одной вертикали, метка и значение — отдельными моноблоками."""
-    blocks: list[list[str]] = []
-    for body in _CODE_BLOCK_RE.findall(text):
-        rows = [row for row in body.split("\n") if row.strip()]
-        pairs = [_split_pair(row) for row in rows]
-        blocks.append(rows if rows and all(pairs) else [])
-
-    def cells_of(rows: list[str]) -> list[tuple[str, str]]:
-        return [
-            (branch(_split_pair(row)[0], index == len(rows) - 1), _split_pair(row)[1]) for index, row in enumerate(rows)
-        ]
-
-    aligned = [rows for rows in blocks if rows]
-    width = 0
-    while aligned:
-        cells = [cell for rows in aligned for cell in cells_of(rows)]
-        width = max(LABEL_COLUMN + 2, max(len(label) for label, _ in cells))
-        if max(width + 2 + len(value) for _, value in cells) <= MONO_LINE_LIMIT:
-            break
-        widest = max(aligned, key=lambda rows: max(len(label) for label, _ in cells_of(rows)))
-        aligned.remove(widest)
-
-    order = iter(blocks)
-
-    def render(match: re.Match) -> str:
-        rows = next(order)
-        if not rows:
-            return match.group(0)
-        if rows not in aligned:
-            pairs = [_split_pair(row) for row in rows]
-            if all(pairs):
-                cells = cells_of(rows)
-                fallback_width = max(LABEL_COLUMN + 2, max(len(label) for label, _ in cells))
-                return "\n".join(
-                    f"<code>{label.ljust(fallback_width)}</code>  <code>{value}</code>" for label, value in cells
-                )
-            lines = [branch(row, index == len(rows) - 1) for index, row in enumerate(rows)]
-            return "<code>" + "\n".join(lines) + "</code>"
-        lines = []
-        for index, row in enumerate(rows):
-            label, value = _split_pair(row)
-            cell = branch(label, index == len(rows) - 1).ljust(width)
-            lines.append(f"<code>{cell}</code> <code>{value}</code>")
-        return "\n".join(lines)
-
-    return _CODE_BLOCK_RE.sub(render, text)
+    """Оформляет экран, сохраняя границы копирования при повторной сборке."""
+    return _align_tables(_CODE_BLOCK_RE.sub(_split_code, text))
 
 
 def quote(*paragraphs: str, wide: bool = False) -> str:
@@ -196,9 +243,9 @@ def quote(*paragraphs: str, wide: bool = False) -> str:
     for paragraph in paragraphs:
         if not paragraph:
             continue
-        table = _table([line for line in paragraph.split("\n") if line])
-        blocks.append(f"<code>{table}</code>" if table else wrap_text(paragraph, width))
-    return "<blockquote>" + "\n\n".join(blocks) + "</blockquote>" if blocks else ""
+        rows = [line for line in paragraph.split("\n") if line]
+        blocks.append(_copy_rows(rows, tree=True) if _table(rows) else wrap_text(paragraph, width))
+    return align_screen("<blockquote>" + "\n\n".join(blocks) + "</blockquote>") if blocks else ""
 
 
 def table_text(*lines: str) -> str:
@@ -216,10 +263,12 @@ def table_text(*lines: str) -> str:
 
 def section(title: str, *lines: str) -> str:
     """Возвращает подписанный блок данных: заголовок и таблица под ним."""
-    table = table_text(*lines)
-    if not table:
+    entries = [line for line in lines if line]
+    if not entries:
         return ""
-    return f"<b>{title}</b>\n<blockquote><code>{table}</code></blockquote>"
+    rows = [row for entry in entries for row in entry.split("\n")]
+    body = _copy_rows(rows, tree=len(entries) > 1)
+    return _align_tables(f"<b>{title}</b>\n<blockquote>{body}</blockquote>")
 
 
 def note(title: str, *paragraphs: str) -> str:

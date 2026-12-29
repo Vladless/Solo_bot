@@ -1,18 +1,18 @@
 from __future__ import annotations
 
+import re
 import uuid
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING, Any
 
 from sqlalchemy import select
 
+from core.settings.money_config import cashback_quote
 from database import (
-    add_referral,
     get_balance,
-    get_referral_by_referred_id,
     store_gift_link,
     update_balance,
     update_trial,
@@ -26,10 +26,15 @@ from database.gifts import (
     record_gift_usage,
 )
 from database.models import Gift, GiftUsage, Identity, User
+from database.models.gifts import GiftCashbackRule
 from database.tariffs import get_tariff_by_id
+from database.timestamps import utc_now_naive
 from database.web_notifications import notify_web
 from logger import logger
-from services.formatting import format_days, format_months, get_gift_link, get_plural_form, get_site_gift_link
+from services.formatting import format_duration_days, get_gift_link, get_plural_form, get_site_gift_link
+from services.invitation_registration import register_invited_user
+from services.payments import cashback_metadata, credit_cashback, record_paid_purchase
+from services.resource_events import defer_resource_change
 
 from .errors import InsufficientFundsError, NotFoundError, ValidationError
 
@@ -44,6 +49,7 @@ class GiftRedeemResult:
     gift_id: str
     tariff_id: int
     duration_days: int
+    client_id: str | None = None
 
 
 @dataclass
@@ -56,6 +62,9 @@ class GiftCreateResult:
     duration_text: str
     expiry_time: datetime
     price_charged: int
+    cashback_rub: int = 0
+    pending_cashback_rub: int = 0
+    gift_rule: GiftCashbackRule = "purchase"
 
 
 def normalize_gift_code(raw: str) -> str:
@@ -73,10 +82,6 @@ def normalize_gift_code(raw: str) -> str:
             token = s[idx + len(prefix) :]
             return token.split("&")[0].split("?")[0].split("#")[0].strip()
     return s.split("?")[0].split("#")[0].strip()
-
-
-def _format_duration(days: int) -> str:
-    return format_months(days // 30) if days % 30 == 0 else format_days(days)
 
 
 def _format_devices_limit(value: int | None) -> str | None:
@@ -215,33 +220,102 @@ async def format_gift_limits_display(
     return " • ".join(parts) if parts else "—"
 
 
+def gift_cashback_status(gift: Gift) -> str | None:
+    """Возвращает статус обещанного кэшбэка с учётом срока ссылки."""
+    offer = gift.cashback_offer
+    if not offer or not offer["reward_rub"]:
+        return None
+    if offer["status"] == "pending" and gift.expiry_time and gift.expiry_time <= utc_now_naive():
+        return "expired"
+    return offer["status"]
+
+
+async def gift_claim_error(session: AsyncSession, gift: Gift, recipient_id: int) -> str | None:
+    """Проверяет получателя, срок и число доступных активаций подарка."""
+    if gift.expiry_time and gift.expiry_time <= utc_now_naive():
+        return "Срок действия подарка истёк"
+    if gift.sender_user_id == recipient_id:
+        return "Нельзя активировать подарок, который вы создали сами"
+    if await get_gift_usage(session, gift.gift_id, recipient_id) is not None:
+        return "Вы уже активировали этот подарок"
+    if not gift.is_unlimited:
+        if gift.is_used or gift.recipient_user_id:
+            return "Этот подарок уже был использован"
+        if await count_gift_usages(session, gift.gift_id) >= (gift.max_usages or 1):
+            return "Лимит активаций подарка исчерпан"
+    return None
+
+
 async def mark_gift_redeemed_if_complete(
     session: AsyncSession,
     gift: Gift,
     recipient_user_id: int,
     recipient_tg_id: int | None,
 ) -> None:
-    if gift.is_unlimited:
+    """Закрывает использованный подарок и учитывает приглашение после выдачи подписки."""
+    from database.invite_attribution import record_gift_invitation
+
+    exhausted = False
+    if not gift.is_unlimited:
+        usage_count = await count_gift_usages(session, gift.gift_id)
+        exhausted = usage_count >= (gift.max_usages or 1)
+        if exhausted:
+            await mark_gift_fully_redeemed(session, gift.gift_id, recipient_user_id, recipient_tg_id)
+
+    if not gift.sender_user_id or gift.sender_user_id == recipient_user_id:
         return
+    rule = gift.gift_rule
+    is_new = await record_gift_invitation(
+        session,
+        gift_id=gift.gift_id,
+        sender_user_id=gift.sender_user_id,
+        recipient_user_id=recipient_user_id,
+        new_only=rule == "new_activation",
+    )
+    if is_new:
+        sender = await session.get(User, gift.sender_user_id)
+        recipient = await session.get(User, recipient_user_id)
+        if sender is not None and recipient is not None:
+            await register_invited_user(session, sender, recipient, context="gift", gift_id=gift.gift_id)
+    offer = gift.cashback_offer
+    if not offer or offer["status"] != "pending":
+        return
+    if rule == "activation" or (rule == "new_activation" and is_new):
+        metadata = {**offer["metadata"], "gift_rule": rule, "recipient_user_id": recipient_user_id}
+        await credit_cashback(session, UserId(gift.sender_user_id), offer["reward_rub"], metadata)
+        gift.cashback_offer = {**offer, "status": "credited"}
+    elif exhausted:
+        gift.cashback_offer = {**offer, "status": "ineligible"}
 
-    usage_count = await count_gift_usages(session, gift.gift_id)
-    max_usages = gift.max_usages
-    should_mark = (max_usages is not None and usage_count >= max_usages) or (max_usages is None and usage_count >= 1)
-    if should_mark:
-        await mark_gift_fully_redeemed(session, gift.gift_id, recipient_user_id, recipient_tg_id)
+
+async def complete_gift_activation(session: AsyncSession, gift: Gift, user_id: int, tg_id: int | None) -> None:
+    """Учитывает выданный подарок, получателя и награду в одной транзакции."""
+    await update_trial(session, UserId(user_id), 1)
+    await record_gift_usage(session, gift.gift_id, user_id, tg_id)
+    await mark_gift_redeemed_if_complete(session, gift, user_id, tg_id)
+    defer_resource_change(session, "core.gifts", user_id=gift.sender_user_id)
 
 
-async def redeem_gift(
+async def resolve_gift_claim(
     session: AsyncSession,
     gift_code: str,
     billing_user_ref: int,
-) -> GiftRedeemResult:
-    """Активирует подарок и создаёт ключ для получателя."""
+    *,
+    lock: bool,
+) -> tuple[Gift, User, dict]:
+    """Проверяет подарок и получателя, блокируя подарок только при активации."""
     code = normalize_gift_code(gift_code)
     if not code:
         raise ValidationError("Укажите ссылку или код подарка")
 
-    gift_info = await get_gift_locked(session, code)
+    async def find_gift(key: str) -> Gift | None:
+        return await get_gift_locked(session, key) if lock else await session.get(Gift, key)
+
+    gift_info = await find_gift(code)
+    if gift_info is None:
+        fallback = normalize_gift_code(gift_code.lower())
+        if fallback != code and re.fullmatch(r"[a-f0-9]{32}", fallback):
+            gift_info = await find_gift(fallback)
     if not gift_info:
         raise NotFoundError("Подарок не найден или срок ссылки истёк")
 
@@ -249,58 +323,27 @@ async def redeem_gift(
     if wu is None:
         raise NotFoundError("Пользователь не найден")
 
-    if gift_info.expiry_time and gift_info.expiry_time < datetime.utcnow():
-        raise ValidationError("Срок действия подарка истёк")
-
-    if gift_info.sender_user_id == wu.id:
-        raise ValidationError("Нельзя активировать подарок, который вы создали сами")
-
-    if await get_gift_usage(session, gift_info.gift_id, wu.id) is not None:
-        raise ValidationError("Вы уже активировали этот подарок")
-
-    if gift_info.recipient_user_id and not gift_info.is_unlimited:
-        raise ValidationError("Этот подарок уже был активирован другим пользователем")
-
-    if not gift_info.is_unlimited:
-        usage_count = await count_gift_usages(session, gift_info.gift_id)
-        if (
-            gift_info.is_used
-            or (gift_info.max_usages is not None and usage_count >= gift_info.max_usages)
-            or (gift_info.max_usages is None and gift_info.recipient_user_id is not None)
-        ):
-            raise ValidationError("Этот подарок уже был использован")
-
-    existing_referral = await get_referral_by_referred_id(session, UserId(wu.id))
-    if not existing_referral and gift_info.sender_user_id:
-        created_at = getattr(wu, "created_at", None)
-        if created_at is not None:
-            if created_at.tzinfo is None:
-                created_at = created_at.replace(tzinfo=timezone.utc)
-            is_fresh_user = (datetime.now(timezone.utc) - created_at) <= timedelta(minutes=5)
-        else:
-            is_fresh_user = False
-        trial_value = int(getattr(wu, "trial", 0) or 0)
-        if is_fresh_user and trial_value == 0:
-            from hooks.hooks import run_hooks
-
-            sender = await resolve_user_optional(session, UserId(gift_info.sender_user_id))
-            results = await run_hooks(
-                "referral_register",
-                referrer=sender.tg_id if sender is not None else None,
-                referred=wu.tg_id,
-                referrer_user_id=UserId(gift_info.sender_user_id),
-                referred_user_id=UserId(wu.id),
-                context="gift_web",
-                session=session,
-            )
-            if not (results and "HANDLED" in results):
-                await add_referral(session, UserId(wu.id), UserId(gift_info.sender_user_id))
-
-    await update_trial(session, UserId(wu.id), 1)
+    error = await gift_claim_error(session, gift_info, wu.id)
+    if error:
+        raise ValidationError(error)
 
     tariff = await get_tariff_by_id(session, int(gift_info.tariff_id)) if gift_info.tariff_id else None
     if not tariff:
         raise NotFoundError("Тариф, связанный с подарком, не найден")
+    return gift_info, wu, tariff
+
+
+async def redeem_gift(
+    session: AsyncSession,
+    gift_code: str,
+    billing_user_ref: int,
+    *,
+    check_claim: Callable[[Gift, dict], None] | None = None,
+) -> GiftRedeemResult:
+    """Сверяет условия под блокировкой и выдаёт подписку получателю."""
+    gift_info, wu, tariff = await resolve_gift_claim(session, gift_code, billing_user_ref, lock=True)
+    if check_claim is not None:
+        check_claim(gift_info, tariff)
 
     from services.keys import create_vpn_key_headless
 
@@ -311,7 +354,7 @@ async def redeem_gift(
     selected_traffic_gb = getattr(gift_info, "selected_traffic_gb", None)
     selected_price_rub = getattr(gift_info, "selected_price_rub", None)
 
-    await create_vpn_key_headless(
+    created = await create_vpn_key_headless(
         session=session,
         tg_id=UserId(wu.id),
         expiry_time=expiry_time,
@@ -320,13 +363,12 @@ async def redeem_gift(
         selected_traffic_gb=int(selected_traffic_gb) if selected_traffic_gb is not None else None,
         selected_price_rub=int(selected_price_rub) if selected_price_rub is not None else None,
         skip_balance_charge=True,
+        gift_paid_rub=int(selected_price_rub or 0),
     )
 
-    await record_gift_usage(session, gift_info.gift_id, wu.id, wu.tg_id)
-    await session.flush()
-    await mark_gift_redeemed_if_complete(session, gift_info, wu.id, wu.tg_id)
+    await complete_gift_activation(session, gift_info, wu.id, wu.tg_id)
 
-    duration_text = _format_duration(duration_days)
+    duration_text = format_duration_days(duration_days)
 
     try:
         await notify_web(
@@ -355,6 +397,7 @@ async def redeem_gift(
         gift_id=gift_info.gift_id,
         tariff_id=int(tariff["id"]),
         duration_days=duration_days,
+        client_id=getattr(created, "client_id", None),
     )
 
 
@@ -383,10 +426,20 @@ async def create_gift(
             )
 
     duration_days = int(tariff["duration_days"] or 0)
-    expiry_time = datetime.utcnow() + timedelta(days=duration_days)
+    expiry_time = utc_now_naive() + timedelta(days=duration_days)
     gift_id = uuid.uuid4().hex
     gift_link = get_gift_link(sender_user_ref, gift_id)
     site_gift_link = get_site_gift_link(gift_id)
+
+    quote = cashback_quote("gift_create", price_to_charge)
+    offer = None
+    if quote.gift_rule != "purchase" and quote.status == "active":
+        offer = {
+            "status": "pending" if quote.reward_rub else "zero",
+            "reward_rub": quote.reward_rub,
+            "gift_rule": quote.gift_rule,
+            "metadata": cashback_metadata(session, "gift_create", gift_id, price_to_charge, quote),
+        }
 
     await store_gift_link(
         session=session,
@@ -400,6 +453,11 @@ async def create_gift(
         selected_device_limit=selected_device_limit,
         selected_traffic_gb=selected_traffic_gb,
         selected_price_rub=price_to_charge,
+        cashback_offer=offer,
+    )
+
+    cashback_rub = await record_paid_purchase(
+        session, sender_user_ref, price_to_charge, "gift_create", gift_id, quote=quote
     )
 
     return GiftCreateResult(
@@ -408,7 +466,10 @@ async def create_gift(
         site_gift_link=site_gift_link,
         tariff_name=tariff["name"],
         duration_days=duration_days,
-        duration_text=_format_duration(duration_days),
+        duration_text=format_duration_days(duration_days),
         expiry_time=expiry_time,
         price_charged=price_to_charge,
+        cashback_rub=cashback_rub,
+        pending_cashback_rub=offer["reward_rub"] if offer else 0,
+        gift_rule=quote.gift_rule,
     )

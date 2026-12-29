@@ -1,7 +1,7 @@
 from fastapi import HTTPException
 
 from core.settings.management_config import MANAGEMENT_SETTING_KEY
-from database.admins import get_admin_by_tg_id
+from database.admins import get_admin_by_tg_id, is_configured_web_admin
 from database.models import Admin
 from filters.admin_actions import AdminActionAccess, granular_permissions_enabled
 from filters.permissions import (
@@ -77,6 +77,8 @@ LEGACY_RESOURCE_PERMISSIONS = {
 
 async def _admin_access(session, principal) -> tuple[AdminActionAccess, frozenset[str]]:
     """Читает актуальную роль и права по Telegram администратора."""
+    if is_configured_web_admin(principal):
+        return AdminActionAccess(True, frozenset()), frozenset()
     tg_id = getattr(principal, "tg_id", None)
     configured = (ADMIN_ID,) if isinstance(ADMIN_ID, int) else ADMIN_ID
     if tg_id is not None and int(tg_id) in configured:
@@ -88,8 +90,8 @@ async def _admin_access(session, principal) -> tuple[AdminActionAccess, frozense
         if tg_id is None and not isinstance(principal, Admin) and getattr(principal, "is_admin", False):
             return AdminActionAccess(True, frozenset()), frozenset()
         raise HTTPException(status_code=403, detail=ADMIN_ACTION_PERMISSION_DENIED)
-    role = (admin.role or "admin").strip().lower()
-    if role == "designer":
+    role = (admin.role or "").strip().lower()
+    if role not in {"admin", "superadmin", "moderator"}:
         raise HTTPException(status_code=403, detail=ADMIN_ACTION_PERMISSION_DENIED)
     permissions = frozenset(normalize_permissions(admin.permissions))
     return AdminActionAccess(role != "moderator", permissions), permissions
@@ -176,6 +178,8 @@ async def require_admin_crud_permissions(
         await require_admin_action(session, principal, *required)
     elif name in ("ManualBan", "BlockedUser"):
         await require_admin_action(session, principal, PERM_USER_BAN)
+    elif name == "TrackingSource":
+        await require_admin_action(session, principal, PERM_ADS)
 
 
 async def require_legacy_resource_permission(session, admin: Admin, request) -> None:

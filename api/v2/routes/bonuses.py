@@ -4,7 +4,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from api.depends import get_session, verify_identity_token
 from api.shared.billing_actor import resolve_billing_actor
 from api.v2.schemas.web_public import DailyBonusClaimResponse, DailyBonusStateResponse
-from database.web_layout import DAILY_BONUS_BLOCK_TYPES, find_block_locations
+from database.web_layout import find_navigation_locations
 from logger import logger
 from services.daily_bonus import DailyBonusState, claim_daily_bonus, get_daily_bonus_state
 from services.errors import ServiceError
@@ -17,9 +17,9 @@ def _state_payload(state: DailyBonusState, placement: dict[str, object] | None =
     return DailyBonusStateResponse(**state.__dict__, **(placement or {}))
 
 
-async def _bonus_block_placement(session: AsyncSession) -> dict[str, object]:
+async def _bonus_block_placement(session: AsyncSession, ab: str | None = None) -> dict[str, object]:
     """Где админ поставил блок бонуса — кабинет подсвечивает эту вкладку точкой."""
-    locations = await find_block_locations(session, list(DAILY_BONUS_BLOCK_TYPES))
+    locations = await find_navigation_locations(session, "bonus.daily", ab_bucket=ab)
     if not locations:
         return {}
     block = locations[0]
@@ -27,6 +27,8 @@ async def _bonus_block_placement(session: AsyncSession) -> dict[str, object]:
         "page_slug": block.slug,
         "tab_group": block.tab_group,
         "tab_id": block.tab_id,
+        "screen_group": block.screen_group,
+        "screen_id": block.screen_id,
         "attention_dot": block.data.get("tabAttentionDot") is not False,
         "attention_dot_color": str(block.data.get("attentionDotColor") or ""),
     }
@@ -41,7 +43,7 @@ async def get_my_daily_bonus(
     """Состояние ежедневного бонуса текущего пользователя."""
     user_id, _ = await resolve_billing_actor(request, identity, session)
     state = await get_daily_bonus_state(session, user_id)
-    return _state_payload(state, await _bonus_block_placement(session))
+    return _state_payload(state, await _bonus_block_placement(session, request.query_params.get("ab")))
 
 
 @router.post("/daily/me/claim", response_model=DailyBonusClaimResponse)
@@ -80,5 +82,5 @@ async def claim_my_daily_bonus(
         amount=result.amount,
         balance=result.balance,
         streak=result.streak,
-        state=_state_payload(result.state, await _bonus_block_placement(session)),
+        state=_state_payload(result.state, await _bonus_block_placement(session, request.query_params.get("ab"))),
     )

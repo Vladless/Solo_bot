@@ -40,7 +40,7 @@ async def fetch_url_content(url: str, identifier: str) -> tuple[list[str], dict[
     try:
         timeout = aiohttp.ClientTimeout(total=5)
         async with aiohttp.ClientSession(timeout=timeout) as session:
-            async with session.get(url, ssl=False) as response:
+            async with session.get(url) as response:
                 if response.status == 200:
                     content = await response.text()
                     lines = base64.b64decode(content).decode("utf-8").split("\n")
@@ -224,7 +224,8 @@ def prepare_headers(
     subscription_info: str,
     subscription_userinfo: str,
 ) -> dict[str, str]:
-    if "Happ" in user_agent:
+    # DoDo читает те же заголовки, что и Happ: profile-title, announce, support-url, profile-web-page-url.
+    if "Happ" in user_agent or user_agent.startswith("DoDoApp/"):
         encoded_project_name = f"{project_name}"
         announce_str = HAPP_ANNOUNCE.format(subscription_info=subscription_info)
         return {
@@ -288,12 +289,17 @@ async def handle_subscription(request: web.Request) -> web.Response:
                     return web.Response(text="❌ Подписка не найдена. Получите свой ключ в боте.", status=404)
 
                 cached = await cache_get(cache_key_sub)
-                if isinstance(cached, dict) and "b" in cached and "h" in cached:
+                remnawave_link = key["remnawave_link"]
+                if (
+                    isinstance(cached, dict)
+                    and cached.get("remnawave_link") == remnawave_link
+                    and "b" in cached
+                    and "h" in cached
+                ):
                     return web.Response(text=cached["b"], headers=cached["h"])
 
                 expiry_time_ms = key["expiry_time"]
                 server_id = key["server_id"]
-                remnawave_link = key["remnawave_link"]
 
                 time_left = format_time_left(expiry_time_ms)
 
@@ -315,7 +321,7 @@ async def handle_subscription(request: web.Request) -> web.Response:
 
                 await cache_set(
                     cache_key_sub,
-                    {"b": base64_encoded, "h": dict(headers)},
+                    {"b": base64_encoded, "h": dict(headers), "remnawave_link": remnawave_link},
                     SUBSCRIPTION_RESPONSE_CACHE_TTL_SEC,
                 )
                 return web.Response(text=base64_encoded, headers=headers)

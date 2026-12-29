@@ -230,6 +230,7 @@ async def list_for_identity(session: AsyncSession, identity_id: str) -> list[Tic
 async def list_for_agent(
     session: AsyncSession,
     *,
+    identity_id: str | None = None,
     status: str | None = None,
     search: str | None = None,
     assigned_to: int | None = None,
@@ -238,6 +239,8 @@ async def list_for_agent(
     offset: int = 0,
 ) -> tuple[int, list[Ticket]]:
     conds = []
+    if identity_id is not None:
+        conds.append(Ticket.identity_id == identity_id)
     if status in STATUSES:
         conds.append(Ticket.status == status)
     if assigned_to is not None:
@@ -268,9 +271,11 @@ async def list_for_agent(
         base = base.where(*conds)
         count_base = count_base.where(*conds)
     total = int((await session.scalar(count_base)) or 0)
-    priority_rank = case((Ticket.priority == "high", 2), (Ticket.priority == "low", 0), else_=1)
+    if identity_id is None:
+        priority_rank = case((Ticket.priority == "high", 2), (Ticket.priority == "low", 0), else_=1)
+        base = base.order_by(priority_rank.desc())
     result = await session.execute(
-        base.order_by(priority_rank.desc(), Ticket.last_message_at.desc()).limit(limit).offset(offset)
+        base.order_by(Ticket.last_message_at.desc(), Ticket.id.desc()).limit(limit).offset(offset)
     )
     return total, list(result.scalars().all())
 

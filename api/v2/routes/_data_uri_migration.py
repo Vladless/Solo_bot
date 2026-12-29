@@ -4,11 +4,15 @@ import base64
 import re
 import uuid
 
+from collections.abc import AsyncIterator
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Any
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
+
+from logger import logger
 
 
 UPLOAD_DIR = Path("static/web_uploads")
@@ -26,6 +30,26 @@ _MIME_TO_EXT = {
     "video/mp4": ".mp4",
     "video/webm": ".webm",
 }
+
+
+_restore_uploads: ContextVar[list[Path] | None] = ContextVar("restore_uploads", default=None)
+
+
+async def track_restore_uploads() -> AsyncIterator[None]:
+    """Откатывает новые файлы текущего восстановления при ошибке транзакции."""
+    files = []
+    token = _restore_uploads.set(files)
+    try:
+        yield
+    except BaseException:
+        for path in files:
+            try:
+                path.unlink(missing_ok=True)
+            except OSError as exc:
+                logger.warning("[Site:Restore] Не удалось удалить временный файл {}: {}", path.name, exc)
+        raise
+    finally:
+        _restore_uploads.reset(token)
 
 
 def _save_data_uri_to_file(data_uri: str) -> str | None:
@@ -55,7 +79,12 @@ def _save_data_uri_to_file(data_uri: str) -> str | None:
             return None
     UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
     name = f"{uuid.uuid4().hex}{ext}"
-    (UPLOAD_DIR / name).write_bytes(decoded)
+    path = UPLOAD_DIR / name
+    with path.open("xb") as target:
+        files = _restore_uploads.get()
+        if files is not None:
+            files.append(path)
+        target.write(decoded)
     return f"/api/web/uploads/{name}"
 
 
