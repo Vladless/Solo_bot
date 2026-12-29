@@ -13,10 +13,41 @@ from settings import texts
 
 
 class PaymentError(ValueError):
-    def __init__(self, message: str, *, retryable: bool = False, rejected: bool = False) -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        retryable: bool = False,
+        rejected: bool = False,
+        http_status: int | None = None,
+        error: dict | None = None,
+        failure: str = "",
+    ) -> None:
         super().__init__(message)
         self.retryable = retryable
         self.rejected = rejected
+        self.http_status = http_status
+        self.failure = failure
+        error = error or {}
+        self.provider_code = self._identifier(error.get("code"), r"[A-Za-z][A-Za-z0-9_.-]{0,62}|[0-9]{1,6}")
+        self.request_id = self._identifier(error.get("request_id"), r"[A-Za-z0-9_-]{1,80}")
+        self.action = self._identifier(error.get("action"), r"[a-z_]{1,32}")
+        details = error.get("details")
+        self.limits = {}
+        if isinstance(details, dict):
+            for field in ("minimum_amount_minor", "maximum_amount_minor"):
+                value = details.get(field)
+                if isinstance(value, str | int) and re.fullmatch(r"[0-9]{1,10}", str(value)):
+                    self.limits[field] = int(value)
+
+    @staticmethod
+    def _identifier(value, pattern: str) -> str:
+        """Отбирает короткие идентификаторы без реквизитов и ключей."""
+        if not isinstance(value, str) or not re.fullmatch(pattern, value):
+            return ""
+        if re.search(r"(?i)^(phk_|bearer|sk_|secret|token|api_key)|[0-9]{10}", value):
+            return ""
+        return value
 
 
 def normalize_phone(value) -> str:
@@ -100,11 +131,15 @@ def _api_error(status: int, data: dict) -> PaymentError:
                 return PaymentError(
                     texts.PAYHOT_METHOD_AMOUNT_OUT_OF_RANGE.format(minimum=minimum, maximum=maximum),
                     rejected=status == 422,
+                    http_status=status,
+                    error=error,
                 )
         except (KeyError, InvalidOperation, TypeError, ValueError):
             pass
     return PaymentError(
         texts.PAYHOT_PROVIDER_ERROR,
+        http_status=status,
+        error=error,
         retryable=status >= 500 or status == 429 or error.get("retryable") is True,
         rejected=status in {400, 401, 403, 404, 415, 422} and error.get("retryable") is not True,
     )
@@ -138,11 +173,18 @@ async def api_request(
             ) as response:
                 raw = await response.read()
                 if len(raw) > 1048576:
-                    raise PaymentError(texts.PAYHOT_RESPONSE_TOO_LARGE)
+                    raise PaymentError(
+                        texts.PAYHOT_RESPONSE_TOO_LARGE, http_status=response.status, failure="response_too_large"
+                    )
                 try:
                     data = parse_json(raw)
                 except (ValueError, UnicodeError, RecursionError) as exc:
-                    raise PaymentError(texts.PAYHOT_RESPONSE_INVALID, retryable=response.status >= 500) from exc
+                    raise PaymentError(
+                        texts.PAYHOT_RESPONSE_INVALID,
+                        retryable=response.status >= 500,
+                        http_status=response.status,
+                        failure="invalid_json",
+                    ) from exc
                 if (
                     response.status
                     not in ({200, 201, 202} if path == "/recurring-charges" and method == "POST" else {200, 201})
@@ -150,7 +192,13 @@ async def api_request(
                 ):
                     raise _api_error(response.status, data)
                 if data.get("environment") == "sandbox":
-                    raise PaymentError(texts.PAYHOT_SANDBOX_PAYMENT_REJECTED)
+                    raise PaymentError(
+                        texts.PAYHOT_SANDBOX_PAYMENT_REJECTED, http_status=response.status, failure="sandbox"
+                    )
                 return data
     except (aiohttp.ClientError, TimeoutError) as exc:
-        raise PaymentError(texts.PAYHOT_CONNECTION_ERROR, retryable=True) from exc
+        raise PaymentError(
+            texts.PAYHOT_CONNECTION_ERROR,
+            retryable=True,
+            failure="timeout" if isinstance(exc, TimeoutError) else "connection_error",
+        ) from exc

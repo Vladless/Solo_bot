@@ -705,6 +705,47 @@ def _generate_variant_key(existing_keys: set[str], requested_key: str | None, re
         suffix += 1
 
 
+async def _standalone_tariffs(session: AsyncSession, page: WebPageResponse) -> WebPageResponse:
+    """Подставляет родные блоки старого дизайна Halo без изменения сохранённой страницы."""
+    if page.slug != "tariffs" or [b.type for b in page.blocks] != ["title", "defaultTariffsGrid", "defaultCtaBanner"]:
+        return page
+    title, grid, banner = page.blocks
+    if (
+        title.data.get("anchor") != "tariffs"
+        or grid.data.get("ctaFlowId") != "guest-purchase"
+        or banner.data.get("ctaFlowId") != "trial"
+    ):
+        return page
+    from services.web.packs import installed_pack_block_types
+
+    installed = await run_io(installed_pack_block_types)
+    native = {"haloTariffBuilder", "haloTrialCta"}
+    if not native.issubset(installed.get("halo", {}).get("types", [])):
+        return page
+    if any({grid.type, banner.type}.intersection(pack["types"]) for pack in installed.values()):
+        return page
+    landing = await session.scalars(
+        select(WebPageVariantBlock.type)
+        .join(WebPageVariant, WebPageVariant.id == WebPageVariantBlock.variant_id)
+        .where(
+            WebPageVariant.page_slug == "landing",
+            WebPageVariant.is_active.is_(True),
+            WebPageVariantBlock.type.in_(native),
+        )
+    )
+    if not native.issubset(landing):
+        return page
+    trial_data = dict(banner.data)
+    if trial_data.get("ctaLabel"):
+        trial_data.setdefault("submitLabel", trial_data["ctaLabel"])
+    blocks = [
+        title,
+        grid.model_copy(update={"type": "haloTariffBuilder"}),
+        banner.model_copy(update={"type": "haloTrialCta", "data": trial_data}),
+    ]
+    return page.model_copy(update={"blocks": blocks})
+
+
 @router.get("/api/web/pages/{slug}", response_model=WebPageResponse)
 async def get_web_page(
     slug: str,
@@ -721,11 +762,11 @@ async def get_web_page(
     ckey = cache_key("web_page", session.info.get("site_schema", "primary"), slug, variant or "", ab or "", rev)
     cached = await cache_get(ckey)
     if isinstance(cached, dict):
-        return WebPageResponse.model_validate(cached)
+        return await _standalone_tariffs(session, WebPageResponse.model_validate(cached))
     current, variants = await _resolve_variant(session, slug, variant, ab_bucket=ab)
     response = await _build_page_response(session, slug, current, variants)
     await cache_set(ckey, response.model_dump(mode="json"), 300)
-    return response
+    return await _standalone_tariffs(session, response)
 
 
 class WebNotifyRulesPayload(BaseModel):

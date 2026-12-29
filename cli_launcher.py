@@ -18,7 +18,7 @@ from datetime import datetime, timezone
 from fnmatch import fnmatch
 from time import sleep
 from urllib.error import HTTPError, URLError
-from urllib.parse import urlencode, urlsplit
+from urllib.parse import urlencode, urljoin, urlsplit
 from urllib.request import HTTPRedirectHandler, build_opener
 
 
@@ -555,7 +555,7 @@ DOCKER_BIND_HOST = "0.0.0.0"
 VENV_PYTHON = os.path.join(PROJECT_DIR, "venv", "bin", "python")
 SOLOBOT_CMD_PATH = "/usr/local/bin/solobot"
 SETTINGS_DIR = os.path.join(PROJECT_DIR, "settings")
-CLI_VERSION = "v1.3.7"
+CLI_VERSION = "v1.3.8"
 
 
 def _ensure_solobot_command() -> None:
@@ -3037,6 +3037,23 @@ WEB_TAG_DEFAULT = "latest"
 WEB_TAG_CHOICES = ("latest", "dev")
 
 
+def _web_tag_channel(tag: str) -> str | None:
+    if not isinstance(tag, str) or len(tag) > 128:
+        return None
+    if tag in WEB_TAG_CHOICES:
+        return tag
+    if not re.fullmatch(r"v?[0-9]+\.[0-9]+\.[0-9]+(?:-dev\.[0-9]+)?", tag):
+        return None
+    return "dev" if "-dev." in tag else "latest"
+
+
+def _web_image_tag(reference: str) -> str | None:
+    if not isinstance(reference, str) or not reference.startswith(WEB_IMAGE_REPO + ":"):
+        return None
+    tag = reference.rsplit(":", 1)[-1]
+    return tag if reference == _web_image(tag) and _web_tag_channel(tag) else None
+
+
 def _web_image(tag: str) -> str:
     return f"{WEB_IMAGE_REPO}:{tag or WEB_TAG_DEFAULT}"
 
@@ -3045,7 +3062,7 @@ def _get_saved_web_tag() -> str:
     try:
         with open(WEB_TAG_FILE) as f:
             tag = f.read().strip()
-        if tag in WEB_TAG_CHOICES:
+        if _web_tag_channel(tag):
             return tag
     except Exception as exc:
         logging.getLogger(__name__).debug("Сохранённая версия веба недоступна (%s)", type(exc).__name__)
@@ -3313,20 +3330,48 @@ def _generate_vapid_keys() -> tuple[str, str] | None:
     return _b64url(pub_bytes), _b64url(priv_bytes)
 
 
-def _ask_web_tag(default: str = WEB_TAG_DEFAULT) -> str:
-    console.print(
-        "\n[bold]Канал обновлений:[/bold]\n"
-        "  [accent]1[/accent] — [ok]latest[/ok]  стабильный (из ветки main)\n"
-        "  [accent]2[/accent] — [warn]dev[/warn]     тестовый (последний коммит dev)"
-    )
-    default_choice = "2" if default == "dev" else "1"
-    choice = safe_prompt(
-        f"[key]{_G_PROMPT}[/key] [title]Канал сборки сайта[/title]",
-        choices=["1", "2"],
-        default=default_choice,
-        show_choices=False,
-    )
-    return "dev" if choice == "2" else "latest"
+def _ask_web_tag(default: str = WEB_TAG_DEFAULT) -> str | None:
+    channel = _web_tag_channel(default)
+    versions = None
+    while True:
+        console.print(
+            "\n[bold]Канал обновлений[/bold]\n"
+            "  [accent]1[/accent] — [ok]latest[/ok]  стабильные релизы\n"
+            "  [accent]2[/accent] — [warn]dev[/warn]     последние три сборки\n"
+            "  [accent]0[/accent] — Отмена"
+        )
+        choice = safe_prompt(
+            f"[key]{_G_PROMPT}[/key] [title]Канал сборки сайта[/title]",
+            choices=["1", "2", "0"],
+            default="2" if channel == "dev" else "1",
+            show_choices=False,
+        )
+        if choice == "0":
+            return None
+        channel = "dev" if choice == "2" else "latest"
+        if versions is None:
+            with console.status("[accent]Получение версий Solo-Brick...[/accent]"):
+                versions = _fetch_web_versions(WEB_IMAGE_REPO.removeprefix("ghcr.io/"))
+            if versions is None:
+                step_fail("Не удалось получить список версий из GHCR. Повторите попытку позже.")
+                return None
+        available = versions[channel]
+        if not available:
+            step_warn(f"В канале {channel} пока нет опубликованных версий.")
+            continue
+        console.print(f"\n[bold]Solo-Brick · {channel}[/bold]")
+        for index, tag in enumerate(available, 1):
+            marker = "  [faint]текущая[/faint]" if tag == default else ""
+            console.print(f"  [accent]{index}[/accent] — {tag}{marker}")
+        console.print("  [accent]0[/accent] — Назад")
+        number = safe_prompt(
+            f"[key]{_G_PROMPT}[/key] [title]Версия сайта[/title]",
+            choices=[str(i) for i in range(len(available) + 1)],
+            default="1",
+            show_choices=False,
+        )
+        if number != "0":
+            return available[int(number) - 1]
 
 
 def _find_local_web_source() -> str | None:
@@ -3442,6 +3487,9 @@ def _ensure_web_image(src_dir: str, tag: str, force_pull: bool = False) -> bool:
         step_ok(f"✓ Образ {_web_image(tag)} получен из GHCR")
         return True
 
+    if tag not in WEB_TAG_CHOICES:
+        step_fail(f"Не удалось загрузить Solo-Brick {tag} из GHCR.")
+        return False
     step_warn("Не удалось скачать образ из GHCR. Пробую локальную сборку.")
     return _build_web_image(src_dir, tag)
 
@@ -4506,6 +4554,8 @@ def install_website():
         smtp_from = safe_prompt("[accent]Email From[/accent]", default=smtp_user)
 
     web_tag = _ask_web_tag(default=_get_saved_web_tag())
+    if web_tag is None:
+        return
 
     setup_ssl = safe_confirm("Установить SSL (Let's Encrypt)?", default=True)
 
@@ -4513,7 +4563,7 @@ def install_website():
 
     console.print(f"\n  Домен:   [ok]{domain}[/ok]")
     console.print(f"  Backend: [ok]{api_url}[/ok]")
-    console.print(f"  Канал:   [ok]{web_tag}[/ok]")
+    console.print(f"  Версия:  [ok]{web_tag}[/ok]")
     console.print(f"  SSL:     [ok]{'Да' if setup_ssl else 'Нет'}[/ok]")
 
     if not safe_confirm("\n[warn]Всё верно?[/warn]", default=True):
@@ -4903,11 +4953,7 @@ def _web_write(path: str, value: str) -> None:
 
 def _web_release(image_id: str, tag: str) -> tuple[str, str]:
     """Проверяет локальный идентификатор образа и канал."""
-    if (
-        not isinstance(image_id, str)
-        or not re.fullmatch(r"sha256:[0-9a-f]{64}", image_id)
-        or tag not in WEB_TAG_CHOICES
-    ):
+    if not isinstance(image_id, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", image_id) or not _web_tag_channel(tag):
         raise RuntimeError("Некорректный ID образа или канал сайта.")
     return image_id, tag
 
@@ -4921,7 +4967,7 @@ def _web_current_release() -> tuple[str, str] | None:
         raise RuntimeError("Не удалось однозначно определить контейнер web.")
     data = _web_command("container", "inspect", "--format", "{{.Image}} {{.Config.Image}}", container)
     image_id, _, reference = data.partition(" ")
-    channel = next((tag for tag in WEB_TAG_CHOICES if _web_image(tag) == reference), _get_saved_web_tag())
+    channel = _web_image_tag(reference) or _get_saved_web_tag()
     return _web_release(image_id, channel)
 
 
@@ -4946,7 +4992,7 @@ def _web_local_tag(image_id: str) -> str:
 def _web_release_text(release: tuple[str, str]) -> str:
     image_id, tag = release
     label = _docker_label("image", image_id)
-    suffix = f" · {label}" if label and _parse_solo_brick_semver(label) else ""
+    suffix = f" · {label}" if label and label != tag and _parse_solo_brick_semver(label) else ""
     return f"{tag}{suffix} · {image_id[7:19]}"
 
 
@@ -4954,7 +5000,7 @@ def _web_service() -> dict:
     """Читает действующие параметры web с учётом файлов переопределений."""
     config = json.loads(_web_command("compose", "config", "--format", "json"))
     service = config.get("services", {}).get("web", {})
-    if service.get("image") not in {_web_image(tag) for tag in WEB_TAG_CHOICES}:
+    if not _web_image_tag(service.get("image")):
         raise RuntimeError("В Compose для web указан собственный образ. Сохранены ваши настройки.")
     return service
 
@@ -4982,10 +5028,11 @@ def _web_compose_for_channel(compose: str, tag: str, add_host: bool) -> str:
         len(lines),
     )
     pattern = re.compile(
-        r"""^(    image:\s*)(["']?)""" + re.escape(WEB_IMAGE_REPO) + r""":(?:latest|dev)\2(?=\s*(?:#.*)?$)"""
+        r"""^(    image:\s*)(["']?)""" + re.escape(WEB_IMAGE_REPO) + r""":([a-zA-Z0-9_.-]+)\2(?=\s*(?:#.*)?$)"""
     )
     for i in range(start + 1, end):
-        if pattern.match(lines[i]):
+        match = pattern.match(lines[i])
+        if match and _web_tag_channel(match[3]):
             lines[i] = pattern.sub(lambda m: m[1] + m[2] + _web_image(tag) + m[2], lines[i])
             break
     if add_host and not any(line.startswith("    extra_hosts:") for line in lines[start:end]):
@@ -5214,7 +5261,7 @@ def manage_website():
         step_warn("Сайт остановлен")
     elif choice == "5":
         web_tag = _ask_web_tag(default=tag)
-        if safe_confirm("Продолжить обновление?", default=True):
+        if web_tag and safe_confirm(f"Установить Solo-Brick {web_tag}?", default=True):
             _switch_web_release(web_tag)
     elif choice == "11":
         _switch_web_release(None)
@@ -5346,7 +5393,8 @@ def read_installed_solo_brick_version() -> str | None:
     return None
 
 
-def fetch_latest_ghcr_tag(image: str, channel: str = "") -> str | None:
+def _fetch_web_versions(image: str) -> dict[str, list[str]] | None:
+    """Читает все страницы GHCR, исключая служебные теги и другие каналы."""
     try:
         token_resp = http_get(f"https://ghcr.io/token?scope=repository:{image}:pull", timeout=8)
         if token_resp.status_code != 200:
@@ -5354,38 +5402,53 @@ def fetch_latest_ghcr_tag(image: str, channel: str = "") -> str | None:
         token = str(token_resp.json().get("token") or "").strip()
         if not token:
             return None
-        with _open_http(
-            f"https://ghcr.io/v2/{image}/tags/list",
-            headers={"Authorization": f"Bearer {token}", "Accept": "application/json"},
-            timeout=10,
-        ) as resp:
-            payload = json.loads(resp.read().decode("utf-8"))
-        tags = payload.get("tags") or []
-        versions = []
-        for raw in tags:
-            parsed = _parse_solo_brick_semver(str(raw))
-            if parsed is None:
-                continue
-            prerelease = parsed[3] == 0
-            if channel == "latest" and prerelease:
-                continue
-            if channel == "dev" and not prerelease:
-                continue
-            versions.append((parsed, str(raw)))
-        if not versions and channel:
-            return fetch_latest_ghcr_tag(image)
-        if not versions:
-            return None
-        versions.sort(key=lambda item: item[0], reverse=True)
-        return versions[0][1]
-    except Exception:
+        path = f"/v2/{image}/tags/list"
+        url = f"https://ghcr.io{path}?n=1000"
+        tags = set()
+        visited = set()
+        while url:
+            parts = urlsplit(url)
+            if (parts.scheme, parts.netloc, parts.path) != ("https", "ghcr.io", path):
+                return None
+            if url in visited or len(visited) >= 50:
+                return None
+            visited.add(url)
+            with _open_http(
+                url,
+                headers={"Authorization": f"Bearer {token}", "Accept": "application/json"},
+                timeout=10,
+            ) as resp:
+                batch = json.loads(resp.read().decode("utf-8")).get("tags")
+                if not isinstance(batch, list):
+                    return None
+                tags.update(tag for tag in batch if _web_tag_channel(tag) and tag not in WEB_TAG_CHOICES)
+                link = resp.headers.get("Link") or ""
+            match = re.search(r'<([^>]+)>;\s*rel="?next"?', link)
+            url = urljoin(url, match[1]) if match else ""
+        stable = [tag for tag in tags if _web_tag_channel(tag) == "latest"]
+        dev = [tag for tag in tags if _web_tag_channel(tag) == "dev"]
+        stable.sort(key=_parse_solo_brick_semver, reverse=True)
+        dev.sort(key=lambda tag: int(tag.rsplit(".", 1)[1]), reverse=True)
+        return {"latest": stable, "dev": dev[:3]}
+    except Exception as exc:
+        logging.getLogger(__name__).debug("Список версий GHCR недоступен (%s)", type(exc).__name__)
         return None
+
+
+def fetch_latest_ghcr_tag(image: str, channel: str = "") -> str | None:
+    versions = _fetch_web_versions(image)
+    if not versions:
+        return None
+    if not channel:
+        return max(versions["latest"] + versions["dev"], key=_parse_solo_brick_semver, default=None)
+    available = versions.get(channel, [])
+    return available[0] if available else None
 
 
 def show_website_version_banner():
     """Короткий баннер с установленной и доступной версией сайта."""
     installed = read_installed_solo_brick_version()
-    channel = _get_saved_web_tag()
+    channel = _web_tag_channel(_get_saved_web_tag())
     with console.status("[accent]Проверка версии Solo-brick...[/accent]"):
         latest = fetch_latest_ghcr_tag(GHCR_IMAGE, channel)
     installed_str = installed if installed else "не определено"

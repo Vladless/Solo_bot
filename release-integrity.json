@@ -1,7 +1,7 @@
 {
   "payload": {
     "format": 1,
-    "version": "6.0.3-preRelease",
+    "version": "6.1",
     "files": {
       "core/app.cpython-312-x86_64-linux-gnu.so": "324d1140ad88b08a4b0eb1f62866207d39da6b38471a258c77f735ef51fea247",
       "core/client_origin.cpython-312-x86_64-linux-gnu.so": "3742ca9f8b6dc163985028f23fe80d4fc8802867eb464003a55dcf7ed8dee31c",
@@ -47,5 +47,5 @@
       "services/payments/yoomoney/webhook.cpython-312-x86_64-linux-gnu.so": "7b297d457ae638ec70e45dce7e281aa8922a39b2fe64cab051948954f5aec442"
     }
   },
-  "signature": "f01dcb24f2604d64f4e6144a1b49b83f8f8c764999d935d6582bef088e20197aa94e2a75acfa761c82addb5fb22b6b2d3ddb586e6dd87e0eb11ce9eb0ab3a00a"
+  "signature": "a4a85643988aec89becef315b74dc98373f3292edf6a417313c92221c7f8ec4a55f9a6ede51df16bce3b64332e0341ef1f03a80fc5e6376db9184c55a3511d01"
 }
